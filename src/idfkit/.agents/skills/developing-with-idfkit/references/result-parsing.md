@@ -205,6 +205,10 @@ if sql:
 
 ## Results linked to objects
 
+!!! warning "Experimental"
+
+    `ResultIndex`, `classify_message` and `MESSAGE_KINDS` may change in a minor release. Pin idfkit if you build on them. A link's `confidence` says how far to trust it.
+
 `ResultIndex.build(doc, result, *, run_revision, run_model_hash)` links a run's SQLite output to the objects of the document that was simulated: `ComponentSizes` rows, object rows of tabular reports, timeseries keys (names only — **`ReportData` values are never read**), and `Errors` messages. It needs `Output:SQLite` (raises `ValueError` without it).
 
 ```python
@@ -265,7 +269,7 @@ inlet = index.for_object(ObjectKey("Node", "SPACE1-1 Zone Coil Air In Node"))
 
 | `ObjectResults` field | Holds |
 |---|---|
-| `facts` | `ResultFact`s: `source` (`"sizing"`/`"tabular"`/`"timeseries_stat"`), `metric` (snake case with units, e.g. `design_size_nominal_capacity_w`), `value`, `units`, `where` (`ComponentSizes#<i>` or `Report/Table/Row/Column`), `multiplier` (zones only) |
+| `facts` | `ResultFact`s: `source` (`"sizing"`/`"tabular"`/`"timeseries_stat"`), `metric` (snake case with units, e.g. `design_size_nominal_capacity_w`), `value`, `units`, `where` (`ComponentSizes#<i>` or `Report/Table/Row/Column`), `multiplier` (per-instance zone facts only, see below) |
 | `messages` | `LinkedMessage`s **deduplicated by kind**: `occurrences` summed, `first_seen` (`"<environment> MM/DD HH:MM"` or `None`), `severity`, `kind`, `text` (first line), `objects` |
 | `available_variables` | Output variable names recorded for it; fetch values with `result.sql.get_timeseries` |
 | `neighbours` | `ObjectNeighbour`s one hop away over HVAC topology and references (max 20), each with its `top_fact` |
@@ -282,12 +286,22 @@ for key, fact in index.objects_with("design_size_nominal_capacity_w", top=5):
 
 ### Zone multipliers
 
-`fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier. **Whether a value already includes it depends on the report.** Geometry rows (`Zone Summary` area and volume) are per zone instance, so apply it before summing. Energy and load tables (`Sensible Heat Gain Summary`, for one) are already multiplied: applying it again overstates the total by the multiplier. When unsure, compare the zone rows with the table's own total row. Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
+`fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier, and it is set **only on facts whose value is per zone instance**:
+
+| Fact | `multiplier` | To total over the building |
+|---|---|---|
+| A zone's or space's rows in `InputVerificationandResultsSummary` / `Zone Summary` and `Space Summary` (area, volume, wall and window area) | the multiplier | sum `value * multiplier` |
+| A zone's sizing facts (`ComponentSizes`) | the multiplier | sum `value * multiplier` |
+| Every other tabular fact, of a zone or of anything else | `None` | sum `value` as it is |
+| Facts of objects that are not zones or spaces | `None` | sum `value` as it is |
+
+EnergyPlus has already applied the multiplier in its energy and load tables: on a model with multipliers the zone rows of `SensibleHeatGainSummary` add up to its `Total Facility` row unmultiplied, while the `Zone Summary` areas add up to its `Total` row only once multiplied. So `value * (fact.multiplier or 1)` is right for every fact that has a rule. `None` is not a promise that a table is already multiplied: a few other tables also report per zone instance (the zone tables of `OutdoorAirDetails`, `LEEDsummary` `EAp2-1`), so check any other table against its own total row. Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
 
 ```python
-# fact.multiplier = Zone multiplier x ZoneList multiplier. Zone Summary areas are per zone instance,
-# so apply it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly. Energy tables such as
-# Sensible Heat Gain Summary are already multiplied; do not apply it there.
+# fact.multiplier = Zone multiplier x ZoneList multiplier, set only where the value is per zone
+# instance: a zone's sizing facts and its Zone Summary / Space Summary rows. It is None on every
+# other fact (energy and load tables are already multiplied), so `value * (multiplier or 1)` is
+# the building's share either way. MultiStory.idf: 216 m2 unscaled, 1440 m2 with the multiplier.
 floor_area = 0.0
 for zone in doc["Zone"]:
     for fact in index.for_object(ObjectKey("Zone", zone.name)).facts:
@@ -312,14 +326,23 @@ Every link is a `Resolution(key, rule, confidence, via)`. Rules run in order; th
 | `ems_key` | the key of an `EnergyManagementSystem:OutputVariable` | `convention` |
 | `substring` | longest known name inside the key | **always `weak`** |
 
-Treat `weak` links as candidates to confirm, not facts. Nothing is dropped: items no rule answers are in `index.unresolved` as `(source, raw_key)`, and `index.coverage` counts `resolved`/`unresolved` and lists `uncovered` parts (`unlinked_result`, and `hvac_template` — objects expanded from `HVACTemplate:*` aren't in the model, so they link by convention or not at all).
+Treat `weak` links as candidates to confirm, not facts. A key that looks like an object and that no rule answers is in `index.unresolved` as `(source, raw_key)`. `index.coverage` counts `resolved`/`unresolved` and lists the `uncovered` parts:
+
+| `part.kind` | What was left out |
+|---|---|
+| `unlinked_result` | The items in `index.unresolved` |
+| `skipped_table` | Rows of tabular tables that are not keyed by object (end uses, fuels, months: `AnnualBuildingUtilityPerformanceSummary`, most of `LEEDsummary`). `count` is the rows; `examples` are up to 3 `ObjectKey("Table", "<report>/<table>")`. These rows are not linked and not in `unresolved`; read them with `result.sql.get_tabular_data`. Nearly every run has this part, so `coverage.partial` is normally `True` |
+| `no_tabular_data` | The database has no tabular reports (`Output:SQLite` is `Simple`, or no report was requested): no tabular facts at all. `count` is 0 |
+| `hvac_template` | Objects expanded from `HVACTemplate:*` aren't in the model, so they link by convention or not at all |
+
+An object whose name happens to be a report category (`Lighting`, `Electricity`) gets no facts from those tables: a table counts as keyed by object only when its rows, totals aside, are objects its report or table name supports.
 
 ```python
 cov = index.coverage
-print(cov.resolved, cov.unresolved, cov.partial)  # 678 0 False
-for part in cov.uncovered:  # "unlinked_result", "hvac_template"
-    print(part.kind, part.count, part.reason)
-for source, raw in index.unresolved:  # never dropped: ("timeseries", "SOME KEY"), ("message", ...)
+print(cov.resolved, cov.unresolved, cov.partial)  # 678 0 True
+for part in cov.uncovered:  # "unlinked_result", "skipped_table", "no_tabular_data", "hvac_template"
+    print(part.kind, part.count, part.reason)  # skipped_table 1062 These rows are in 152 tabular tables ...
+for source, raw in index.unresolved:  # keys that looked like objects: ("timeseries", "SOME KEY"), ...
     print(source, raw)
 
 # How each message link was made, and how far to trust it:
@@ -578,12 +601,13 @@ Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `id
     # Undercounts every multiplied zone (and double-counts values reported in two tables)
     ```
 
-!!! success "apply `fact.multiplier` to per-instance rows only, and pick one report via `where`"
+!!! success "multiply by `fact.multiplier or 1` (it is set on per-instance rows only), and pick one report via `where`"
 
     ```python
-    # fact.multiplier = Zone multiplier x ZoneList multiplier. Zone Summary areas are per zone instance,
-    # so apply it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly. Energy tables such as
-    # Sensible Heat Gain Summary are already multiplied; do not apply it there.
+    # fact.multiplier = Zone multiplier x ZoneList multiplier, set only where the value is per zone
+    # instance: a zone's sizing facts and its Zone Summary / Space Summary rows. It is None on every
+    # other fact (energy and load tables are already multiplied), so `value * (multiplier or 1)` is
+    # the building's share either way. MultiStory.idf: 216 m2 unscaled, 1440 m2 with the multiplier.
     floor_area = 0.0
     for zone in doc["Zone"]:
         for fact in index.for_object(ObjectKey("Zone", zone.name)).facts:

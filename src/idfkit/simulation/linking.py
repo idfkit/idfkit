@@ -1,5 +1,8 @@
 """Simulation results attached to the model objects they concern.
 
+Experimental: this API may change in a minor release. It stays experimental until an evaluation
+shows that it helps the agents and developers it is for.
+
 After a simulation, [ResultIndex.build][idfkit.simulation.linking.ResultIndex.build] links what EnergyPlus wrote to its SQLite output to the
 objects of the document that was simulated:
 
@@ -230,9 +233,8 @@ _AGGREGATE = "Aggregate"
 _TABLE = "Table"
 """The pseudo-type of a report table, in the examples of a ``"skipped_table"`` coverage part."""
 
-# Coverage kinds only result linking reports. ``UncoveredKind`` does not list them yet.
-_SKIPPED_TABLE = cast("UncoveredKind", "skipped_table")
-_NO_TABULAR_DATA = cast("UncoveredKind", "no_tabular_data")
+_SKIPPED_TABLE: UncoveredKind = "skipped_table"
+_NO_TABULAR_DATA: UncoveredKind = "no_tabular_data"
 
 # Keyword in a variable name, table name or message type → type-name prefixes it suggests, most
 # specific first. A type matches a prefix when its upper-case name starts with it.
@@ -706,6 +708,9 @@ class _Tally:
 
 class ResultIndex:
     """One simulation run's results, linked to the objects of the document that was simulated.
+
+    Experimental: this API may change in a minor release. It stays experimental until an evaluation
+    shows that it helps the agents and developers it is for.
 
     Build it with [build][idfkit.simulation.linking.ResultIndex.build]. The index holds the links and a small number of values (sizing
     rows and the cells of object rows in tabular reports); timeseries are recorded by key only.

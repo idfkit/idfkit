@@ -100,6 +100,10 @@ Four typed readers over SQLite tables that `get_tabular_data` and `get_timeserie
 
 ## Results linked to objects
 
+!!! warning "Experimental"
+
+    `ResultIndex`, `classify_message` and `MESSAGE_KINDS` may change in a minor release. Pin idfkit if you build on them. A link's `confidence` says how far to trust it.
+
 `ResultIndex.build(doc, result, *, run_revision, run_model_hash)` links a run's SQLite output to the objects of the document that was simulated: `ComponentSizes` rows, object rows of tabular reports, timeseries keys (names only — **`ReportData` values are never read**), and `Errors` messages. It needs `Output:SQLite` (raises `ValueError` without it).
 
 ```python

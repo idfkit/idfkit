@@ -13,21 +13,23 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from idfkit.objects import IDFObject
 
-PSEUDO_TYPES: frozenset[str] = frozenset({"Node", "Aggregate", "Unresolved"})
-"""Object types that are not schema types: a fluid node, a report aggregate, an unresolved result key."""
+PSEUDO_TYPES: frozenset[str] = frozenset({"Node", "Aggregate", "Unresolved", "Table"})
+"""Object types that are not schema types: a fluid node, a report aggregate, an unresolved result key, a report table."""
 
 MAX_EXAMPLES = 3
 """The most examples an ``UncoveredPart`` carries."""
 
-UncoveredKind = Literal["hvac_template", "ems_program", "unclassified_type", "unlinked_result"]
+UncoveredKind = Literal[
+    "hvac_template", "ems_program", "unclassified_type", "unlinked_result", "skipped_table", "no_tabular_data"
+]
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class ObjectKey:
     """The identity of a model object, or of a node, aggregate or unresolved result key.
 
-    ``object_type`` is a schema object type or one of the pseudo-types ``"Node"``, ``"Aggregate"``
-    and ``"Unresolved"``. ``name`` keeps the model's spelling for display; equality and hashing
+    ``object_type`` is a schema object type or one of the pseudo-types ``"Node"``, ``"Aggregate"``,
+    ``"Unresolved"`` and ``"Table"``. ``name`` keeps the model's spelling for display; equality and hashing
     compare both fields case-insensitively, as EnergyPlus does.
 
     Examples:

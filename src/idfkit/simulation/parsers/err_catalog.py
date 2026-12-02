@@ -1,5 +1,8 @@
 """Catalogue of common EnergyPlus warning and error message kinds.
 
+Experimental: this API may change in a minor release. It stays experimental until an evaluation
+shows that it helps the agents and developers it is for.
+
 EnergyPlus reports problems as free text, in the ``.err`` file and in the
 ``Errors`` table of the SQLite output. This module recognises the messages
 that come up most often and turns each into a [MessageKind][idfkit.simulation.parsers.err_catalog.MessageKind]: a stable
