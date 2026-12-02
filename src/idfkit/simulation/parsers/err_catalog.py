@@ -2,7 +2,7 @@
 
 EnergyPlus reports problems as free text, in the ``.err`` file and in the
 ``Errors`` table of the SQLite output. This module recognises the messages
-that come up most often and turns each into a :class:`MessageKind`: a stable
+that come up most often and turns each into a [MessageKind][idfkit.simulation.parsers.err_catalog.MessageKind]: a stable
 dotted id, a one-sentence hint at the likely causes, the neighbouring object
 types worth inspecting, and the result symptoms the message can explain.
 

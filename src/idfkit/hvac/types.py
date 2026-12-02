@@ -1,6 +1,6 @@
 """Public types of the HVAC topology view.
 
-The dataclasses here are the *returned* shape. :class:`~idfkit.hvac.HVACTopology` stores compact
+The dataclasses here are the *returned* shape. [HVACTopology][idfkit.hvac.topology.HVACTopology] stores compact
 integer-indexed tuples and builds these only for the items a call returns (research R-21).
 """
 
@@ -207,7 +207,7 @@ class TopologyFinding:
 
 @dataclass(frozen=True, slots=True)
 class NodeRenameResult:
-    """What :meth:`IDFDocument.rename_node <idfkit.document.IDFDocument.rename_node>` changed.
+    """What [IDFDocument.rename_node][idfkit.document.IDFDocument.rename_node] changed.
 
     Attributes:
         old: The node name before the rename.

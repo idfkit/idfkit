@@ -121,9 +121,7 @@ class TestCollectionMutationsGoThroughTheDocument:
 
     def test_collection_add_bumps_and_indexes(self) -> None:
         doc, before = _doc_with_zone()
-        wall = doc["BuildingSurface:Detailed"]["Wall 1"].copy()
-        wall.name = "Wall 2"
-        doc.get_collection("BuildingSurface:Detailed").add(wall)
+        wall = doc.get_collection("BuildingSurface:Detailed").add("Wall 2", zone_name="Office", validate=False)
         assert doc.revision == before + 1
         assert wall in doc.get_referencing("Office")
 

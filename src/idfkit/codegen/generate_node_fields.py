@@ -29,6 +29,13 @@ from typing import Any, Final, cast
 
 from idfkit.schema import get_schema_manager, load_schema_json
 
+__all__ = [
+    "NODE_FIELD_RULE",
+    "collect_node_fields",
+    "main",
+    "render",
+]
+
 _OUTPUT_PATH: Final = Path(__file__).resolve().parents[1] / "hvac" / "_node_fields.py"
 _TAGGED_VERSION: Final = "V26-2-0"
 _SCHEMA_FILE: Final = "Energy+.schema.epJSON.gz"

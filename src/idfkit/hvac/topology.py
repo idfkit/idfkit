@@ -223,7 +223,7 @@ _Meta = tuple[str, int, bool, "int | None", "str | None"]
 class HVACTopology:
     """The node-level HVAC topology of one document, at one revision.
 
-    Build it with :meth:`from_document`, which returns the cached view while the document is
+    Build it with [from_document][idfkit.hvac.topology.HVACTopology.from_document], which returns the cached view while the document is
     unchanged. Every query is read-only and answers from integer structures built once.
 
     Node names compare case-insensitively, as EnergyPlus compares them; answers keep the model's
@@ -269,7 +269,7 @@ class HVACTopology:
     )
 
     def __init__(self, doc: IDFDocument) -> None:
-        """Build the view of *doc*. Prefer :meth:`from_document`, which caches it."""
+        """Build the view of *doc*. Prefer [from_document][idfkit.hvac.topology.HVACTopology.from_document], which caches it."""
         self._doc = doc
         self._built_at = doc.revision
         self._node_id: dict[str, int] = {}
@@ -581,7 +581,7 @@ class HVACTopology:
         """Link EMS sensors and actuators whose key names a node, as control uses (rule ``ems_key``).
 
         Program text is never searched. Keys that name neither a node nor an object are listed by
-        :meth:`unresolved_ems`.
+        [unresolved_ems][idfkit.hvac.topology.HVACTopology.unresolved_ems].
         """
         doc = self._doc
         programs: list[IDFObject] = []
@@ -1117,7 +1117,7 @@ class HVACTopology:
         return list(self._memberships.get(oid, [])) if oid is not None else []
 
     def _members_of(self, loop: ObjectKey) -> list[tuple[IDFObject, LoopMembership]]:
-        """The components on *loop* and their membership, the reverse of :meth:`memberships`.
+        """The components on *loop* and their membership, the reverse of [memberships][idfkit.hvac.topology.HVACTopology.memberships].
 
         For the combined graph view, which walks a membership edge from either end.
         """
@@ -1262,7 +1262,7 @@ class HVACTopology:
         Raises:
             RuntimeError: If the document changed after this view was built and the checks have not
                 run yet. They read the document's branches, so they would mix two revisions; get a
-                fresh view with :meth:`from_document`.
+                fresh view with [from_document][idfkit.hvac.topology.HVACTopology.from_document].
         """
         if self._findings is None:
             if self._doc.revision != self._built_at:

@@ -1,4 +1,4 @@
-"""Rename one node everywhere it is used (internal; called by :meth:`IDFDocument.rename_node`)."""
+"""Rename one node everywhere it is used (internal; called by [IDFDocument.rename_node][idfkit.document.IDFDocument.rename_node])."""
 
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ def _apply(writes: list[_Write]) -> None:
 
 
 def rename_node(doc: IDFDocument[Any], old: str, new: str) -> NodeRenameResult:
-    """See :meth:`IDFDocument.rename_node`."""
+    """See [IDFDocument.rename_node][idfkit.document.IDFDocument.rename_node]."""
     topo = HVACTopology.from_document(doc)
     uses = topo._node_fields(old)  # pyright: ignore[reportPrivateUsage]  # KeyError when no field names it
     spelled = uses[0][1].node if uses else old

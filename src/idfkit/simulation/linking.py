@@ -1,6 +1,6 @@
 """Simulation results attached to the model objects they concern.
 
-After a simulation, :meth:`ResultIndex.build` links what EnergyPlus wrote to its SQLite output to the
+After a simulation, [ResultIndex.build][idfkit.simulation.linking.ResultIndex.build] links what EnergyPlus wrote to its SQLite output to the
 objects of the document that was simulated:
 
 - component sizing rows (``ComponentSizes``),
@@ -8,7 +8,7 @@ objects of the document that was simulated:
 - object rows of tabular reports (``TabularData``),
 - error and warning messages (``Errors``), classified by the message catalogue.
 
-Each link is a :class:`Resolution`: the object it found, the rule that found it and how much to trust
+Each link is a [Resolution][idfkit.simulation.linking.Resolution]: the object it found, the rule that found it and how much to trust
 it. The rules run in a fixed order, and the first that answers wins:
 
 1. ``exact``: the source names the object type, and an object of that type has the name.
@@ -21,9 +21,9 @@ it. The rules run in a fixed order, and the first that answers wins:
 8. ``ems_key``: the ``EMS`` key of an ``EnergyManagementSystem:OutputVariable``.
 9. ``substring``: the longest known name inside the key, always ``weak``.
 
-Items no rule answers are listed in :attr:`ResultIndex.unresolved`, never dropped (FR-021). Zone facts
+Items no rule answers are listed in [ResultIndex.unresolved][idfkit.simulation.linking.ResultIndex.unresolved], never dropped (FR-021). Zone facts
 carry the zone multiplier, so a total built from zone rows can apply it (FR-025). The index belongs to
-one run; :meth:`ResultIndex.is_fresh` says whether the document still matches it (FR-026).
+one run; [ResultIndex.is_fresh][idfkit.simulation.linking.ResultIndex.is_fresh] says whether the document still matches it (FR-026).
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ ResultSource = Literal["sizing", "tabular", "timeseries_stat"]
 MessageSeverity = Literal["info", "warning", "severe", "fatal"]
 
 ResultItemSource = Literal["sizing", "tabular", "timeseries", "message"]
-"""What kind of result item a raw key came from, as recorded in :attr:`ResultIndex.unresolved`."""
+"""What kind of result item a raw key came from, as recorded in [ResultIndex.unresolved][idfkit.simulation.linking.ResultIndex.unresolved]."""
 
 _MAX_NEIGHBOURS = 20
 
@@ -181,7 +181,7 @@ class ObjectResults:
         facts: Its facts, sizing first, in table order.
         messages: The messages naming it, one per kind, with occurrences summed.
         available_variables: The output variables recorded for it, sorted. Values are not read;
-            fetch one with :meth:`SQLResult.get_timeseries`.
+            fetch one with [SQLResult.get_timeseries][idfkit.simulation.parsers.sql.SQLResult.get_timeseries].
         neighbours: Objects one hop away over the HVAC topology or the reference graph, at most 20.
         coverage: What the index could not link.
     """
@@ -638,12 +638,12 @@ class _Tally:
 class ResultIndex:
     """One simulation run's results, linked to the objects of the document that was simulated.
 
-    Build it with :meth:`build`. The index holds the links and a small number of values (sizing
+    Build it with [build][idfkit.simulation.linking.ResultIndex.build]. The index holds the links and a small number of values (sizing
     rows and the cells of object rows in tabular reports); timeseries are recorded by key only.
 
     Attributes:
         run_revision: The document revision that was simulated.
-        run_model_hash: The hash of the model text that was simulated, as given to :meth:`build`.
+        run_model_hash: The hash of the model text that was simulated, as given to [build][idfkit.simulation.linking.ResultIndex.build].
         messages: Every warning, severe and fatal message of the run, linked.
         unresolved: ``(source, raw key)`` for every result item no rule could link.
 
@@ -718,13 +718,13 @@ class ResultIndex:
                 right after the run, before editing.
             result: The run. It must have SQLite output (``Output:SQLite``).
             run_revision: ``doc.revision`` when the model was written for EnergyPlus.
-            run_model_hash: A hash of the model text EnergyPlus ran, used by :meth:`is_fresh`.
+            run_model_hash: A hash of the model text EnergyPlus ran, used by [is_fresh][idfkit.simulation.linking.ResultIndex.is_fresh].
 
         Returns:
             The index.
 
         Raises:
-            ValueError: If the run has no SQLite output.
+            OutputNotFoundError: If the run has no SQLite output.
         """
         stamp = (str(result.run_dir), run_revision, run_model_hash)
         return get_or_build_stamped(
@@ -734,9 +734,6 @@ class ResultIndex:
     @classmethod
     def _build(cls, doc: IDFDocument, result: SimulationResult, run_revision: int, run_model_hash: str) -> ResultIndex:
         sql = result.sql
-        if sql is None:
-            msg = f"The run in {result.run_dir} has no SQLite output; add Output:SQLite to link its results"
-            raise ValueError(msg)
         model = _Model(doc)
         tally = _Tally()
         facts: dict[ObjectKey, list[_FactRow]] = {}

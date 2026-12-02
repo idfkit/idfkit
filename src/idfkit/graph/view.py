@@ -26,14 +26,14 @@ class ModelGraph:
     """One graph over a document's objects, fluid nodes and their connections.
 
     It is an adapter, not a copy: construction stores the document and returns, and every walk asks
-    the reference graph and the cached :class:`~idfkit.hvac.HVACTopology` for neighbours at walk
+    the reference graph and the cached [HVACTopology][idfkit.hvac.topology.HVACTopology] for neighbours at walk
     time, so the view is always current. It adds no domain logic.
 
     The vocabulary is fixed: ``object`` nodes (layer ``model``) joined by ``reference`` edges, and
     ``node`` nodes (layer ``topology``) joined to objects by ``flow``, ``control`` and
-    ``membership`` edges. Given a :class:`~idfkit.simulation.ResultIndex`, the ``results`` layer adds
+    ``membership`` edges. Given a [ResultIndex][idfkit.simulation.linking.ResultIndex], the ``results`` layer adds
     ``result_fact`` and ``message`` nodes joined to the objects and nodes they concern by
-    ``result_link`` edges; without one it is listed in :attr:`unavailable`. Results that no longer
+    ``result_link`` edges; without one it is listed in [unavailable][idfkit.graph.view.ModelGraph.unavailable]. Results that no longer
     match the document are still walked and marked ``stale``. Code that reads kinds must ignore kinds
     it does not know.
 
@@ -89,7 +89,7 @@ class ModelGraph:
         return HVACTopology.from_document(self._doc).coverage
 
     def node_id(self, target: ObjectKey | str) -> str:
-        """The graph node id of an object (an :class:`ObjectKey`) or of a fluid node (its name).
+        """The graph node id of an object (an [ObjectKey][idfkit.graph.ObjectKey]) or of a fluid node (its name).
 
         Raises:
             KeyError: If the object or node is not in the model.
@@ -110,7 +110,7 @@ class ModelGraph:
         """The graph nodes within *hops* edges of *start*, walked breadth first in both directions.
 
         Args:
-            start: An object, as an :class:`ObjectKey`, or a fluid node, by name.
+            start: An object, as an [ObjectKey][idfkit.graph.ObjectKey], or a fluid node, by name.
             hops: The most edges from *start*. ``0`` returns *start* alone.
             node_kinds: Only walk through nodes of these kinds. Unknown kinds are ignored.
             edge_kinds: Only walk along edges of these kinds. Unknown kinds are ignored.

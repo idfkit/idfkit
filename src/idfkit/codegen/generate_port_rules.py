@@ -55,6 +55,24 @@ from typing import Any, Final, NamedTuple, cast
 from idfkit.hvac._node_fields import NODE_FIELDS
 from idfkit.hvac.types import ConnectionType, Fluid, Provenance
 
+__all__ = [
+    "Ambiguous",
+    "BndRow",
+    "ModelHarvest",
+    "Observation",
+    "Review",
+    "Rule",
+    "add_hand_written",
+    "assemble_test_model",
+    "harvest_model",
+    "main",
+    "merge",
+    "naming_roles",
+    "parse_bnd",
+    "render",
+    "run_models",
+]
+
 _HERE: Final = Path(__file__).resolve().parent
 _OUTPUT_PATH: Final = _HERE.parent / "hvac" / "_port_rules.py"
 _OVERRIDES_PATH: Final = _HERE / "port_rule_overrides.toml"

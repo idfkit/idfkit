@@ -85,7 +85,7 @@ def check_topology(doc: IDFDocument) -> list[TopologyFinding]:
 
 
 def run_checks(index: TopologyIndex) -> list[TopologyFinding]:
-    """Run every check over a view's index. Called by :meth:`HVACTopology.check`, which caches the result."""
+    """Run every check over a view's index. Called by [HVACTopology.check][idfkit.hvac.topology.HVACTopology.check], which caches the result."""
     sides = _side_lists(index)
     findings = [
         *_branch_checks(index),

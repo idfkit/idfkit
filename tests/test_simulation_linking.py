@@ -16,6 +16,7 @@ import pytest
 
 from idfkit import IDFDocument, load_idf
 from idfkit._graph_common import ObjectKey
+from idfkit.exceptions import OutputNotFoundError
 from idfkit.simulation.linking import ResultIndex, _Context, _Model, _resolve
 from idfkit.simulation.result import SimulationResult
 
@@ -270,7 +271,7 @@ def test_build_never_reads_report_data(tmp_path: Path) -> None:
 def test_build_without_sql_output_is_an_error(tmp_path: Path) -> None:
     doc = load_idf(LINKED / "1ZoneUncontrolled.idf")
     run = SimulationResult(run_dir=tmp_path, success=True, exit_code=0, stdout="", stderr="", runtime_seconds=0.0)
-    with pytest.raises(ValueError, match=r"Output:SQLite"):
+    with pytest.raises(OutputNotFoundError, match=r"Output:SQLite"):
         ResultIndex.build(doc, run, run_revision=doc.revision, run_model_hash="h")
 
 

@@ -1,12 +1,11 @@
-"""Derived-view cache on an :class:`~idfkit.document.IDFDocument`.
+"""Derived-view cache on an [IDFDocument][idfkit.document.IDFDocument].
 
 A derived view (the HVAC topology, the results index) is computed from a document and is valid for
 exactly one document revision. The cache lives on the document itself, in its ``_derived`` slot, so
 it dies with the document: there is no global registry and no ``id(doc)`` keying that a recycled
 id could confuse (research R-06, R-21).
 
-Every mutation path of the document moves :attr:`IDFDocument.revision
-<idfkit.document.IDFDocument.revision>` forward (an extensible-list assignment by one per group;
+Every mutation path of the document moves [IDFDocument.revision][idfkit.document.IDFDocument.revision] forward (an extensible-list assignment by one per group;
 a write into ``obj.data`` not at all). A view stored at revision *r* is returned while
 the document is still at *r* and rebuilt on the first ask after any change. Rebuilding costs a few
 percent of loading the model, which is why the views are rebuilt instead of maintained
@@ -62,7 +61,7 @@ def get_or_build(doc: IDFDocument, view_name: str, build: Callable[[], T]) -> T:
 def get_or_build_stamped(doc: IDFDocument, view_name: str, stamp: Hashable, build: Callable[[], T]) -> T:
     """Return the view *view_name* of *doc* built for *stamp*, building it on the first ask for that stamp.
 
-    Unlike :func:`get_or_build`, the view is not tied to the document's revision. A results index
+    Unlike [get_or_build][idfkit._derived.get_or_build], the view is not tied to the document's revision. A results index
     belongs to one simulation run: an edit after the run makes it stale, which callers report, but
     the run's results do not change, so the index is kept until a different run asks for the slot.
 
