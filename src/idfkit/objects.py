@@ -15,6 +15,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, overload
 
 from ._compat_object import EPPY_SURFACE_ATTRIBUTES, EppyObjectMixin
+from ._derived import bump_revision
 from ._eppy_names import eppy_field_aliases, resolve_eppy_key
 from ._finite import NON_FINITE_DETAIL, is_non_finite, non_finite_fields, non_finite_message
 from ._read_required import GROUP_READ_REQUIRED, READ_REQUIRED
@@ -1231,6 +1232,9 @@ class IDFObject(EppyObjectMixin):
         """
         object.__setattr__(self, "_version", self._version + 1)
         object.__setattr__(self, "_source_text", None)
+        doc = self._document
+        if doc is not None:
+            bump_revision(doc)
         self._reindex_extensible_references()
 
     def _reindex_extensible_references(self) -> None:
@@ -1346,8 +1350,12 @@ class IDFObject(EppyObjectMixin):
 
         doc = self._document
         ref_fields = self._ref_fields
-        if doc is not None and ref_fields is not None and python_key in ref_fields:
-            doc.notify_reference_change(self, python_key, current, value)
+        if doc is not None:
+            if ref_fields is not None and python_key in ref_fields:
+                # Bumps the document revision itself.
+                doc.notify_reference_change(self, python_key, current, value)
+            else:
+                bump_revision(doc)
 
         object.__setattr__(self, "_version", self._version + 1)
         object.__setattr__(self, "_source_text", None)
@@ -1982,7 +1990,12 @@ class IDFCollection(Generic[_T_co]):
             DeprecationWarning,
             stacklevel=4,  # _append_deprecated <- _add <- add <- the caller
         )
-        return cast("IDFCollection[IDFObject]", self)._append(obj)
+        filed = cast("IDFCollection[IDFObject]", self)._append(obj)
+        document = self._owner()
+        if document is not None:
+            # The document's contents changed, so views cached per revision must not be served.
+            bump_revision(document)
+        return filed
 
     def _owner(self) -> _ObjectFactory | None:
         """The document this collection belongs to, or ``None`` for one built by hand."""

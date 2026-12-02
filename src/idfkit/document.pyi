@@ -48,6 +48,32 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
         change while schema operations remain coherent.
         """
     @property
+    def revision(self) -> int:
+        """A counter that moves whenever the document's objects change, and never on a read.
+
+        Adding, removing or renaming an object and assigning a field all move it forward, through
+        the document, one of its collections or the object. Compare two readings of the same
+        document for equality: equal means nothing changed in between, which is how derived views
+        such as the HVAC topology know a cached copy is still valid. By how much one change moves
+        it is not part of the contract, and a copy of the document counts from zero.
+
+        Writing into a container the document handed out bypasses it: ``obj.data``, the dicts of
+        ``obj.extensible_items()`` and the nested lists of ``obj.to_dict()``. Assign the field
+        instead.
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> before = model.revision
+            >>> zone = model.add("Zone", "Office")
+            >>> model.revision > before
+            True
+            >>> before = model.revision
+            >>> zone.x_origin
+            >>> model.revision == before
+            True
+        """
+    @property
     def strict(self) -> Strict:
         """Whether strict field access mode is enabled.
 

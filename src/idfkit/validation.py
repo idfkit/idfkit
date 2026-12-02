@@ -17,6 +17,7 @@ from ._finite import NON_FINITE_DETAIL, non_finite_fields
 from ._surface_types import is_fenestration_door
 from .exceptions import closest_names
 from .objects import IDFObject, is_blank_slot
+from .schema import SIZING_SENTINELS
 
 __all__ = [
     "Severity",
@@ -146,6 +147,28 @@ class ValidationResult:
 
     def __bool__(self) -> bool:
         return self.is_valid
+
+
+def _sizing_note(value: Any, choices: Any) -> str:
+    """What to add to an E004 message when *value* is the sizing keyword the field does not name.
+
+    EnergyPlus reads either keyword from IDF, and ``write_epjson`` writes the declared one, so the
+    finding is about the schema, not about whether the model runs. Empty for any other value.
+    """
+    if not (isinstance(value, str) and value.casefold() in SIZING_SENTINELS):
+        return ""
+    declared = [m for m in cast("list[object]", list(choices)) if str(m).casefold() in SIZING_SENTINELS]
+    if len(declared) != 1:
+        return ""
+    return (
+        ". EnergyPlus accepts either sizing keyword from IDF, so this value is not an input error; "
+        f"the schema names '{declared[0]}' for this field, which write_epjson writes"
+    )
+
+
+def _enum_message(value: Any, enum: Any) -> str:
+    """The E004 message, with the sizing-keyword note when it applies."""
+    return f"Value '{value}' not in allowed values: {enum}" + _sizing_note(value, enum)
 
 
 def validate_document(  # noqa: C901
@@ -935,7 +958,8 @@ def _any_of_failure(
             kind = "a number" if "number" in kinds else "an integer"
             choices = [c for b in matched for c in (b.enum or []) if c != ""]
             options = " or ".join(repr(c) for c in choices)
-            first.message = f"Expected {kind} or {options}, got '{value}'" if options else first.message
+            if options:
+                first.message = f"Expected {kind} or {options}, got '{value}'" + _sizing_note(value, choices)
     return first
 
 
@@ -959,7 +983,7 @@ def _branch_constraint_failure(
             obj_name=obj.name,
             obj=obj,
             field=field_name,
-            message=f"Value '{value}' not in allowed values: {branch.enum}",
+            message=_enum_message(value, branch.enum),
             code="E004",
         )
 
@@ -1176,7 +1200,7 @@ class _FieldRule:
                     obj_name=obj.name,
                     obj=obj,
                     field=field_name,
-                    message=f"Value '{value}' not in allowed values: {self.enum}",
+                    message=_enum_message(value, self.enum),
                     code="E004",
                 )
 
@@ -1348,7 +1372,7 @@ def _validate_field_type(  # pyright: ignore[reportUnusedFunction]
                 obj_name=obj.name,
                 obj=obj,
                 field=field_name,
-                message=f"Value '{value}' not in allowed values: {rule.enum}",
+                message=_enum_message(value, rule.enum),
                 code="E004",
             )
         )

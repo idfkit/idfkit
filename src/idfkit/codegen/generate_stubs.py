@@ -3326,6 +3326,7 @@ def _generate_document_module() -> str:
 
     # Properties
     emit("def version(self) -> tuple[int, int, int]", "IDFDocument.version", decorators=("@property",))
+    emit("def revision(self) -> int", "IDFDocument.revision", decorators=("@property",))
     emit("def strict(self) -> Strict", "IDFDocument.strict", decorators=("@property",))
     emit("def normalize_choices(self) -> bool", "IDFDocument.normalize_choices", decorators=("@property",))
     emit("def schema(self) -> EpJSONSchema | None", "IDFDocument.schema", decorators=("@property",))

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 from ._accessors import AccessorAttributeError, AccessorResolver, deprecated_plural_message
 from ._compat import EppyDocumentMixin
+from ._derived import bump_revision
 from ._document_types import DocumentTypeMeta
 from ._object_types import ALL_OBJECT_TYPES
 from .cst import CSTNode, DocumentCST, SourceSpan
@@ -197,9 +198,11 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         "_collections",
         "_count_at_read",
         "_cst",
+        "_derived",
         "_normalize_choices",
         "_raw_text",
         "_references",
+        "_revision",
         "_schedules_cache",
         "_schema",
         "_source_encoding",
@@ -236,6 +239,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
     the epJSON writer. Nothing outside this package needs to ask.
     """
     _count_at_read: int | None
+    _revision: int
+    _derived: dict[str, tuple[int, object]]
 
     def __init__(
         self,
@@ -282,6 +287,38 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         self._count_at_read: int | None = None
         self._source_encoding: str | None = None
         self._source_newline: str | None = None
+        self._revision = 0
+        # Derived views (HVAC topology, results index), each stored with the revision it was built at.
+        self._derived: dict[str, tuple[int, object]] = {}
+
+    @property
+    def revision(self) -> int:
+        """A counter that moves whenever the document's objects change, and never on a read.
+
+        Adding, removing or renaming an object and assigning a field all move it forward, through
+        the document, one of its collections or the object. Compare two readings of the same
+        document for equality: equal means nothing changed in between, which is how derived views
+        such as the HVAC topology know a cached copy is still valid. By how much one change moves
+        it is not part of the contract, and a copy of the document counts from zero.
+
+        Writing into a container the document handed out bypasses it: ``obj.data``, the dicts of
+        ``obj.extensible_items()`` and the nested lists of ``obj.to_dict()``. Assign the field
+        instead.
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> before = model.revision
+            >>> zone = model.add("Zone", "Office")
+            >>> model.revision > before
+            True
+            >>> before = model.revision
+            >>> zone.x_origin
+            >>> model.revision == before
+            True
+        """
+        # Read with a default: a document pickled by a release before 1.4 has no such slot.
+        return getattr(self, "_revision", 0)
 
     @property
     def strict(self) -> bool:
@@ -1108,6 +1145,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         if resolved_obj_type.upper().startswith("SCHEDULE"):
             self._schedules_cache = None
 
+        bump_revision(self)
         logger.debug("Added %s '%s'", resolved_obj_type, name)
         return obj
 
@@ -1143,6 +1181,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         they read, and the twins [copy][idfkit.document.IDFDocument.copy] makes of a document with the same setting.
         """
         result = super().addidfobject(obj)
+        bump_revision(self)
         if obj.obj_type.upper() == "VERSION":
             vi = obj.data.get("version_identifier")
             if isinstance(vi, str) and vi.strip():
@@ -1188,6 +1227,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         if obj_type.upper().startswith("SCHEDULE"):
             self._schedules_cache = None
 
+        bump_revision(self)
         logger.debug("Removed %s '%s'", obj_type, obj.name)
 
     def rename(self, obj_type: str, old_name: str, new_name: str) -> None:
@@ -1272,6 +1312,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         # 4. Invalidate schedules cache if needed
         if obj_type.upper().startswith("SCHEDULE"):
             self._schedules_cache = None
+
+        bump_revision(self)
 
         logger.debug(
             "Renamed %s '%s' -> '%s' (updated %d referencing objects)",
@@ -1367,6 +1409,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         old_str = old_value if isinstance(old_value, str) else None
         new_str = new_value if isinstance(new_value, str) else None
         self._references.update_reference(obj, field_name, old_str, new_str)
+        bump_revision(self)
 
     def _index_object_references(self, obj: IDFObject) -> None:
         """Index all references in an object using pre-computed ref_fields."""
