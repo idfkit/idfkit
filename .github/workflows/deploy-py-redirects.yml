@@ -8,26 +8,19 @@ name: deploy-py-redirects
 # scripts/build_redirect_site.py; the same script builds js.idfkit.com from the same map in the
 # idfkit-js repository, so the two retired hosts cannot drift apart.
 #
-# WHY THIS PUBLISHES TO ANOTHER REPOSITORY
+# WHERE IT PUBLISHES
 #
-# A GitHub Pages site has exactly one custom domain. deploy-docs.yml now claims
-# developers.idfkit.com for this repository's gh-pages branch, so py.idfkit.com cannot also be
-# served from it. The redirect build therefore goes to the small Pages repository
-# idfkit/py.idfkit.com, whose only content is this output. DNS does not change: py.idfkit.com
-# already points at idfkit.github.io, which serves whichever repository in the organisation
-# claims the domain.
+# To this repository's own gh-pages branch, which is what py.idfkit.com has always been served
+# from. A GitHub Pages site has exactly one custom domain, and this repository's is still
+# py.idfkit.com: the unified site, developers.idfkit.com, is published from idfkit-developers,
+# not from here. So the retired host keeps its repository, its Pages settings and its DNS, and
+# only its content changes, exactly as js.idfkit.com does in idfkit-js.
 #
-# PREREQUISITES, once, before the first run:
+# THE FIRST RUN REPLACES THE LAST FULL BUILD. force_orphan leaves the old site in neither the
+# branch nor its history, which is why the "Require the retained last full build" step refuses
+# to run until archive-retired-site.yml has retained it.
 #
-#   1. The repository idfkit/py.idfkit.com exists.
-#   2. An SSH keypair exists; the public half is a deploy key with write access on that
-#      repository, and the private half is the secret PY_IDFKIT_COM_DEPLOY_KEY here.
-#   3. deploy-docs.yml has published developers.idfkit.com, which releases the py.idfkit.com
-#      custom domain from this repository.
-#   4. GitHub Pages is enabled on idfkit/py.idfkit.com from gh-pages, custom domain
-#      py.idfkit.com. The CNAME file this build writes keeps it set.
-#
-# Nothing here deletes anything. The full procedure and the revert are in redirects/README.md.
+# No source is deleted. The full procedure and the revert are in redirects/README.md.
 
 on:
   workflow_dispatch:
@@ -62,7 +55,6 @@ env:
 
   RETIRED_HOST: py.idfkit.com
   ARCHIVE_ARTIFACT_NAME: py.idfkit.com-last-full-build
-  TARGET_REPOSITORY: idfkit/py.idfkit.com
 
 jobs:
   # The lever is workflow-level env, which a job-level `if` cannot read, so one job reads it
@@ -84,6 +76,10 @@ jobs:
     needs: cutover-lever
     if: needs.cutover-lever.outputs.mode == 'redirect-only'
     runs-on: ubuntu-latest
+    # Only this job writes, and only to this repository's gh-pages.
+    permissions:
+      contents: write
+      actions: read
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -117,9 +113,7 @@ jobs:
       - name: Deploy to py.idfkit.com
         uses: peaceiris/actions-gh-pages@v4
         with:
-          # A deploy key rather than GITHUB_TOKEN: the destination is another repository.
-          deploy_key: ${{ secrets.PY_IDFKIT_COM_DEPLOY_KEY }}
-          external_repository: ${{ env.TARGET_REPOSITORY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: gh-pages
           publish_dir: ./site
           # The branch is build output; its history is worth nothing and grows without bound.
