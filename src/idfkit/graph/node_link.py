@@ -3,11 +3,15 @@
 The format is networkx's node-link layout with the edge list under ``"edges"``, which
 ``networkx.node_link_graph`` (3.6 or later) reads with no keyword arguments. On networkx 3.4 and
 3.5, pass ``edges="edges"``. d3-force expects ``links``: rename the key in one line.
+
+An attribute that is an infinite or not-a-number float (EnergyPlus can report an infinite size) is
+written as ``null``: JSON has no such numbers, and the text is always strict JSON.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Collection, Iterable
 from pathlib import Path
@@ -57,7 +61,7 @@ def write_node_link(
         ['object:ZONE:OFFICE']
     """
     data = graph.to_node_link(layers=layers, node_kinds=node_kinds, edge_kinds=edge_kinds, start=start, hops=hops)
-    return json.dumps(data, ensure_ascii=False)
+    return json.dumps(data, ensure_ascii=False, allow_nan=False)
 
 
 def save_node_link(
@@ -206,6 +210,13 @@ def _results_state(doc: AnyIDFDocument, results: ResultIndex | None) -> JSONValu
     return "fresh" if results.is_fresh(doc) else "stale"
 
 
+def _finite(value: JSONValue) -> JSONValue:
+    """*value*, or ``None`` when it is an infinite or not-a-number float, which JSON cannot write."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _node(node: GraphNode) -> dict[str, JSONValue]:
     out: dict[str, JSONValue] = {"id": node.id, "kind": node.kind, "layer": node.layer, "label": node.label}
     if node.key is not None:
@@ -213,7 +224,7 @@ def _node(node: GraphNode) -> dict[str, JSONValue]:
         out["name"] = node.key.name
     if node.node is not None:
         out["name"] = node.node
-    out.update(node.attrs)
+    out.update({name: _finite(value) for name, value in node.attrs.items()})
     return out
 
 
@@ -225,7 +236,7 @@ def _edge(edge: GraphEdge) -> dict[str, JSONValue]:
         "kind": edge.kind,
         "layer": edge.layer,
     }
-    out.update(edge.attrs)
+    out.update({name: _finite(value) for name, value in edge.attrs.items()})
     return out
 
 
