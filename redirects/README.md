@@ -92,7 +92,7 @@ does not carry yet; they land on the reference section landing page and are mark
 
 ## The cutover
 
-Order matters: step 3 is irreversible unless step 1 has run first.
+Order matters. Steps 1 and 2 are irreversible if done in the wrong order.
 
 1. **Archive both last full builds.** Run `archive-retired-site` in `idfkit` and in
    `idfkit-js`, from the Actions tab, leaving the defaults. Each checks out `gh-pages`,
@@ -100,16 +100,21 @@ Order matters: step 3 is irreversible unless step 1 has run first.
    **Do this before any deploy touches either `gh-pages` branch.** Both deploys use
    `force_orphan`, which replaces the branch with a single new commit and leaves the old build
    in neither the branch nor its history.
-2. **Publish the unified site.** `deploy-docs.yml` in `idfkit-developers` publishes
-   `developers.idfkit.com` from that repository's own `gh-pages`. It never touches `idfkit`'s
-   branch, so `py.idfkit.com` keeps its Pages site, custom domain and DNS throughout.
-3. **Publish the redirects.** Run `deploy-py-redirects` in `idfkit` and `deploy-js-redirects`
-   in `idfkit-js`. Each replaces its own repository's `gh-pages` with the redirect build. Both
-   refuse to run unless step 1's artefact exists and has not expired.
-4. **Check.** Run `scripts/check_redirects.py` against the captured inventory.
+2. **Publish the unified site.** `deploy-docs.yml` in `idfkit` publishes
+   `developers.idfkit.com`, which releases the `py.idfkit.com` custom domain from that
+   repository.
+3. **Stand up the `py.idfkit.com` Pages repository.** A Pages site has exactly one custom
+   domain, so `py.idfkit.com` cannot be served from the same `gh-pages` branch as
+   `developers.idfkit.com`. Create `idfkit/py.idfkit.com`, add an SSH deploy key with write
+   access, put its private half in `idfkit` as the secret `PY_IDFKIT_COM_DEPLOY_KEY`, and
+   enable Pages on `gh-pages` with the custom domain `py.idfkit.com`. DNS does not change:
+   the record already points at `idfkit.github.io`.
+4. **Publish the redirects.** Run `deploy-py-redirects` in `idfkit` and `deploy-js-redirects`
+   in `idfkit-js`. Both refuse to run unless step 1's artefact exists and has not expired.
+5. **Check.** Run `scripts/check_redirects.py` against the captured inventory.
 
-Neither host needs a new repository. Each repository's own `gh-pages` keeps serving its old
-host, with redirect content instead of the site.
+`js.idfkit.com` needs no new repository: `idfkit-js`'s own `gh-pages` keeps serving it, with
+redirect content instead of the site.
 
 ## Reversibility
 
@@ -154,12 +159,17 @@ flip both together. No artefact download is needed: the sources are still there.
 
 1. `.github/workflows/deploy-py-redirects.yml`: `PY_IDFKIT_COM_MODE: off`
 
-That stops the redirect build but does not bring the old site back, because the Python
-sources moved on: `docs/` now builds the unified site, not the pre-Diataxis tree that
-`py.idfkit.com` last published, so rebuilding is no way back. Restore the archive instead:
-download `py.idfkit.com-last-full-build` from the `archive-retired-site` run, unpack it, and
-push it to `idfkit`'s `gh-pages`, keeping its `CNAME`. This is the only route that restores the
-pre-Diataxis tree byte for byte, and it is the one the 90 day window exists for.
+That stops the redirect build. What the host serves afterwards is a decision, because the
+Python sources moved on: `docs/` now builds the unified site, not the pre-Diataxis tree that
+`py.idfkit.com` last published. Two ways back, both configuration:
+
+- **Serve the unified site at the old host.** In `deploy-docs.yml` set `cname` back to
+  `py.idfkit.com` and remove the custom domain from `idfkit/py.idfkit.com`. Fastest, and the
+  content is current.
+- **Serve exactly what was published.** Download `py.idfkit.com-last-full-build` from the
+  `archive-retired-site` run, unpack it, and push it to `gh-pages` of
+  `idfkit/py.idfkit.com`. This is the only route that restores the pre-Diataxis tree
+  byte for byte, and it is the one the 90 day window exists for.
 
 ### What becomes irreversible, and when
 
