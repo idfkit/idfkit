@@ -747,3 +747,18 @@ def test_a_loop_outlet_that_differs_from_its_last_branch_is_reported(five_zone: 
     (finding,) = check_topology(five_zone)
     assert (finding.code, finding.severity) == ("T014", "warning")
     assert (finding.expected, finding.actual, finding.field) == (right, f"{right}X", "plant_side_outlet_node_name")
+
+
+def test_a_user_defined_terminal_plant_outlet_is_not_a_terminal_air_outlet() -> None:
+    """Found on PythonPluginSolarHeating in the 26.2 example files: only the air side must reach a zone."""
+    doc = new_document()
+    doc.add(
+        "AirTerminal:SingleDuct:UserDefined",
+        "Terminal",
+        primary_air_inlet_node_name="Air In",
+        primary_air_outlet_node_name="Zone Inlet",
+        plant_connection_1_inlet_node_name="Water In",
+        plant_connection_1_outlet_node_name="Water Out",
+        validate=False,
+    )
+    assert [f.node for f in check_topology(doc) if f.code == "T005"] == ["Zone Inlet"]

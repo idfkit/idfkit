@@ -35,6 +35,7 @@ from idfkit.hvac.topology import (
     CONNECTIONS,
     CONSUMES,
     CONTROLS,
+    FLUIDS,
     LOOP_ORDER,
     LOOP_SIDES,
     PRODUCES,
@@ -42,7 +43,7 @@ from idfkit.hvac.topology import (
     UNCLASSIFIED,
     HVACTopology,
 )
-from idfkit.hvac.types import ComponentCategory, ConnectionType, Provenance, Severity, TopologyFinding
+from idfkit.hvac.types import ComponentCategory, ConnectionType, Fluid, Provenance, Severity, TopologyFinding
 
 if TYPE_CHECKING:
     from idfkit.document import AnyIDFDocument
@@ -391,16 +392,20 @@ def _one_sided_nodes(index: TopologyIndex) -> Iterator[TopologyFinding]:
             yield from _untaken_outlet(index, nid, producers, carried)
 
 
+def _is_terminal_air_outlet(index: TopologyIndex, use: Use) -> bool:
+    """Whether *use* is an air terminal's air-side outlet. A user-defined terminal also has plant outlets."""
+    return index.obj_cat[use[0]] is ComponentCategory.TERMINAL_UNIT and FLUIDS[index.meta[use[1]][1]] is Fluid.AIR
+
+
 def _untaken_outlet(
     index: TopologyIndex, nid: int, producers: list[Use], carried: set[tuple[int, int]]
 ) -> Iterator[TopologyFinding]:
     """T003, T005 or T030 for a node something produces and nothing takes, or nothing when that is legal."""
     if any(u[2] == _ZONE_EXHAUST for u in producers):
         yield _finding(index, "T003", nid, producers, "is a zone exhaust nothing draws from")
-    elif any(index.obj_cat[u[0]] is ComponentCategory.TERMINAL_UNIT for u in producers):
-        # A terminal supplies a zone (or the unit it is piped into); its outlet is never a vent.
+    elif terminals := [u for u in producers if _is_terminal_air_outlet(index, u)]:
+        # A terminal supplies a zone (or the unit it is piped into); its air outlet is never a vent.
         # The terminal may hold the node as a parent, with its reheat coil the real producer.
-        terminals = [u for u in producers if index.obj_cat[u[0]] is ComponentCategory.TERMINAL_UNIT]
         yield _finding(index, "T005", nid, terminals, "leaves an air terminal but is no zone's inlet")
     elif not any(u[2] in _ZONE_SIDE for u in producers) and any((u[0], u[3]) in carried for u in producers):
         yield _finding(index, "T030", nid, producers, "leaves a component on a branch but nothing takes it")
