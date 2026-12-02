@@ -236,7 +236,7 @@ def main(path: str) -> None:
     topo = HVACTopology.from_document(doc)
     node_name = "Mixed Air Node 1"
     for use in topo.uses(node_name):
-        print(use.object.object_type, use.object.name, use.field, use.connection.value)
+        print(use.object.object_type, use.object.name, use.field, use.connection.value if use.connection else None)
     for flow in topo.downstream(node_name, hops=1):
         print(flow.source.name, "->", flow.target.name, "via", flow.node)
 

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from idfkit._graph_common import Coverage, ObjectKey
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.hvac.types import ComponentCategory
     from idfkit.objects import IDFObject
 
@@ -22,7 +22,7 @@ Meta = tuple[str, int, bool, "int | None", "str | None"]
 
 
 class TopologyIndex(NamedTuple):
-    doc: IDFDocument
+    doc: AnyIDFDocument
     node_name: list[str]
     node_id: dict[str, int]
     uses: list[list[Use]]

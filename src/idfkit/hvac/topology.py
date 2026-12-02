@@ -39,7 +39,7 @@ from idfkit.hvac.types import (
 )
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.objects import IDFObject
     from idfkit.schema import EpJSONSchema
 
@@ -268,7 +268,7 @@ class HVACTopology:
         "_uses",
     )
 
-    def __init__(self, doc: IDFDocument) -> None:
+    def __init__(self, doc: AnyIDFDocument) -> None:
         """Build the view of *doc*. Prefer [from_document][idfkit.hvac.topology.HVACTopology.from_document], which caches it."""
         self._doc = doc
         self._built_at = doc.revision
@@ -297,7 +297,7 @@ class HVACTopology:
         self._build()
 
     @classmethod
-    def from_document(cls, doc: IDFDocument) -> HVACTopology:
+    def from_document(cls, doc: AnyIDFDocument) -> HVACTopology:
         """Return the topology view of *doc*, built once per document revision.
 
         Args:

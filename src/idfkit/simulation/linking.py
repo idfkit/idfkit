@@ -40,7 +40,7 @@ from idfkit._graph_common import MAX_EXAMPLES, Coverage, ObjectKey, UncoveredPar
 from .parsers.err_catalog import classify_message
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.objects import IDFObject
     from idfkit.schema import EpJSONSchema
 
@@ -324,7 +324,7 @@ def _in_family(obj_type: str, prefixes: tuple[str, ...]) -> bool:
     return any(upper.startswith(prefix) for prefix in prefixes)
 
 
-def _objects(doc: IDFDocument, obj_type: str) -> list[IDFObject]:
+def _objects(doc: AnyIDFDocument, obj_type: str) -> list[IDFObject]:
     """The objects of one type, or ``[]`` when the document has none."""
     collection = doc.collections.get(obj_type)
     return list(collection) if collection is not None else []
@@ -346,7 +346,7 @@ class _Model:
         "zones",
     )
 
-    def __init__(self, doc: IDFDocument) -> None:
+    def __init__(self, doc: AnyIDFDocument) -> None:
         from idfkit.hvac import HVACTopology
 
         names: dict[str, list[str]] = {}
@@ -674,7 +674,7 @@ class ResultIndex:
 
     def __init__(
         self,
-        doc: IDFDocument,
+        doc: AnyIDFDocument,
         *,
         facts: dict[ObjectKey, list[_FactRow]],
         series: dict[ObjectKey, list[str]],
@@ -706,7 +706,7 @@ class ResultIndex:
 
     @classmethod
     def build(
-        cls, doc: IDFDocument, result: SimulationResult, *, run_revision: int, run_model_hash: str
+        cls, doc: AnyIDFDocument, result: SimulationResult, *, run_revision: int, run_model_hash: str
     ) -> ResultIndex:
         """Link a run's SQLite output to *doc*.
 
@@ -732,7 +732,9 @@ class ResultIndex:
         )
 
     @classmethod
-    def _build(cls, doc: IDFDocument, result: SimulationResult, run_revision: int, run_model_hash: str) -> ResultIndex:
+    def _build(
+        cls, doc: AnyIDFDocument, result: SimulationResult, run_revision: int, run_model_hash: str
+    ) -> ResultIndex:
         sql = result.sql
         model = _Model(doc)
         tally = _Tally()
@@ -868,7 +870,7 @@ class ResultIndex:
         found.sort(key=lambda item: -item[0])
         return [(key, fact) for _, key, fact in found[:top]]
 
-    def is_fresh(self, doc: IDFDocument, model_hash: str | None = None) -> bool:
+    def is_fresh(self, doc: AnyIDFDocument, model_hash: str | None = None) -> bool:
         """Whether *doc* is still the model this run simulated (FR-026).
 
         Args:

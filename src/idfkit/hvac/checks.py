@@ -43,7 +43,7 @@ from idfkit.hvac.topology import (
 from idfkit.hvac.types import ComponentCategory, ConnectionType, Provenance, Severity, TopologyFinding
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.hvac._index import TopologyIndex, Use
     from idfkit.objects import IDFObject
 
@@ -70,7 +70,7 @@ _STRUCTURAL_PARENTS = frozenset({"BRANCH", "AIRLOOPHVAC", "PLANTLOOP", "CONDENSE
 _BOUNDARY = frozenset({CONNECTIONS.index(ConnectionType.OUTSIDE_AIR), CONNECTIONS.index(ConnectionType.RELIEF_AIR)})
 
 
-def check_topology(doc: IDFDocument) -> list[TopologyFinding]:
+def check_topology(doc: AnyIDFDocument) -> list[TopologyFinding]:
     """Run every connection check on *doc*.
 
     A convenience for ``HVACTopology.from_document(doc).check()``.

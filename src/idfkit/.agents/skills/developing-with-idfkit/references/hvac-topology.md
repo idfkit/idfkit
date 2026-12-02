@@ -177,7 +177,7 @@ print([key.name for key in result.objects])
 
 # Output:Variable key values are free text, not node fields: rename_node leaves them alone.
 for var in doc["Output:Variable"]:
-    if var.key_value.upper() == old.upper():
+    if (var.key_value or "").upper() == old.upper():
         var.key_value = new
 
 topo = HVACTopology.from_document(doc)  # the edit made the old view stale
@@ -266,7 +266,7 @@ from_zone = topo.upstream(doc["Zone"]["SPACE1-1"], hops=2)
 
     # Output:Variable key values are free text, not node fields: rename_node leaves them alone.
     for var in doc["Output:Variable"]:
-        if var.key_value.upper() == old.upper():
+        if (var.key_value or "").upper() == old.upper():
             var.key_value = new
 
     topo = HVACTopology.from_document(doc)  # the edit made the old view stale

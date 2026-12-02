@@ -17,7 +17,7 @@ from idfkit.graph.types import EDGE_LAYER, NODE_LAYER, EdgeKind, GraphEdge, Grap
 from idfkit.hvac import ConnectionType, Fluid, HVACTopology, LoopMembership, NodeUse, category_of
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.objects import IDFObject
     from idfkit.simulation.linking import LinkedMessage, ResultFact, ResultIndex
 
@@ -95,7 +95,7 @@ class Walker:
 
     def __init__(
         self,
-        doc: IDFDocument[Any],
+        doc: AnyIDFDocument,
         *,
         node_kinds: Collection[str] | None = None,
         edge_kinds: Collection[str] | None = None,
@@ -124,7 +124,7 @@ class Walker:
         return self._results
 
     @property
-    def document(self) -> IDFDocument[Any]:
+    def document(self) -> AnyIDFDocument:
         return self._doc
 
     # ------------------------------------------------------------------------------------------ #

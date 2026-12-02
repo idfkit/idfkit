@@ -21,12 +21,12 @@ from collections.abc import Callable, Hashable
 from typing import TYPE_CHECKING, TypeVar, cast
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
 
 T = TypeVar("T")
 
 
-def bump_revision(doc: IDFDocument) -> None:
+def bump_revision(doc: AnyIDFDocument) -> None:
     """Record one mutation of *doc*.
 
     Called once per mutation by the object write paths that do not pass through a document
@@ -36,7 +36,7 @@ def bump_revision(doc: IDFDocument) -> None:
     object.__setattr__(doc, "_revision", revision + 1)
 
 
-def get_or_build(doc: IDFDocument, view_name: str, build: Callable[[], T]) -> T:
+def get_or_build(doc: AnyIDFDocument, view_name: str, build: Callable[[], T]) -> T:
     """Return the view *view_name* of *doc*, rebuilding it if the document changed since it was built.
 
     Args:
@@ -58,7 +58,7 @@ def get_or_build(doc: IDFDocument, view_name: str, build: Callable[[], T]) -> T:
     return view
 
 
-def get_or_build_stamped(doc: IDFDocument, view_name: str, stamp: Hashable, build: Callable[[], T]) -> T:
+def get_or_build_stamped(doc: AnyIDFDocument, view_name: str, stamp: Hashable, build: Callable[[], T]) -> T:
     """Return the view *view_name* of *doc* built for *stamp*, building it on the first ask for that stamp.
 
     Unlike [get_or_build][idfkit._derived.get_or_build], the view is not tied to the document's revision. A results index

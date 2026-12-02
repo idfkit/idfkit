@@ -19,7 +19,7 @@ from idfkit.graph.types import EDGE_LAYER, NODE_LAYER, EdgeKind, GraphEdge, Grap
 from idfkit.graph.view import NO_RESULTS, PRESENT
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.graph.view import ModelGraph
     from idfkit.simulation.linking import ResultIndex
 
@@ -76,7 +76,7 @@ def save_node_link(
 
 
 def build_node_link(
-    doc: IDFDocument[Any],
+    doc: AnyIDFDocument,
     *,
     layers: Collection[str] | None,
     node_kinds: Collection[str] | None,
@@ -200,7 +200,7 @@ def _add_results(
     return items
 
 
-def _results_state(doc: IDFDocument[Any], results: ResultIndex | None) -> JSONValue:
+def _results_state(doc: AnyIDFDocument, results: ResultIndex | None) -> JSONValue:
     if results is None:
         return None
     return "fresh" if results.is_fresh(doc) else "stale"

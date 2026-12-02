@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from idfkit._graph_common import Coverage, ObjectKey
 from idfkit.graph._walk import Walker, walk
@@ -11,7 +11,7 @@ from idfkit.graph.types import EdgeKind, JSONValue, Layer, NodeKind, Subgraph
 from idfkit.hvac import ComponentCategory, HVACTopology
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.simulation.linking import ResultIndex
 
 __all__ = ["ModelGraph"]
@@ -56,7 +56,7 @@ class ModelGraph:
 
     __slots__ = ("_doc", "_results")
 
-    def __init__(self, doc: IDFDocument[Any], *, results: ResultIndex | None = None) -> None:
+    def __init__(self, doc: AnyIDFDocument, *, results: ResultIndex | None = None) -> None:
         """Store *doc* and *results*. No layer is built until a walk or an export asks for it.
 
         Args:
