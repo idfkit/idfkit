@@ -12,13 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `IDFDocument.revision` counted the changes made to a document's objects and never moved on a
   read, so a derived view can tell when its cached copy is stale
   ([#269](https://github.com/idfkit/idfkit/pull/269)).
-- `SQLResult.component_sizes()`, `errors()`, `zones()` and `report_keys()` read the sizing rows,
-  the simulation messages, the zone multipliers and the reported variable keys, and `SQLResult`
-  opened its database with `PRAGMA query_only`
+- `SQLResult.component_sizes()`, `errors()` and `zones()` read the sizing rows, the simulation
+  messages with their counts and the zone multipliers
   ([#269](https://github.com/idfkit/idfkit/pull/269)).
 
 ### Changed
 
+- `SQLResult` opened its database with `PRAGMA query_only`, so `query()` refused a statement that
+  writes, a temporary table included ([#269](https://github.com/idfkit/idfkit/pull/269)).
 - The `E004` message for a sizing keyword the field's schema does not name said that EnergyPlus
   accepts either keyword from IDF, and named the one `write_epjson` writes
   ([#269](https://github.com/idfkit/idfkit/pull/269)).

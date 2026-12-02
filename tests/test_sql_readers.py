@@ -1,6 +1,6 @@
 """Tests for the SQL readers result linking uses.
 
-``SQLResult.component_sizes()``, ``errors()``, ``zones()`` and ``report_keys()`` each read one table
+``SQLResult.component_sizes()``, ``errors()``, ``zones()`` and ``list_variables()`` each read one table
 of the EnergyPlus SQLite output. The tests build a small database with the tables' real EnergyPlus
 DDL (copied from an EnergyPlus 26.x ``eplusout.sql``), so they need no EnergyPlus.
 
@@ -193,7 +193,7 @@ class TestZones:
 class TestReportKeys:
     def test_row_count_and_fields(self, sql_db: Path) -> None:
         with SQLResult(sql_db) as sql:
-            keys = sql.report_keys()
+            keys = sql.list_variables()
         assert len(keys) == len(_DICTIONARY)
         assert keys[0] == VariableInfo(
             name="Zone Mean Air Temperature",
@@ -210,7 +210,7 @@ class TestReportKeys:
     def test_never_touches_report_data(self, sql_db: Path, traced_statements: list[str]) -> None:
         with SQLResult(sql_db) as sql:
             traced_statements.clear()
-            sql.report_keys()
+            sql.list_variables()
         assert traced_statements, "the trace callback recorded nothing"
         assert not any("ReportData " in s or s.rstrip().endswith("ReportData") for s in traced_statements)
         assert all("ReportDataDictionary" in s for s in traced_statements)
@@ -221,7 +221,7 @@ class TestReportKeys:
         conn.commit()
         conn.close()
         with SQLResult(sql_db) as sql:
-            assert len(sql.report_keys()) == len(_DICTIONARY)
+            assert len(sql.list_variables()) == len(_DICTIONARY)
 
 
 class TestOneQueryPerTable:
@@ -231,7 +231,7 @@ class TestOneQueryPerTable:
             ("component_sizes", "ComponentSizes"),
             ("errors", "Errors"),
             ("zones", "Zones"),
-            ("report_keys", "ReportDataDictionary"),
+            ("list_variables", "ReportDataDictionary"),
         ],
     )
     def test_single_statement(self, sql_db: Path, traced_statements: list[str], reader: str, table: str) -> None:
@@ -272,7 +272,7 @@ class TestLinkedFixtures:
                 (sql.component_sizes, "ComponentSizes"),
                 (sql.errors, "Errors"),
                 (sql.zones, "Zones"),
-                (sql.report_keys, "ReportDataDictionary"),
+                (sql.list_variables, "ReportDataDictionary"),
             ):
                 (count,) = sql.query(f"SELECT COUNT(*) FROM {table}")[0]  # noqa: S608
                 assert len(reader()) == count, table
@@ -284,7 +284,7 @@ class TestLinkedFixtures:
             # One row per Zone in the model the SQL came from; plant-only models have none.
             assert len(zones) == len(load_idf(str(sql_path.with_suffix(".idf")))["Zone"])
             assert all(z.multiplier >= 1 and z.list_multiplier >= 1 for z in zones)
-            assert sql.report_keys()
+            assert sql.list_variables()
 
     def test_triple_complete(self, sql_path: Path) -> None:
         assert sql_path.with_suffix(".idf").is_file()

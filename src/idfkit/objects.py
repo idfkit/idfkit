@@ -1990,7 +1990,12 @@ class IDFCollection(Generic[_T_co]):
             DeprecationWarning,
             stacklevel=4,  # _append_deprecated <- _add <- add <- the caller
         )
-        return cast("IDFCollection[IDFObject]", self)._append(obj)
+        filed = cast("IDFCollection[IDFObject]", self)._append(obj)
+        document = self._owner()
+        if document is not None:
+            # The document's contents changed, so views cached per revision must not be served.
+            bump_revision(document)
+        return filed
 
     def _owner(self) -> _ObjectFactory | None:
         """The document this collection belongs to, or ``None`` for one built by hand."""

@@ -1,12 +1,12 @@
-"""Derived-view cache on an :class:`~idfkit.document.IDFDocument`.
+"""Derived-view cache on an [IDFDocument][idfkit.document.IDFDocument].
 
 A derived view (the HVAC topology, the results index) is computed from a document and is valid for
 exactly one document revision. The cache lives on the document itself, in its ``_derived`` slot, so
 it dies with the document: there is no global registry and no ``id(doc)`` keying that a recycled
 id could confuse (research R-06, R-21).
 
-Every mutation path of the document bumps :attr:`IDFDocument.revision
-<idfkit.document.IDFDocument.revision>` exactly once. A view stored at revision *r* is returned while
+Every mutation path of the document moves [IDFDocument.revision][idfkit.document.IDFDocument.revision]
+forward, by an amount that is not part of the contract (a write into ``obj.data`` not at all). A view stored at revision *r* is returned while
 the document is still at *r* and rebuilt on the first ask after any change. Rebuilding costs a few
 percent of loading the model, which is why the views are rebuilt instead of maintained
 incrementally.
@@ -21,22 +21,31 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar, cast
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
 
 T = TypeVar("T")
 
 
-def bump_revision(doc: IDFDocument) -> None:
+def bump_revision(doc: object) -> None:
     """Record one mutation of *doc*.
 
-    Called once per mutation by the object write paths that do not pass through a document
-    ``notify_*`` hook which already bumps.
+    Called by every write path of the document and of its objects. A document unpickled from a
+    release before ``revision`` existed has no ``_revision`` slot yet, so it is read with a default.
     """
-    revision = cast("int", object.__getattribute__(doc, "_revision"))
-    object.__setattr__(doc, "_revision", revision + 1)
+    object.__setattr__(doc, "_revision", getattr(doc, "_revision", 0) + 1)
 
 
-def get_or_build(doc: IDFDocument, view_name: str, build: Callable[[], T]) -> T:
+def _cache(doc: object) -> dict[str, tuple[int, object]]:
+    """The derived-view cache of *doc*, created on a document unpickled from an older release."""
+    try:
+        return cast("dict[str, tuple[int, object]]", object.__getattribute__(doc, "_derived"))
+    except AttributeError:
+        cache: dict[str, tuple[int, object]] = {}
+        object.__setattr__(doc, "_derived", cache)
+        return cache
+
+
+def get_or_build(doc: AnyIDFDocument, view_name: str, build: Callable[[], T]) -> T:
     """Return the view *view_name* of *doc*, rebuilding it if the document changed since it was built.
 
     Args:
@@ -48,7 +57,7 @@ def get_or_build(doc: IDFDocument, view_name: str, build: Callable[[], T]) -> T:
         The cached view when its stored revision equals ``doc.revision``, otherwise the result of
         ``build()``, which is then stored with the current revision.
     """
-    cache = cast("dict[str, tuple[int, object]]", object.__getattribute__(doc, "_derived"))
+    cache = _cache(doc)
     revision = doc.revision
     entry = cache.get(view_name)
     if entry is not None and entry[0] == revision:
