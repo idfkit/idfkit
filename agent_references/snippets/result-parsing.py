@@ -203,8 +203,9 @@ for key, fact in index.objects_with("design_size_nominal_capacity_w", top=5):
 
 
 # --8<-- [start:link-multiplier]
-# Zone facts are per zone instance. fact.multiplier = Zone multiplier x ZoneList multiplier.
-# Never sum zone facts without it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly.
+# fact.multiplier = Zone multiplier x ZoneList multiplier. Zone Summary areas are per zone instance,
+# so apply it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly. Energy tables such as
+# Sensible Heat Gain Summary are already multiplied; do not apply it there.
 floor_area = 0.0
 for zone in doc["Zone"]:
     for fact in index.for_object(ObjectKey("Zone", zone.name)).facts:

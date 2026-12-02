@@ -282,11 +282,12 @@ for key, fact in index.objects_with("design_size_nominal_capacity_w", top=5):
 
 ### Zone multipliers
 
-A zone fact is **per zone instance**; `fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier. **Never sum zone facts without applying it.** Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
+`fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier. **Whether a value already includes it depends on the report.** Geometry rows (`Zone Summary` area and volume) are per zone instance, so apply it before summing. Energy and load tables (`Sensible Heat Gain Summary`, for one) are already multiplied: applying it again overstates the total by the multiplier. When unsure, compare the zone rows with the table's own total row. Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
 
 ```python
-# Zone facts are per zone instance. fact.multiplier = Zone multiplier x ZoneList multiplier.
-# Never sum zone facts without it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly.
+# fact.multiplier = Zone multiplier x ZoneList multiplier. Zone Summary areas are per zone instance,
+# so apply it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly. Energy tables such as
+# Sensible Heat Gain Summary are already multiplied; do not apply it there.
 floor_area = 0.0
 for zone in doc["Zone"]:
     for fact in index.for_object(ObjectKey("Zone", zone.name)).facts:
@@ -569,7 +570,7 @@ Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `id
     df = result.sql.to_dataframe("Zone Mean Air Temperature", "Office")
     ```
 
-!!! failure "summing zone facts without the multiplier"
+!!! failure "summing per-instance zone facts without the multiplier"
 
     ```python
     total = sum(f.value for z in doc["Zone"] for f in index.for_object(ObjectKey("Zone", z.name)).facts
@@ -577,11 +578,12 @@ Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `id
     # Undercounts every multiplied zone (and double-counts values reported in two tables)
     ```
 
-!!! success "apply `fact.multiplier` and pick one report via `where`"
+!!! success "apply `fact.multiplier` to per-instance rows only, and pick one report via `where`"
 
     ```python
-    # Zone facts are per zone instance. fact.multiplier = Zone multiplier x ZoneList multiplier.
-    # Never sum zone facts without it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly.
+    # fact.multiplier = Zone multiplier x ZoneList multiplier. Zone Summary areas are per zone instance,
+    # so apply it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly. Energy tables such as
+    # Sensible Heat Gain Summary are already multiplied; do not apply it there.
     floor_area = 0.0
     for zone in doc["Zone"]:
         for fact in index.for_object(ObjectKey("Zone", zone.name)).facts:

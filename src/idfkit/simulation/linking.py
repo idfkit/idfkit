@@ -124,9 +124,11 @@ class ResultFact:
         value: The value: a number when the cell holds one, otherwise its text.
         units: The units EnergyPlus gave, or ``None``.
         where: Where it was read: ``Report/Table/Row/Column`` or ``ComponentSizes#<index>``.
-        multiplier: For a zone fact, the zone's multiplier times its list multiplier. The value is
-            per zone instance; multiply before adding zone rows into a total. ``None`` for other
-            objects.
+        multiplier: For a zone fact, the zone's multiplier times its list multiplier; ``None`` for
+            other objects. Whether *value* already includes it depends on the report: geometry
+            rows (``Zone Summary`` area and volume) are per zone instance, while energy and load
+            tables such as ``Sensible Heat Gain Summary`` are already multiplied. Check a table
+            against its own total row before applying it.
     """
 
     source: ResultSource
@@ -726,7 +728,12 @@ class ResultIndex:
         Raises:
             OutputNotFoundError: If the run has no SQLite output.
         """
-        stamp = (str(result.run_dir), run_revision, run_model_hash)
+        # The database's own identity is part of the stamp: a second run into the same directory
+        # rewrites the file, and its index must not be answered from the first run's.
+        sql_path = result.sql_path
+        sql_stat = sql_path.stat() if sql_path is not None else None
+        sql_identity = (sql_stat.st_mtime_ns, sql_stat.st_size) if sql_stat is not None else None
+        stamp = (str(result.run_dir), run_revision, run_model_hash, sql_identity)
         return get_or_build_stamped(
             doc, "results", stamp, lambda: cls._build(doc, result, run_revision, run_model_hash)
         )
@@ -859,7 +866,7 @@ class ResultIndex:
             top: The most pairs returned.
 
         Returns:
-            ``(object, fact)`` pairs. Values are per instance; zone facts carry their multiplier.
+            ``(object, fact)`` pairs, with values as the report gives them; zone facts carry their multiplier.
         """
         found: list[tuple[float, ObjectKey, ResultFact]] = []
         for key, rows in self._facts.items():
@@ -969,7 +976,10 @@ def _link_series(
     for info in keys:
         if info.is_meter or not info.key_value:
             continue
-        cache_key = f"{info.key_value.upper()}\x00{_family(info.name)}"
+        # Every EnergyManagementSystem:OutputVariable reports under the key "EMS" and is told apart
+        # by its variable name alone, so the name is part of the key there.
+        ems_name = info.name.upper() if info.key_value.upper() == "EMS" else ""
+        cache_key = f"{info.key_value.upper()}\x00{_family(info.name)}\x00{ems_name}"
         if cache_key in seen:
             key = seen[cache_key]
         else:

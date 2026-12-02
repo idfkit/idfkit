@@ -320,3 +320,30 @@ def test_zone_keyed_tables_link_to_the_zone_not_a_same_named_schedule(tmp_path: 
     zone_rows = [f.where for f in index.facts(ObjectKey("Zone", "SPACE1-1")) if "Thermostat Schedules" in f.where]
     assert zone_rows
     assert not [f for f in index.facts(ObjectKey("Schedule:Constant", "SPACE1-1")) if "Thermostat" in f.where]
+
+
+def test_a_second_run_into_the_same_directory_gets_its_own_index(tmp_path: Path) -> None:
+    """The stamp once held only the directory, revision and hash, so a re-run was answered from the first."""
+    import os
+
+    doc = load_idf(LINKED / "1ZoneUncontrolled.idf")
+    first = ResultIndex.build(doc, _run(tmp_path, "1ZoneUncontrolled"), run_revision=doc.revision, run_model_hash="h")
+    rerun = _run(tmp_path, "1ZoneUncontrolled")
+    stat = (tmp_path / "eplusout.sql").stat()
+    os.utime(tmp_path / "eplusout.sql", ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert ResultIndex.build(doc, rerun, run_revision=doc.revision, run_model_hash="h") is not first
+
+
+def test_ems_output_variables_are_told_apart_by_their_names() -> None:
+    """Every one reports under the key "EMS"; a cache keyed on the key alone gave the first one all the series."""
+    from idfkit import new_document
+    from idfkit.simulation.linking import _link_series, _Tally
+    from idfkit.simulation.parsers.sql import VariableInfo
+
+    doc = new_document()
+    for name in ("My Var A", "My Var B"):
+        doc.add("EnergyManagementSystem:OutputVariable", name, validate=False)
+    series: dict[ObjectKey, list[str]] = {}
+    keys = [VariableInfo(name, "EMS", "Hourly", "", False, "Avg") for name in ("My Var A", "My Var B")]
+    _link_series(keys, _Model(doc), series, _Tally())
+    assert {key.name: names for key, names in series.items()} == {"My Var A": ["My Var A"], "My Var B": ["My Var B"]}

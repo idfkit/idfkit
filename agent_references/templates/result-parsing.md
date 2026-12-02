@@ -136,7 +136,7 @@ Four typed readers over SQLite tables that `get_tabular_data` and `get_timeserie
 
 ### Zone multipliers
 
-A zone fact is **per zone instance**; `fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier. **Never sum zone facts without applying it.** Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
+`fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier. **Whether a value already includes it depends on the report.** Geometry rows (`Zone Summary` area and volume) are per zone instance, so apply it before summing. Energy and load tables (`Sensible Heat Gain Summary`, for one) are already multiplied: applying it again overstates the total by the multiplier. When unsure, compare the zone rows with the table's own total row. Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
 
 ```python
 --8<-- "agent_references/snippets/result-parsing.py:link-multiplier"
@@ -285,7 +285,7 @@ Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `id
     --8<-- "agent_references/snippets/result-parsing.py:mistake-errors-good"
     ```
 
-!!! failure "summing zone facts without the multiplier"
+!!! failure "summing per-instance zone facts without the multiplier"
 
     ```python
     total = sum(f.value for z in doc["Zone"] for f in index.for_object(ObjectKey("Zone", z.name)).facts
@@ -293,7 +293,7 @@ Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `id
     # Undercounts every multiplied zone (and double-counts values reported in two tables)
     ```
 
-!!! success "apply `fact.multiplier` and pick one report via `where`"
+!!! success "apply `fact.multiplier` to per-instance rows only, and pick one report via `where`"
 
     ```python
     --8<-- "agent_references/snippets/result-parsing.py:link-multiplier"
