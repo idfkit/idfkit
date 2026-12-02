@@ -15,7 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SQLResult.component_sizes()`, `errors()` and `zones()` read the sizing rows, the simulation
   messages with their counts and the zone multipliers
   ([#269](https://github.com/idfkit/idfkit/pull/269)).
-
+- `idfkit.hvac` read how HVAC objects connect through their node names, which the reference graph
+  never saw: `HVACTopology` lists each node's uses, walks upstream and downstream, and answers
+  `loops()`, `memberships()`, `chain()` and `zones_served()`
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- `check_topology()` and `HVACTopology.check()` reported node connection faults before a
+  simulation: branch mismatches as errors (`T010`, `T011`), and one-sided nodes, terminal outlets
+  that reach no zone and loop ends that miss their branches as warnings. A clean result does not
+  mean the model simulates
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- `IDFDocument.rename_node(old, new)` renamed a node in every field and `NodeList` entry that names
+  it, and refused a new name that is already a node
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
 ### Changed
 
 - `SQLResult` opened its database with `PRAGMA query_only`, so `query()` refused a statement that

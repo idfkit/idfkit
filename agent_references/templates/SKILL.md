@@ -23,6 +23,7 @@ Read `references/<topic>.md` for focused, task-oriented guidance. Each reference
 | Build a footprint with a courtyard or hole (no slit polygons) | [geometry-builders-and-zoning.md](references/geometry-builders-and-zoning.md) |
 | Stand up an HVAC system quickly with `HVACTemplate:*` | [hvac-templates.md](references/hvac-templates.md) |
 | Hand-author `AirLoopHVAC` / `PlantLoop` / `CondenserLoop` | [hvac-loops.md](references/hvac-loops.md) |
+| Check how HVAC nodes connect; trace flow up or downstream; find which loop a component sits on; rename a node | [hvac-topology.md](references/hvac-topology.md) |
 | Run EnergyPlus simulations (sync, async, batch) | [simulation-execution.md](references/simulation-execution.md) |
 | Parse SQL / CSV / ESO / MTR / ERR simulation output | [result-parsing.md](references/result-parsing.md) |
 | Find a weather station, download EPW/DDY, inject design days | [weather-data.md](references/weather-data.md) |
@@ -34,7 +35,7 @@ Read `references/<topic>.md` for focused, task-oriented guidance. Each reference
 
 ## Conventions used in every reference
 
-- **Imports come from `idfkit` directly** unless the symbol lives in a sub-package (`idfkit.simulation`, `idfkit.weather`, `idfkit.schedules`, `idfkit.thermal`, `idfkit.visualization`). Every public module lists its API in `__all__`; a name you can import from a module but that is not in its `__all__` is an internal helper that may change without notice, so do not build on it. The exception is the object classes type checkers see in `idfkit.document` and `idfkit.versioned` (`Zone`, `AnyZone`, `People_v8_9_to_v9_4`), which exist only in their stubs.
+- **Imports come from `idfkit` directly** unless the symbol lives in a sub-package (`idfkit.hvac`, `idfkit.simulation`, `idfkit.weather`, `idfkit.schedules`, `idfkit.thermal`, `idfkit.visualization`). Every public module lists its API in `__all__`; a name you can import from a module but that is not in its `__all__` is an internal helper that may change without notice, so do not build on it. The exception is the object classes type checkers see in `idfkit.document` and `idfkit.versioned` (`Zone`, `AnyZone`, `People_v8_9_to_v9_4`), which exist only in their stubs.
 - **Python 3.10+** syntax: `tuple[int, int, int]`, `from __future__ import annotations` in real code.
 - **Strict mode is the default**: unknown field names raise `InvalidFieldError`, and a value assigned or passed to `update()` is checked as `add()` checks it (`ValidationFailedError`). Pass `strict=False` only as a tolerant migration fallback; it relaxes attribute reads and writes, not `add()` or `update()`, which refuse unknown keys in every mode.
 - **EnergyPlus version is part of every document**: `doc.version` is a `tuple[int, int, int]`. The latest supported version is exposed as `idfkit.LATEST_VERSION`.
@@ -44,7 +45,7 @@ Read `references/<topic>.md` for focused, task-oriented guidance. Each reference
 
 - `IDFObject` field names use Python-style snake_case (`zone.x_origin`, not `zone["X Origin"]`). The schema's IDD field names map to attribute names automatically.
 - In type-checked code, create objects through their collection, `doc.zones.add("Office", ceiling_height=3.0)` (or `doc["Zone"].add(...)`), not `doc.add("Zone", ...)`: the collection's `add()` checks the field names and values and returns the typed class, while `doc.add()` takes strings a type checker cannot check. See [document-and-objects.md](references/document-and-objects.md).
-- Renaming an object via `obj.name = "new"` propagates through the reference graph automatically. **Editing a node-name string elsewhere does not** — see [reference-tracking.md](references/reference-tracking.md).
+- Renaming an object via `obj.name = "new"` propagates through the reference graph automatically. **Node names are not references**: editing one node field leaves the other ends stale. Rename a node with `doc.rename_node(old, new)` — see [hvac-topology.md](references/hvac-topology.md).
 - `HVACTemplate:*` objects must be expanded before EnergyPlus can simulate them. Either call `doc.expand(...)` explicitly, or pass `expand_objects=True` to `simulate(...)`. See [hvac-templates.md](references/hvac-templates.md).
 - One document must not be mutated from several threads at once: it may raise, or silently go inconsistent. Reading it from many threads, and separate documents per thread, are safe. See [threading.md](references/threading.md).
 - Simulations need EnergyPlus installed on the host. idfkit discovers it via `$ENERGYPLUS_DIR`, `$PATH`, or standard install locations. See [simulation-execution.md](references/simulation-execution.md).
