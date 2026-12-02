@@ -25,6 +25,9 @@ NO_RESULTS = "no ResultIndex was passed in"
 class ModelGraph:
     """One graph over a document's objects, fluid nodes and their connections.
 
+    Experimental: this API may change in a minor release. It stays experimental until an evaluation
+    shows that it helps the agents and developers it is for.
+
     It is an adapter, not a copy: construction stores the document and returns, and every walk asks
     the reference graph and the cached [HVACTopology][idfkit.hvac.topology.HVACTopology] for neighbours at walk
     time, so the view is always current. It adds no domain logic.

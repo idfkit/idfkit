@@ -14,9 +14,11 @@ measured table in ``_version_caps.py``.
 | T002 | A zone inlet nothing supplies | warning |
 | T003 | A zone exhaust nothing draws from | warning |
 | T004 | A setpoint, sensor or actuator node no component carries flow through | warning |
+| T005 | An air terminal outlet that is no zone's inlet and that nothing else takes | warning |
 | T030 | An outlet a branch carries that nothing takes | warning |
 | T012 | A branch a loop side's splitter or mixer names that its BranchList omits, or the reverse | warning |
 | T013 | A coil on a plant loop's supply side, or a boiler on its demand side | warning |
+| T014 | A loop side's inlet or outlet node differs from its first or last branch's | warning |
 | T090 | Object type with node fields but no connection rule | info |
 | T091 | Template system present; topology not covered | info |
 """
@@ -91,6 +93,7 @@ def run_checks(index: TopologyIndex) -> list[TopologyFinding]:
         *_branch_checks(index),
         *_branch_list_checks(sides),
         *_plant_side_checks(index, sides),
+        *_loop_end_checks(index, sides),
         *_one_sided_nodes(index),
         *_coverage_findings(index),
     ]
@@ -353,7 +356,7 @@ def _finding(index: TopologyIndex, code: str, nid: int, uses: list[Use], text: s
 
 
 def _one_sided_nodes(index: TopologyIndex) -> Iterator[TopologyFinding]:
-    """T001, T002, T003, T030 and T004, one finding per node, following EnergyPlus's own rule: an
+    """T001 to T005 and T030, one finding per node, following EnergyPlus's own rule: an
     inlet needs a source.
 
     - T001: a component inlet nothing supplies, not a loop's own inlet and not outdoor air.
@@ -363,6 +366,8 @@ def _one_sided_nodes(index: TopologyIndex) -> Iterator[TopologyFinding]:
       legal (exhaust fans, air-cooled condensers and relief streams vent outdoors); an unused zone
       return is legal too.
     - T004: a node only setpoint managers, sensors, controllers or actuators name.
+    - T005: an air terminal's own outlet that nothing takes. An outlet nothing takes is legal for
+      a vent, never for a terminal, whose outlet is a zone inlet or the inlet of the unit it feeds.
     """
     if any(part.kind == "hvac_template" for part in index.coverage.uncovered):
         return  # template systems have no nodes yet, so a missing side is expected (T091 says so)
@@ -382,10 +387,23 @@ def _one_sided_nodes(index: TopologyIndex) -> Iterator[TopologyFinding]:
         if consumers:
             zone = any(u[2] == _ZONE_INLET for u in consumers)
             yield _finding(index, "T002" if zone else "T001", nid, consumers, "is an inlet nothing supplies")
-        elif any(u[2] == _ZONE_EXHAUST for u in producers):
-            yield _finding(index, "T003", nid, producers, "is a zone exhaust nothing draws from")
-        elif not any(u[2] in _ZONE_SIDE for u in producers) and any((u[0], u[3]) in carried for u in producers):
-            yield _finding(index, "T030", nid, producers, "leaves a component on a branch but nothing takes it")
+        else:
+            yield from _untaken_outlet(index, nid, producers, carried)
+
+
+def _untaken_outlet(
+    index: TopologyIndex, nid: int, producers: list[Use], carried: set[tuple[int, int]]
+) -> Iterator[TopologyFinding]:
+    """T003, T005 or T030 for a node something produces and nothing takes, or nothing when that is legal."""
+    if any(u[2] == _ZONE_EXHAUST for u in producers):
+        yield _finding(index, "T003", nid, producers, "is a zone exhaust nothing draws from")
+    elif any(index.obj_cat[u[0]] is ComponentCategory.TERMINAL_UNIT for u in producers):
+        # A terminal supplies a zone (or the unit it is piped into); its outlet is never a vent.
+        # The terminal may hold the node as a parent, with its reheat coil the real producer.
+        terminals = [u for u in producers if index.obj_cat[u[0]] is ComponentCategory.TERMINAL_UNIT]
+        yield _finding(index, "T005", nid, terminals, "leaves an air terminal but is no zone's inlet")
+    elif not any(u[2] in _ZONE_SIDE for u in producers) and any((u[0], u[3]) in carried for u in producers):
+        yield _finding(index, "T030", nid, producers, "leaves a component on a branch but nothing takes it")
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -534,6 +552,56 @@ def _unfed_branches(entry: _SideLists, connectors: list[_Connector]) -> Iterator
             field="branches",
             actual=name,
         )
+
+
+_LOOP_END_FIELDS: Final[dict[tuple[str, str], tuple[str, str | None]]] = {
+    ("PLANTLOOP", "supply"): ("plant_side_inlet_node_name", "plant_side_outlet_node_name"),
+    ("PLANTLOOP", "demand"): ("demand_side_inlet_node_name", "demand_side_outlet_node_name"),
+    ("CONDENSERLOOP", "supply"): ("condenser_side_inlet_node_name", "condenser_side_outlet_node_name"),
+    ("CONDENSERLOOP", "demand"): ("demand_side_inlet_node_name", "demand_side_outlet_node_name"),
+    # An air loop's supply side can end in several outlets (dual duct), named through a NodeList.
+    ("AIRLOOPHVAC", "supply"): ("supply_side_inlet_node_name", None),
+}
+"""The loop fields naming each side's inlet and outlet node. ``None``: not compared."""
+
+
+def _loop_end_checks(index: TopologyIndex, sides: list[_SideLists]) -> Iterator[TopologyFinding]:
+    """T014: a loop side starts at its first branch's inlet node and ends at its last branch's outlet.
+
+    The loop's own node fields are exempt from the one-sided checks, because a loop joins its inlet
+    and outlet itself, so a misspelt one would otherwise go unreported.
+    """
+    for loop, side, branch_list, _ in sides:
+        fields = _LOOP_END_FIELDS.get((loop.obj_type.upper(), side))
+        branches = [b for name in _list_branches(branch_list) if (b := _get(index, "Branch", name)) is not None]
+        if fields is None or not branches:
+            continue
+        ends = (
+            (fields[0], branches[0], 0, "component_inlet_node_name", "inlet", "first"),
+            (fields[1], branches[-1], -1, "component_outlet_node_name", "outlet", "last"),
+        )
+        for field, branch, position, branch_field, end, which in ends:
+            items = branch.extensible_items("components")
+            if field is None or not items:
+                continue
+            on_loop = _text(loop, field)
+            on_branch = str(items[position].get(branch_field, "") or "")
+            if not on_loop or not on_branch or on_loop.upper() == on_branch.upper():
+                continue
+            yield TopologyFinding(
+                code="T014",
+                severity="warning",
+                objects=(ObjectKey(loop.obj_type, loop.name), ObjectKey("Branch", branch.name)),
+                message=(
+                    f"{loop.obj_type} '{loop.name}' names '{on_loop}' as its {side} side {end} node, but its "
+                    f"{which} branch '{branch.name}' has '{on_branch}'"
+                ),
+                provenance="hand_written",
+                node=on_loop,
+                field=field,
+                expected=on_branch,
+                actual=on_loop,
+            )
 
 
 def _plant_side_checks(index: TopologyIndex, sides: list[_SideLists]) -> Iterator[TopologyFinding]:

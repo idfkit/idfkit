@@ -727,4 +727,23 @@ def test_a_branch_entering_an_outdoor_air_system_is_checked_against_its_mixer(fi
     branch = five_zone["Branch"]["VAV Sys 1 Main Branch"]
     assert branch.components[0].component_object_type == "AirLoopHVAC:OutdoorAirSystem"
     branch.components[0].component_inlet_node_name = "VAV Sys 1 Inlet NodX"
-    assert [(f.code, f.severity) for f in check_topology(five_zone)] == [("T010", "error")]
+    assert [(f.code, f.severity) for f in check_topology(five_zone)] == [("T010", "error"), ("T014", "warning")]
+
+
+def test_a_terminal_outlet_that_is_no_zone_inlet_is_reported(five_zone: IDFDocument) -> None:
+    """User Story 1, acceptance scenario 3. The terminal holds its outlet as a parent of its reheat coil."""
+    terminal = five_zone["AirTerminal:SingleDuct:VAV:Reheat"]["SPACE1-1 VAV Reheat"]
+    terminal.air_outlet_node_name = "SPACE1-1 In NodX"
+    (finding,) = check_topology(five_zone)
+    assert (finding.code, finding.severity, finding.node) == ("T005", "warning", "SPACE1-1 In NodX")
+    assert ObjectKey("AirTerminal:SingleDuct:VAV:Reheat", "SPACE1-1 VAV Reheat") in finding.objects
+
+
+def test_a_loop_outlet_that_differs_from_its_last_branch_is_reported(five_zone: IDFDocument) -> None:
+    """A loop's own node fields are exempt from the one-sided checks, so they get their own."""
+    loop = next(iter(five_zone["PlantLoop"]))
+    right = loop.plant_side_outlet_node_name
+    loop.plant_side_outlet_node_name = f"{right}X"
+    (finding,) = check_topology(five_zone)
+    assert (finding.code, finding.severity) == ("T014", "warning")
+    assert (finding.expected, finding.actual, finding.field) == (right, f"{right}X", "plant_side_outlet_node_name")

@@ -79,13 +79,15 @@ A walk's start can be a component, a `Zone` or `Space` (walked as its `ZoneHVAC:
 | `T002` | warning | A zone inlet nothing supplies |
 | `T003` | warning | A zone exhaust nothing draws from |
 | `T004` | warning | A node only setpoint managers, sensors, controllers or actuators name |
+| `T005` | warning | An air terminal outlet that is no zone's inlet and that nothing else takes |
 | `T030` | warning | An outlet a branch carries that nothing takes |
 | `T012` | warning | A branch a loop side's splitter or mixer names that its `BranchList` omits, or a listed branch no splitter feeds |
 | `T013` | warning | A heating or cooling coil on a `PlantLoop`'s supply side, or a boiler on its demand side |
+| `T014` | warning | A loop side's inlet or outlet node differs from its first or last branch's |
 | `T090` | info | Object types the view has no rule for |
 | `T091` | info | Unexpanded `HVACTemplate` systems |
 
-Each node gets at most one of `T001` to `T004` and `T030`, the most specific. These checks are skipped while unexpanded `HVACTemplate:*` objects are present (`T091` says so). An outlet off a branch that nothing takes is legal (exhaust fans, air-cooled condensers and relief streams vent outdoors), so it is not reported. A finding that relies on a rule written from a field's name, rather than one EnergyPlus reported, is never an error. On models older than the versions measured, severities can be capped: `capped_from` and `cap_reason` say so.
+Each node gets at most one of `T001` to `T005` and `T030`, the most specific. These checks are skipped while unexpanded `HVACTemplate:*` objects are present (`T091` says so). An outlet off a branch that nothing takes is legal (exhaust fans, air-cooled condensers and relief streams vent outdoors), so it is not reported. A finding that relies on a rule written from a field's name, rather than one EnergyPlus reported, is never an error. On models older than the versions measured, severities can be capped: `capped_from` and `cap_reason` say so.
 
 ## Read coverage
 

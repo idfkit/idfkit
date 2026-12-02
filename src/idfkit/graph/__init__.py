@@ -1,5 +1,8 @@
 """The combined model graph: one walkable view over a model's objects and fluid nodes.
 
+Experimental: this API may change in a minor release. It stays experimental until an evaluation
+shows that it helps the agents and developers it is for.
+
 ``ModelGraph`` joins the reference graph (``object`` nodes, ``reference`` edges) and the HVAC
 topology (``node`` nodes; ``flow``, ``control`` and ``membership`` edges) under one closed
 vocabulary, walks a bounded neighbourhood of any object or node, and exports node-link JSON that

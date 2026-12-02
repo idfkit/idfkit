@@ -2,6 +2,10 @@
 
 A model has two kinds of connection. Fields that name another object (a surface's `zone_name`, a branch's component name) are *references*, tracked by the reference graph. Fields that name an HVAC node are *node connections*, read by `idfkit.hvac`. `idfkit.graph.ModelGraph` joins the two under one vocabulary, so one walk from a coil reaches its schedule, its branch, its inlet and outlet nodes, the components on the other side of them and the loops it sits on. It exports node-link JSON that networkx and d3 read.
 
+!!! warning "Experimental"
+
+    `idfkit.graph` may change in a minor release. Pin idfkit if you build on it.
+
 The view adds no domain logic and copies no data: each walk asks the reference graph and the cached `HVACTopology` at walk time, so it is always current. Use `idfkit.hvac` directly for connection checks, loop chains and node renames; use `ModelGraph` when one question crosses both kinds of connection, or to hand the model to a graph library.
 
 ## When to use

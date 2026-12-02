@@ -20,19 +20,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `loops()`, `memberships()`, `chain()` and `zones_served()`
   ([#263](https://github.com/idfkit/idfkit/pull/263)).
 - `check_topology()` and `HVACTopology.check()` reported node connection faults before a
-  simulation: branch mismatches as errors (`T010`, `T011`) and one-sided nodes as warnings. A clean
-  result does not mean the model simulates
+  simulation: branch mismatches as errors (`T010`, `T011`), and one-sided nodes, terminal outlets
+  that reach no zone and loop ends that miss their branches as warnings. A clean result does not
+  mean the model simulates
   ([#263](https://github.com/idfkit/idfkit/pull/263)).
 - `IDFDocument.rename_node(old, new)` renamed a node in every field and `NodeList` entry that names
   it, and refused a new name that is already a node
   ([#263](https://github.com/idfkit/idfkit/pull/263)).
-- `idfkit.simulation.ResultIndex` linked a run's sizing rows, variable keys, tabular rows and
+- Experimental: `idfkit.simulation.ResultIndex` linked a run's sizing rows, variable keys, tabular rows and
   messages to the model's objects, each link with its rule and a confidence; what no rule answers
   is listed in `unresolved` ([#263](https://github.com/idfkit/idfkit/pull/263)).
-- `classify_message()` and `MESSAGE_KINDS`, in `idfkit.simulation`, named 21 common EnergyPlus
+- Experimental: `classify_message()` and `MESSAGE_KINDS`, in `idfkit.simulation`, named 21 common EnergyPlus
   message kinds, each with a hint at its likely causes
   ([#263](https://github.com/idfkit/idfkit/pull/263)).
-- `idfkit.graph.ModelGraph` joined references, node connections and linked results in one
+- Experimental: `idfkit.graph.ModelGraph` joined references, node connections and linked results in one
   walkable view, with a bounded `neighbourhood()` and a node-link JSON export that networkx reads
   ([#263](https://github.com/idfkit/idfkit/pull/263)).
 
