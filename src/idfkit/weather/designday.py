@@ -17,9 +17,16 @@ from ..exceptions import NoDesignDaysError
 from ..versions import LATEST_VERSION
 
 if TYPE_CHECKING:
-    from ..document import IDFDocument
+    from ..document import AnyIDFDocument
     from ..objects import IDFObject
     from .station import WeatherStation
+
+__all__ = [
+    "DesignDayManager",
+    "DesignDayType",
+    "apply_ashrae_sizing",
+    "sanitize_ddy_file",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +92,27 @@ def _sanitize_ddy_text(text: str) -> tuple[str, list[str]]:
     return new_text, patched
 
 
+def sanitize_ddy_bytes(data: bytes, name: str) -> tuple[bytes, list[str]]:
+    """Return *data*, the bytes of a DDY file called *name*, with placeholder values blanked.
+
+    The in-memory form of [sanitize_ddy_file][idfkit.weather.designday.sanitize_ddy_file]: the weather downloader uses
+    it to clean a DDY before the DDY is first written to the cache, so a cached DDY never has to be rewritten under
+    a reader. Logs the same warning as [sanitize_ddy_file][idfkit.weather.designday.sanitize_ddy_file], naming *name*.
+
+    Args:
+        data: The content of a ``.ddy`` file.
+        name: The file name to report in the warning.
+
+    Returns:
+        The cleaned bytes (*data* itself if nothing needed cleaning) and the names of the design
+        days that had at least one field blanked.
+    """
+    cleaned, patched = _clean_ddy_bytes(data)
+    if patched:
+        _warn_sanitized(name, patched)
+    return cleaned, patched
+
+
 def sanitize_ddy_file(ddy_path: Path | str) -> list[str]:
     """Blank placeholder values in ``SizingPeriod:DesignDay`` fields of a DDY file.
 
@@ -95,6 +123,12 @@ def sanitize_ddy_file(ddy_path: Path | str) -> list[str]:
     place, replacing each placeholder with an empty field (which EnergyPlus
     treats as defaulted) so the surrounding design day object remains usable.
 
+    The file is edited in place: a symlink's target is cleaned, and the file keeps its inode,
+    owner and permissions. A file nobody else is reading at the same time is the expected case;
+    to clean a DDY other threads or processes may be reading, use
+    [sanitize_ddy_bytes][idfkit.weather.designday.sanitize_ddy_bytes] and
+    publish the result with an atomic rename.
+
     Args:
         ddy_path: Path to a ``.ddy`` file.
 
@@ -103,19 +137,30 @@ def sanitize_ddy_file(ddy_path: Path | str) -> list[str]:
         if the file was already clean.
     """
     path = Path(ddy_path)
-    # Use binary I/O so original line endings (CRLF on OneBuilding archives,
-    # LF elsewhere) are preserved verbatim across the round-trip.
-    text = path.read_bytes().decode("utf-8", errors="replace")
-    new_text, patched = _sanitize_ddy_text(text)
+    cleaned, patched = _clean_ddy_bytes(path.read_bytes())
     if patched:
-        path.write_bytes(new_text.encode("utf-8"))
-        logger.warning(
-            "Sanitized %s: blanked non-numeric placeholder values in %d SizingPeriod:DesignDay object(s): %s",
-            path.name,
-            len(patched),
-            ", ".join(patched),
-        )
+        path.write_bytes(cleaned)
+        _warn_sanitized(path.name, patched)
     return patched
+
+
+def _clean_ddy_bytes(data: bytes) -> tuple[bytes, list[str]]:
+    """Blank the placeholders in *data*; return the result and the design days changed."""
+    # Bytes in and out, so original line endings (CRLF on OneBuilding archives, LF elsewhere) are
+    # preserved verbatim across the round-trip.
+    new_text, patched = _sanitize_ddy_text(data.decode("utf-8", errors="replace"))
+    if not patched:
+        return data, patched
+    return new_text.encode("utf-8"), patched
+
+
+def _warn_sanitized(name: str, patched: list[str]) -> None:
+    logger.warning(
+        "Sanitized %s: blanked non-numeric placeholder values in %d SizingPeriod:DesignDay object(s): %s",
+        name,
+        len(patched),
+        ", ".join(patched),
+    )
 
 
 class DesignDayType(Enum):
@@ -205,6 +250,32 @@ def _classify_design_day(name: str) -> DesignDayType | None:
     return None
 
 
+def _station_dataset(station: WeatherStation, dataset: str) -> WeatherStation:
+    """The dataset of *station*'s physical station named *dataset* (a variant, or just its years).
+
+    Raises:
+        ValueError: If the station has no such dataset.
+    """
+    from .index import StationIndex
+    from .station import newest_first
+
+    def matches(candidate: WeatherStation) -> bool:
+        variant = candidate.dataset_variant.casefold()
+        wanted = dataset.strip().casefold()
+        return variant == wanted or variant.endswith("." + wanted)
+
+    if matches(station):
+        return station
+    siblings = [s for s in StationIndex.load().get_by_wmo(station.wmo) if s.station_key == station.station_key]
+    for candidate in siblings:
+        if matches(candidate):
+            return candidate
+    available = [s.dataset_variant for s in newest_first([station, *siblings])]
+    msg = f"{station.display_name} (WMO {station.wmo}) has no dataset {dataset!r}."
+    msg += f" It has: {', '.join(dict.fromkeys(available))}."
+    raise ValueError(msg)
+
+
 class DesignDayManager:
     """Parse DDY files and inject design day conditions into IDF models.
 
@@ -267,15 +338,21 @@ class DesignDayManager:
 
         Args:
             station: The weather station.
-            dataset: TMYx variant to download.  Defaults to the most recent.
+            dataset: Another dataset of the same station to download instead,
+                named by its [dataset_variant][idfkit.weather.station.WeatherStation.dataset_variant]
+                (``"TMYx.2009-2023"``) or its years (``"2009-2023"``). Defaults
+                to *station*'s own dataset; a search result's ``station`` is
+                already the newest.
             version: EnergyPlus version for schema resolution.
+
+        Raises:
+            ValueError: If the station has no dataset named *dataset*; the
+                message lists the ones it has.
         """
         from .download import WeatherDownloader
 
-        # If a specific dataset is requested we need to find the matching
-        # station entry (same WMO, matching URL).  For now, download whatever
-        # the station's URL points to.
-        _ = dataset  # reserved for future dataset selection
+        if dataset is not None:
+            station = _station_dataset(station, dataset)
         downloader = WeatherDownloader()
         ddy_path = downloader.get_ddy(station)
         return cls(ddy_path, version=version, station=station)
@@ -322,7 +399,7 @@ class DesignDayManager:
         return self._location
 
     def raise_if_empty(self) -> None:
-        """Raise :exc:`NoDesignDaysError` if this DDY has no design days.
+        """Raise [NoDesignDaysError][idfkit.exceptions.NoDesignDaysError] if this DDY has no design days.
 
         When constructed via [from_station][idfkit.weather.designday.DesignDayManager.from_station], the error message includes
         suggestions for nearby stations that may have design day data.
@@ -422,7 +499,7 @@ class DesignDayManager:
 
     def apply_to_model(
         self,
-        model: IDFDocument,
+        model: AnyIDFDocument,
         *,
         heating: Literal["99.6%", "99%", "both"] = "99.6%",
         cooling: Literal["0.4%", "1%", "2%", "all"] = "1%",
@@ -502,7 +579,7 @@ class DesignDayManager:
 
 
 def apply_ashrae_sizing(
-    model: IDFDocument,
+    model: AnyIDFDocument,
     station: WeatherStation,
     *,
     standard: Literal["90.1", "general"] = "general",

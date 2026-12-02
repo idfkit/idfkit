@@ -8,20 +8,32 @@ eager validation during parsing.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
+from ._finite import NON_FINITE_DETAIL, non_finite_fields
+from ._surface_types import is_fenestration_door
+from .exceptions import closest_names
+from .objects import IDFObject, is_blank_slot
 from .schema import SIZING_SENTINELS
+
+__all__ = [
+    "Severity",
+    "ValidationError",
+    "ValidationResult",
+    "validate_document",
+    "validate_object",
+]
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
-    from .document import IDFDocument
-    from .objects import IDFObject
-    from .schema import EpJSONSchema
+    from .document import AnyIDFDocument
+    from .schema import EpJSONSchema, ReferenceKin
 
 
 class Severity(Enum):
@@ -32,7 +44,7 @@ class Severity(Enum):
     INFO = "info"
 
 
-@dataclass
+@dataclass(init=False)
 class ValidationError:
     """
     Represents a validation issue.
@@ -44,6 +56,13 @@ class ValidationError:
         field: Field name where issue was found (if applicable)
         message: Human-readable description
         code: Machine-readable error code
+        obj: The object the issue was found on, or ``None`` for a document-level
+            issue. Types without a Name field (``HVACTemplate:Zone:*``,
+            ``Output:Variable``, ...) have an empty ``obj_name``; use ``obj`` to
+            find, highlight or fix the object itself. It is a plain attribute,
+            not a dataclass field: ``dataclasses.asdict``/``astuple``, equality
+            and pickling leave it out (pickling or deep-copying an error drops
+            it), so serializing errors never copies the owning document.
     """
 
     severity: Severity
@@ -53,8 +72,41 @@ class ValidationError:
     message: str
     code: str
 
+    def __init__(
+        self,
+        severity: Severity,
+        obj_type: str,
+        obj_name: str,
+        field: str | None,
+        message: str,
+        code: str,
+        obj: IDFObject | None = None,
+    ) -> None:
+        self.severity = severity
+        self.obj_type = obj_type
+        self.obj_name = obj_name
+        self.field = field
+        self.message = message
+        self.code = code
+        # Not a dataclass field, so asdict()/astuple()/eq/repr/pickle leave it out (see docstring).
+        self.obj: IDFObject | None = obj
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["obj"] = None
+        return state
+
+    def __copy__(self) -> ValidationError:
+        return ValidationError(
+            self.severity, self.obj_type, self.obj_name, self.field, self.message, self.code, obj=self.obj
+        )
+
     def __str__(self) -> str:
-        location = f"{self.obj_type}:'{self.obj_name}'"
+        if not self.obj_name and self.obj is not None:
+            # A nameless object reads as its repr, which names it by its first set fields.
+            location = repr(self.obj)
+        else:
+            location = f"{self.obj_type}:'{self.obj_name}'"
         if self.field:
             location += f".{self.field}"
         return f"[{self.severity.value.upper()}] {location}: {self.message}"
@@ -97,23 +149,30 @@ class ValidationResult:
         return self.is_valid
 
 
+def _sizing_note(value: Any, choices: Any) -> str:
+    """What to add to an E004 message when *value* is the sizing keyword the field does not name.
+
+    EnergyPlus reads either keyword from IDF, and ``write_epjson`` writes the declared one, so the
+    finding is about the schema, not about whether the model runs. Empty for any other value.
+    """
+    if not (isinstance(value, str) and value.casefold() in SIZING_SENTINELS):
+        return ""
+    declared = [m for m in cast("list[object]", list(choices)) if str(m).casefold() in SIZING_SENTINELS]
+    if len(declared) != 1:
+        return ""
+    return (
+        ". EnergyPlus accepts either sizing keyword from IDF, so this value is not an input error; "
+        f"the schema names '{declared[0]}' for this field, which write_epjson writes"
+    )
+
+
 def _enum_message(value: Any, enum: Any) -> str:
-    """The E004 message. A sizing keyword in a field whose schema names the other one is explained:
-    EnergyPlus reads either from IDF, and ``write_epjson`` writes the declared one, so the finding is
-    about the schema, not about whether the model runs."""
-    message = f"Value '{value}' not in allowed values: {enum}"
-    if isinstance(value, str) and value.casefold() in SIZING_SENTINELS:
-        declared = [m for m in cast("list[object]", list(enum)) if str(m).casefold() in SIZING_SENTINELS]
-        if len(declared) == 1:
-            message += (
-                f". EnergyPlus accepts either sizing keyword from IDF, so this value is not an input error; "
-                f"the schema names '{declared[0]}' for this field, which write_epjson writes"
-            )
-    return message
+    """The E004 message, with the sizing-keyword note when it applies."""
+    return f"Value '{value}' not in allowed values: {enum}" + _sizing_note(value, enum)
 
 
 def validate_document(  # noqa: C901
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     schema: EpJSONSchema | None = None,
     check_references: bool = True,
     check_required: bool = True,
@@ -121,6 +180,7 @@ def validate_document(  # noqa: C901
     check_ranges: bool = True,
     check_singletons: bool = True,
     object_types: list[str] | None = None,
+    check_geometry: bool = True,
 ) -> ValidationResult:
     """
     Validate an IDF document against schema.
@@ -128,12 +188,19 @@ def validate_document(  # noqa: C901
     Args:
         doc: The document to validate
         schema: Schema to validate against (uses doc's schema if not provided)
-        check_references: Check reference integrity
-        check_required: Check required fields
+        check_references: Check reference integrity (``E009``; a missing ``ScheduleTypeLimits``,
+            which EnergyPlus only warns about, is ``W006``), and that each window or glass door
+            names a window construction rather than an opaque one (``E013``)
+        check_required: Check required fields, and report a group-only object such as
+            ``OutdoorAir:NodeList`` that has no entries (``W004``)
         check_types: Check field types
         check_ranges: Check numeric ranges
         check_singletons: Check singleton (maxProperties) constraints
         object_types: Only validate these types (None = all)
+        check_geometry: Warn about a floor whose vertices make it face up, or a roof or
+            ceiling that faces down (``W005``): the surface is upside down, as a clockwise
+            footprint extruded into an inside-out zone is, and EnergyPlus runs it with
+            only a warning and a wrong zone volume
 
     Returns:
         ValidationResult with all issues found
@@ -197,6 +264,7 @@ def validate_document(  # noqa: C901
                             severity=Severity.ERROR,
                             obj_type=obj_type,
                             obj_name=obj_name,
+                            obj=first,
                             field=None,
                             message=f"Singleton type '{obj_type}' has {count} instances (maximum 1 allowed)",
                             code="E010",
@@ -207,6 +275,11 @@ def validate_document(  # noqa: C901
         if obj_type not in doc.collections:
             continue
 
+        # W004 is checked here and not in `_validate_object`: `add()` refuses any finding that
+        # function makes, and an empty group-only object is a normal step in building one up. Only
+        # the finished model is wrong to hold it. Whether the type is group-only is read once.
+        group_only = _group_only_type(schema, obj_type) if check_required else None
+
         for obj in doc.get_collection(obj_type):
             obj_errors = _validate_object(
                 obj,
@@ -215,6 +288,10 @@ def validate_document(  # noqa: C901
                 check_types=check_types,
                 check_ranges=check_ranges,
             )
+            if group_only is not None:
+                empty = _empty_group_only_object(obj, group_only)
+                if empty is not None:
+                    obj_errors.append(empty)
 
             for err in obj_errors:
                 if err.severity == Severity.ERROR:
@@ -224,8 +301,16 @@ def validate_document(  # noqa: C901
                 else:
                     info.append(err)
 
+    if check_geometry:
+        warnings.extend(_validate_surface_orientation(doc, types_to_check))
+
+    # Schedules EnergyPlus refuses as fatal although every field is valid on its own
+    for err in _validate_schedules(doc, types_to_check, check_ranges=check_ranges):
+        errors.append(err)
+
     # Check reference integrity
     if check_references:
+        errors.extend(_validate_window_constructions(doc, types_to_check))
         ref_errors = _validate_references(doc, schema)
         for err in ref_errors:
             if err.severity == Severity.ERROR:
@@ -241,6 +326,248 @@ def validate_document(  # noqa: C901
         len(info),
     )
     return result
+
+
+#: Schedule types whose values ``_schedule_values`` reads, for the type-limits check (``E012``).
+_LIMITED_SCHEDULE_TYPES = ("Schedule:Compact", "Schedule:Constant")
+
+
+def _validate_schedules(doc: AnyIDFDocument, types_to_check: list[str], *, check_ranges: bool) -> list[ValidationError]:
+    """Report schedules EnergyPlus terminates on although each field is valid on its own.
+
+    ``E011``: a ``Schedule:Compact`` that does not cover the year through ``12/31``, or a day
+    through ``Until: 24:00``. ``E012`` (with *check_ranges*): a ``Schedule:Compact`` or
+    ``Schedule:Constant`` value outside the lower or upper limit of its ``ScheduleTypeLimits``.
+    """
+    from .schedules.compact import compact_problems
+
+    findings: list[ValidationError] = []
+    if "Schedule:Compact" in types_to_check:
+        for obj in doc["Schedule:Compact"]:
+            try:
+                problems = compact_problems(obj)
+            except ValueError as e:
+                problems = [f"it cannot be read ({e})"]
+            findings.extend(
+                ValidationError(
+                    severity=Severity.ERROR,
+                    obj_type=obj.obj_type,
+                    obj_name=obj.name,
+                    obj=obj,
+                    field="data",
+                    message=f"{problem[:1].upper()}{problem[1:]}; EnergyPlus stops on this schedule",
+                    code="E011",
+                )
+                for problem in problems
+            )
+    if check_ranges:
+        for obj_type in _LIMITED_SCHEDULE_TYPES:
+            if obj_type not in types_to_check:
+                continue
+            for obj in doc.get_collection(obj_type):
+                finding = _schedule_limit_failure(doc, obj)
+                if finding is not None:
+                    findings.append(finding)
+    return findings
+
+
+#: Surface types read by the orientation check (``W005``), with the field that holds the surface
+#: type (``None``: the type itself says it).
+_HORIZONTAL_SURFACE_TYPES: dict[str, str | None] = {
+    "BuildingSurface:Detailed": "surface_type",
+    "Floor:Detailed": None,
+    "RoofCeiling:Detailed": None,
+}
+
+
+def _validate_surface_orientation(doc: AnyIDFDocument, types_to_check: list[str]) -> list[ValidationError]:
+    """``W005`` for a floor that faces up, or a roof or ceiling that faces down.
+
+    A floor's outward normal points down (tilt 180) and a roof's or ceiling's up (tilt 0).
+    The tilt is read from the vertex order under the document's ``GlobalGeometryRules``
+    entry direction; a sloped surface is reported only once it faces the wrong half-space.
+    """
+    from .geometry import get_surface_coords
+    from .geometry_builders import get_geometry_convention
+
+    found: list[ValidationError] = []
+    clockwise: bool | None = None
+    for obj_type, type_field in _HORIZONTAL_SURFACE_TYPES.items():
+        if obj_type not in types_to_check or obj_type not in doc.collections:
+            continue
+        for obj in doc.get_collection(obj_type):
+            kind = str(obj.get(type_field) or "").lower() if type_field else obj_type.split(":")[0].lower()
+            if kind not in ("floor", "roof", "ceiling", "roofceiling"):
+                continue
+            try:
+                poly = get_surface_coords(obj)
+            except (TypeError, ValueError):
+                continue  # a non-numeric vertex is the type check's to report (E003)
+            if poly is None or poly.area <= 0:
+                continue
+            if clockwise is None:
+                clockwise = get_geometry_convention(doc)[1]
+            tilt = 180.0 - poly.tilt if clockwise else poly.tilt
+            if kind == "floor" and tilt < 89.0:
+                expected, facing = "down (tilt 180)", "up"
+            elif kind != "floor" and tilt > 91.0:
+                expected, facing = "up (tilt 0)", "down"
+            else:
+                continue
+            found.append(
+                ValidationError(
+                    severity=Severity.WARNING,
+                    obj_type=obj_type,
+                    obj_name=obj.name,
+                    obj=obj,
+                    field="vertices",
+                    message=(
+                        f"{'Floor' if kind == 'floor' else 'Roof/ceiling'} faces {facing} (tilt {tilt:.0f}), "
+                        f"its outward normal should point {expected}: the vertices are in reverse order, "
+                        "as a clockwise footprint gives. EnergyPlus reports the surface as upside down "
+                        "and computes a wrong zone volume"
+                    ),
+                    code="W005",
+                )
+            )
+    return found
+
+
+#: Fenestration types whose construction EnergyPlus requires to be a window construction (``E013``).
+#: A ``FenestrationSurface:Detailed`` is one unless its surface type is ``Door``.
+_GLAZED_FENESTRATION_TYPES = (
+    "FenestrationSurface:Detailed",
+    "Window",
+    "GlazedDoor",
+    "Window:Interzone",
+    "GlazedDoor:Interzone",
+)
+
+#: Material types EnergyPlus treats as opaque layers. A construction of these alone is opaque;
+#: any ``WindowMaterial:*`` layer makes it a window construction.
+_OPAQUE_MATERIAL_TYPES = (
+    "Material",
+    "Material:NoMass",
+    "Material:AirGap",
+    "Material:InfraredTransparent",
+    "Material:RoofVegetation",
+)
+
+
+def _construction_layers(construction: IDFObject) -> list[str]:
+    """The layer names of a ``Construction``, outside first, upper-cased as collections index them."""
+    names = [construction.data.get("outside_layer")]
+    names.extend(construction.data.get(f"layer_{i}") for i in range(2, 11))
+    return [name.upper() for name in names if isinstance(name, str) and name]
+
+
+def _opaque_construction_names(doc: AnyIDFDocument) -> set[str]:
+    """The upper-cased names of each ``Construction`` whose every layer is an opaque material."""
+    opaque: set[str] = set()
+    window: set[str] = set()
+    for material_type, materials in doc.collections.items():
+        if material_type in _OPAQUE_MATERIAL_TYPES:
+            opaque.update(obj.name.upper() for obj in materials)
+        elif material_type.startswith("WindowMaterial:"):
+            window.update(obj.name.upper() for obj in materials)
+    only_opaque = opaque - window
+    names: set[str] = set()
+    for construction in doc.collections.get("Construction", ()):
+        layers = _construction_layers(construction)
+        if layers and all(layer in only_opaque for layer in layers):
+            names.add(construction.name.upper())
+    return names
+
+
+def _needs_window_construction(obj: IDFObject) -> bool:
+    """Whether *obj* is glazed fenestration: anything but a ``FenestrationSurface:Detailed`` door."""
+    return not is_fenestration_door(obj)
+
+
+def _validate_window_constructions(doc: AnyIDFDocument, types_to_check: list[str]) -> list[ValidationError]:
+    """``E013`` for a window or glass door whose ``Construction`` has only opaque layers.
+
+    Each field is valid and the reference resolves, but EnergyPlus stops in ``GetSurfaceData``
+    ("has an opaque surface construction"). Only a construction whose every layer names an opaque
+    material is reported: a missing layer is ``E009``'s, and other construction types are not read.
+    """
+    fenestration = [t for t in _GLAZED_FENESTRATION_TYPES if t in types_to_check and t in doc.collections]
+    if not fenestration or "Construction" not in doc.collections:
+        return []
+    opaque = _opaque_construction_names(doc)
+    return [
+        ValidationError(
+            severity=Severity.ERROR,
+            obj_type=obj.obj_type,
+            obj_name=obj.name,
+            obj=obj,
+            field="construction_name",
+            message=(
+                f"Construction '{obj.data['construction_name']}' has only opaque layers, but a window needs a "
+                "window construction (a WindowMaterial layer); EnergyPlus stops on this surface"
+            ),
+            code="E013",
+        )
+        for obj_type in fenestration
+        for obj in doc.collections[obj_type]
+        if isinstance(obj.data.get("construction_name"), str)
+        and str(obj.data["construction_name"]).upper() in opaque
+        and _needs_window_construction(obj)
+    ]
+
+
+def _as_number(value: Any) -> float | None:
+    """*value* as a float when it is an int or float (not a bool), else ``None``."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _schedule_values(obj: IDFObject) -> list[float]:
+    """The values a ``Schedule:Compact`` or ``Schedule:Constant`` can take."""
+    if obj.obj_type == "Schedule:Constant":
+        value = _as_number(obj.data.get("hourly_value"))
+        return [] if value is None else [value]
+    from .schedules.compact import parse_compact
+
+    periods, _ = parse_compact(obj)
+    values: list[float] = []
+    for period in periods:
+        values.extend(tv.value for rule in period.day_rules for tv in rule.time_values)
+        if (period.end_month, period.end_day) == (12, 31):
+            break  # EnergyPlus ignores the periods after the one that reaches 12/31
+    return values
+
+
+def _schedule_limit_failure(doc: AnyIDFDocument, obj: IDFObject) -> ValidationError | None:
+    """``E012`` for the first value of *obj* outside its ``ScheduleTypeLimits``, if any."""
+    limits_name = obj.data.get("schedule_type_limits_name")
+    if not isinstance(limits_name, str) or not limits_name or limits_name not in doc["ScheduleTypeLimits"]:
+        return None
+    limits = doc["ScheduleTypeLimits"][limits_name]
+    lower = _as_number(limits.data.get("lower_limit_value"))
+    upper = _as_number(limits.data.get("upper_limit_value"))
+    if lower is None and upper is None:
+        return None
+    try:
+        schedule_values = _schedule_values(obj)
+    except ValueError:
+        return None  # E011 reports a schedule that cannot be read
+    for value in schedule_values:
+        if (lower is not None and value < lower) or (upper is not None and value > upper):
+            low = "-inf" if lower is None else f"{lower:g}"
+            high = "inf" if upper is None else f"{upper:g}"
+            return ValidationError(
+                severity=Severity.ERROR,
+                obj_type=obj.obj_type,
+                obj_name=obj.name,
+                obj=obj,
+                field="schedule_type_limits_name",
+                message=(
+                    f"Value {value:g} is outside the limits [{low}, {high}] of ScheduleTypeLimits "
+                    f"'{limits.name}'; EnergyPlus stops on this schedule"
+                ),
+                code="E012",
+            )
+    return None
 
 
 def validate_object(
@@ -289,6 +616,52 @@ def validate_object(
     )
 
 
+def field_value_error(obj: IDFObject, field_name: str, value: Any, schema: EpJSONSchema) -> ValidationError | None:
+    """The finding *value* would raise as *obj*'s *field_name*, or None when the schema accepts it.
+
+    The type, choice and range checks ``add()`` applies to each value, for one value about to be
+    assigned. A blank value clears the field and is not checked, nor is a field the schema does not
+    know: whether a name is a field is the caller's question (strict mode, or ``update()``).
+    """
+    rules = _object_rules(schema, obj.obj_type)
+    if rules is None or is_blank_slot(value):
+        return None
+    rule = rules.fields.get(field_name)
+    if rule is None:
+        return None
+    if type(value) in rule.accepts_outright:
+        return None
+    if type(value) is str and value.lower() in rule.accepts_folded:
+        return None
+    return rule.first_error(obj, field_name, value)
+
+
+def name_error(obj: IDFObject, value: str, schema: EpJSONSchema) -> ValidationError | None:
+    """The finding renaming *obj* to *value* would raise, or None when the schema accepts the name.
+
+    A blank or whitespace name on a type whose schema requires one is refused, as ``add()`` refuses it.
+    """
+    if value.strip():
+        return None
+    rules = _object_rules(schema, obj.obj_type)
+    if rules is None or not rules.name_required:
+        return None
+    return _missing_name_error(obj)
+
+
+def _missing_name_error(obj: IDFObject) -> ValidationError:
+    """E001 on the name of *obj*, whose type requires one."""
+    return ValidationError(
+        severity=Severity.ERROR,
+        obj_type=obj.obj_type,
+        obj_name=obj.name,
+        obj=obj,
+        field="name",
+        message="Required field 'name' is missing",
+        code="E001",
+    )
+
+
 def _validate_object(  # noqa: C901
     obj: IDFObject,
     schema: EpJSONSchema,
@@ -309,6 +682,7 @@ def _validate_object(  # noqa: C901
                 severity=Severity.WARNING,
                 obj_type=obj_type,
                 obj_name=obj.name,
+                obj=obj,
                 field=None,
                 message=f"Unknown object type '{obj_type}'",
                 code="W002",
@@ -321,6 +695,10 @@ def _validate_object(  # noqa: C901
 
     # Check required fields
     if check_required:
+        # The name sits outside `data`, so the loop below never sees it. A blank name on a type
+        # whose schema requires one is written as a bare `Zone,`, which EnergyPlus refuses.
+        if rules.name_required and not obj.name.strip():
+            errors.append(_missing_name_error(obj))
         for field_name in rules.required:
             value = data.get(field_name)
             if value is None or value == "":
@@ -329,11 +707,14 @@ def _validate_object(  # noqa: C901
                         severity=Severity.ERROR,
                         obj_type=obj_type,
                         obj_name=obj.name,
+                        obj=obj,
                         field=field_name,
                         message=f"Required field '{field_name}' is missing",
                         code="E001",
                     )
                 )
+        if rules.group_required is not None:
+            errors.extend(_missing_group_keys(obj, *rules.group_required))
 
     # Check field types and ranges
     for field_name, value in data.items():
@@ -348,6 +729,7 @@ def _validate_object(  # noqa: C901
                         severity=Severity.WARNING,
                         obj_type=obj_type,
                         obj_name=obj.name,
+                        obj=obj,
                         field=field_name,
                         message=f"Unknown field '{field_name}'",
                         code="W003",
@@ -355,6 +737,9 @@ def _validate_object(  # noqa: C901
                 )
             continue
         if value is None or value == "":
+            continue
+        if check_types and (non_finite := _non_finite_error(obj, field_name, value)) is not None:
+            errors.extend(non_finite)
             continue
 
         # Most fields constrain nothing but their type, and most values already have it;
@@ -369,6 +754,116 @@ def _validate_object(  # noqa: C901
             errors.append(error)
 
     return errors
+
+
+def _missing_group_keys(obj: IDFObject, wrapper: str, required: tuple[str, ...]) -> list[ValidationError]:
+    """``E001`` for each required key an extensible group of *obj* does not give.
+
+    The field is named as the group reads it, ``vertices[2].vertex_z_coordinate``. Reading such a
+    key raises [MissingRequiredFieldError][idfkit.exceptions.MissingRequiredFieldError] where every release requires it,
+    so ``add()`` refuses the group as it refuses an object without a required field.
+    """
+    groups: Any = obj.data.get(wrapper)
+    if not isinstance(groups, list):
+        return []
+    errors: list[ValidationError] = []
+    for index, group in enumerate(cast("list[Any]", groups)):
+        if not isinstance(group, dict):
+            continue
+        slot = cast("dict[str, Any]", group)
+        for key in required:
+            if is_blank_slot(slot.get(key)):
+                field = f"{wrapper}[{index}].{key}"
+                errors.append(
+                    ValidationError(
+                        severity=Severity.ERROR,
+                        obj_type=obj.obj_type,
+                        obj_name=obj.name,
+                        obj=obj,
+                        field=field,
+                        message=f"Required field '{field}' is missing",
+                        code="E001",
+                    )
+                )
+    return errors
+
+
+@dataclass(frozen=True, slots=True)
+class _GroupOnly:
+    """What ``W004`` needs from a group-only type.
+
+    Attributes:
+        wrapper: The epJSON key of the type's extensible group.
+        required: The first field every entry of the group must give, or None when none is required.
+    """
+
+    wrapper: str
+    required: str | None
+
+
+def _group_only_type(schema: EpJSONSchema, obj_type: str) -> _GroupOnly | None:
+    """The group of *obj_type* when it is a group-only type, or ``None``.
+
+    A group-only type is a nameless type whose only field is an extensible group:
+    ``Output:Diagnostics``, ``Output:Table:SummaryReports``, ``OutdoorAir:NodeList`` and
+    ``EnergyManagementSystem:GlobalVariable``.
+    """
+    cache = schema.get_parsing_cache(obj_type)
+    # ``all_field_names`` lists the fixed fields only; the wrapper is an epJSON key and never one.
+    if cache is None or cache.has_name or not cache.ext_wrapper_key or cache.all_field_names:
+        return None
+    wrapper = cache.ext_wrapper_key
+    # Resolved, since the parsing cache is case-insensitive and the schema lookups are not.
+    canonical = schema.resolve_type_name(obj_type) or obj_type
+    props: dict[str, Any] = (schema.get_inner_schema(canonical) or {}).get("properties", {})
+    items: dict[str, Any] = props.get(wrapper, {}).get("items", {})
+    required: list[str] = items.get("required", [])
+    return _GroupOnly(wrapper=wrapper, required=required[0] if required else None)
+
+
+def _holds_a_value(group: Any) -> bool:
+    """Whether an extensible *group* gives anything: a dict whose slots are all blank gives nothing."""
+    if not isinstance(group, dict):
+        return True
+    return not all(map(is_blank_slot, cast("dict[str, Any]", group).values()))
+
+
+def _empty_group_only_object(obj: IDFObject, group_only: _GroupOnly) -> ValidationError | None:
+    """``W004`` for a group-only object with no entry that gives a value, or ``None``.
+
+    Holding no entries, or only blank ones, a group-only object says nothing. EnergyPlus runs it in
+    epJSON exactly as it runs the model without it, so it is almost always a model left unfinished or
+    a group given under a key the type does not have.
+
+    It is also an object IDF cannot carry. The writer spells it ``Type,;``, since ``Type;`` would run
+    on into the next object, and EnergyPlus reads that as one blank group: a warning for
+    ``Output:Diagnostics``, a Severe for ``Output:Table:SummaryReports``, and refused input for the
+    two types whose group has a required field. A list of blank groups is written the same way, as
+    the writer trims the blank values, so it is reported too.
+    """
+    wrapper = group_only.wrapper
+    groups = obj.data.get(wrapper)
+    if groups and not isinstance(groups, list):
+        return None  # Not a list at all, which the type check reports.
+    if any(map(_holds_a_value, cast("list[Any]", groups or []))):
+        return None
+    message = (
+        f"'{obj.obj_type}' has no '{wrapper}' entries, so it does nothing in EnergyPlus. Give it at "
+        "least one entry or remove it. Written to IDF it becomes one blank entry, which EnergyPlus "
+    )
+    if group_only.required:
+        message += f"refuses because '{group_only.required}' is required."
+    else:
+        message += "warns about or reports as invalid."
+    return ValidationError(
+        severity=Severity.WARNING,
+        obj_type=obj.obj_type,
+        obj_name=obj.name,
+        obj=obj,
+        field=wrapper,
+        message=message,
+        code="W004",
+    )
 
 
 def _validate_field(  # pyright: ignore[reportUnusedFunction]
@@ -432,6 +927,7 @@ def _any_of_failure(
             severity=Severity.ERROR,
             obj_type=obj.obj_type,
             obj_name=obj.name,
+            obj=obj,
             field=field_name,
             message=f"Value '{value}' does not match any valid type",
             code="E002",
@@ -453,7 +949,18 @@ def _any_of_failure(
         failures.append(failure)
 
     # Declaration order: the first branch the value matched on type reports the failure.
-    return failures[0]
+    first = failures[0]
+    if first.code == "E004" and isinstance(value, str):
+        # A string the numeric branch refused and the choice branch did not list. Naming only the
+        # choices, ``not in allowed values: ['', 'Autocalculate']``, hides that a number was expected.
+        kinds = [b.expected_type for b in branches if b.expected_type in ("number", "integer")]
+        if kinds:
+            kind = "a number" if "number" in kinds else "an integer"
+            choices = [c for b in matched for c in (b.enum or []) if c != ""]
+            options = " or ".join(repr(c) for c in choices)
+            if options:
+                first.message = f"Expected {kind} or {options}, got '{value}'" + _sizing_note(value, choices)
+    return first
 
 
 def _branch_constraint_failure(
@@ -474,6 +981,7 @@ def _branch_constraint_failure(
             severity=Severity.ERROR,
             obj_type=obj.obj_type,
             obj_name=obj.name,
+            obj=obj,
             field=field_name,
             message=_enum_message(value, branch.enum),
             code="E004",
@@ -483,6 +991,37 @@ def _branch_constraint_failure(
         return _first_bound_failure(obj, field_name, value, branch.bounds)
 
     return None
+
+
+def _non_finite_error(obj: IDFObject, field_name: str, value: Any) -> list[ValidationError] | None:
+    """``E003`` for each NaN or infinity in *value*, a field's value or its extensible groups.
+
+    ``None`` (not an empty list) when there is none, which is the answer for any value that is not
+    a float or a list, so the per-field cost is two type checks. A NaN satisfies ``number`` and
+    every bound compares false against it, so the type and range checks would pass it.
+    """
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return None
+        found = [(field_name, value)]
+    elif isinstance(value, list):
+        found = list(non_finite_fields({field_name: value}))
+        if not found:
+            return None
+    else:
+        return None
+    return [
+        ValidationError(
+            severity=Severity.ERROR,
+            obj_type=obj.obj_type,
+            obj_name=obj.name,
+            obj=obj,
+            field=name,
+            message=f"Expected a finite number, got {bad!r}; {NON_FINITE_DETAIL}",
+            code="E003",
+        )
+        for name, bad in found
+    ]
 
 
 def _is_numeric(value: Any) -> bool:
@@ -649,6 +1188,7 @@ class _FieldRule:
                     severity=Severity.ERROR,
                     obj_type=obj.obj_type,
                     obj_name=obj.name,
+                    obj=obj,
                     field=field_name,
                     message=f"Expected {self.expected_type}, got {type(value).__name__}",
                     code="E003",
@@ -658,6 +1198,7 @@ class _FieldRule:
                     severity=Severity.ERROR,
                     obj_type=obj.obj_type,
                     obj_name=obj.name,
+                    obj=obj,
                     field=field_name,
                     message=_enum_message(value, self.enum),
                     code="E004",
@@ -774,6 +1315,7 @@ def _bound_error(obj: IDFObject, field_name: str, value: float, bound: _Bound) -
         severity=Severity.ERROR,
         obj_type=obj.obj_type,
         obj_name=obj.name,
+        obj=obj,
         field=field_name,
         message=f"Value {value} {bound.relation} {bound.limit}",
         code=bound.code,
@@ -801,7 +1343,7 @@ def _validate_field_type(  # pyright: ignore[reportUnusedFunction]
 ) -> list[ValidationError]:
     """Report every type and enum violation of a field with a single schema (no ``anyOf``).
 
-    ``anyOf`` fields are handled by :func:`_any_of_failure`, which weighs type, enum and
+    ``anyOf`` fields are handled by ``_any_of_failure``, which weighs type, enum and
     bounds together per branch; routing them here would check the type of one branch
     against the constraints of another.
     """
@@ -815,6 +1357,7 @@ def _validate_field_type(  # pyright: ignore[reportUnusedFunction]
                 severity=Severity.ERROR,
                 obj_type=obj.obj_type,
                 obj_name=obj.name,
+                obj=obj,
                 field=field_name,
                 message=f"Expected {expected_type}, got {type(value).__name__}",
                 code="E003",
@@ -827,6 +1370,7 @@ def _validate_field_type(  # pyright: ignore[reportUnusedFunction]
                 severity=Severity.ERROR,
                 obj_type=obj.obj_type,
                 obj_name=obj.name,
+                obj=obj,
                 field=field_name,
                 message=_enum_message(value, rule.enum),
                 code="E004",
@@ -858,11 +1402,17 @@ class _ObjectRules:
         fields: Compiled rule per known field. A field absent here is an unknown field.
         required: Names the schema marks required.
         contributing: Fields carrying ``reference``, so their value declares a name.
+        group_required: The extensible wrapper key and the keys the schema marks required, with no
+            default, in each of its groups, or None when the type has no group or its groups require
+            nothing.
+        name_required: Whether the schema marks the type's Name ``is_required``.
     """
 
     fields: dict[str, _FieldRule]
     required: set[str]
     contributing: tuple[str, ...]
+    group_required: tuple[str, tuple[str, ...]] | None = None
+    name_required: bool = False
 
 
 # Compiled object-type rules, keyed by schema version then object type.
@@ -873,7 +1423,9 @@ def _object_rules(schema: EpJSONSchema, obj_type: str) -> _ObjectRules | None:
     """Return the compiled rules for *obj_type*, or None if the schema does not know it."""
     by_type = _OBJECT_RULES.get(schema.version)
     if by_type is None:
-        by_type = _OBJECT_RULES[schema.version] = {}
+        # ``setdefault`` rather than a plain store, so threads validating at once share one table
+        # instead of each overwriting the last one's.
+        by_type = _OBJECT_RULES.setdefault(schema.version, {})
 
     rules = by_type.get(obj_type)
     if rules is not None:
@@ -890,9 +1442,37 @@ def _object_rules(schema: EpJSONSchema, obj_type: str) -> _ObjectRules | None:
         fields={name: _compile_field_rule(spec) for name, spec in properties.items() if spec},
         required=set(inner_schema.get("required", [])),
         contributing=tuple(name for name, spec in properties.items() if spec and spec.get("reference")),
+        group_required=_group_required(schema, obj_type, properties),
+        name_required=_name_required(schema, obj_type),
     )
     by_type[obj_type] = rules
     return rules
+
+
+def _name_required(schema: EpJSONSchema, obj_type: str) -> bool:
+    """Whether *obj_type*'s schema marks its Name ``is_required``; False for a type without a Name field."""
+    outer: dict[str, Any] = schema.get_object_schema(obj_type) or {}
+    name_spec: dict[str, Any] = outer.get("name") or {}
+    return bool(name_spec.get("is_required"))
+
+
+def _group_required(
+    schema: EpJSONSchema, obj_type: str, properties: dict[str, Any]
+) -> tuple[str, tuple[str, ...]] | None:
+    """The wrapper key of *obj_type*'s extensible group and the keys each group must give, if any.
+
+    A key the schema requires but gives a default (``surrounding_surface_view_factor``) is left out:
+    EnergyPlus applies the default to a group without it, the group's item type does not require it,
+    and ``add()`` accepts the group as it accepts an object without such a field.
+    """
+    pc = schema.get_parsing_cache(obj_type)
+    wrapper = pc.ext_wrapper_key if pc is not None else None
+    if not wrapper:
+        return None
+    items: dict[str, Any] = properties.get(wrapper, {}).get("items", {})
+    keys: dict[str, Any] = items.get("properties", {})
+    required = tuple(key for key in items.get("required", []) if "default" not in keys.get(key, {}))
+    return (wrapper, required) if required else None
 
 
 # Reference lists that no field anywhere in a schema contributes to, keyed by schema version.
@@ -1004,25 +1584,78 @@ def _is_implicit_remainder_space(target: str, zone_names: set[str]) -> bool:
     return target[: -len(suffix)] in zone_names
 
 
-def _reference_field_spec(schema: EpJSONSchema, obj_type: str, field_name: str) -> dict[str, Any]:
-    """Return the schema spec for a reference field, looking inside extensible groups too.
+#: Built-in fluid names EnergyPlus resolves without a ``FluidProperties:Name``, by the reference
+#: list a field looks them up in, uppercased. A glycol lookup (a loop's or secondary system's
+#: user-defined fluid) finds only ``Water``: ``EthyleneGlycol`` there stops the run ("User Defined
+#: Fluid Type = ETHYLENEGLYCOL, item not found"), since the built-in glycols are reached through a
+#: ``FluidProperties:GlycolConcentration``. A refrigerant lookup finds only ``Steam``.
+_BUILTIN_NAMES: dict[str, frozenset[str]] = {
+    "FluidNames": frozenset({"STEAM"}),
+    "FluidAndGlycolNames": frozenset({"WATER"}),
+}
 
-    A reference field is not always positional: it may live inside an extensible group, where
-    the schema describes it under the array property's ``items.properties`` rather than at the
-    top level of the object's properties.
-    """
-    properties: dict[str, Any] = (schema.get_inner_schema(obj_type) or {}).get("properties", {})
-    spec = properties.get(field_name)
-    if isinstance(spec, dict):
-        return cast("dict[str, Any]", spec)
-    for prop in properties.values():
-        if prop.get("type") != "array":
-            continue
-        inner: dict[str, Any] = prop.get("items", {}).get("properties", {})
-        nested = inner.get(field_name)
-        if isinstance(nested, dict):
-            return cast("dict[str, Any]", nested)
-    return {}
+#: Fields that give property data for a fluid, where every built-in fluid resolves: a
+#: ``FluidProperties:Concentration`` for ``PropyleneGlycol`` (SupermarketSecondary.idf) needs no
+#: ``FluidProperties:Name`` to declare it.
+_BUILTIN_FLUID_DATA_FIELDS: frozenset[tuple[str, str]] = frozenset({
+    ("FLUIDPROPERTIES:CONCENTRATION", "fluid_name"),
+    ("FLUIDPROPERTIES:SATURATED", "fluid_name"),
+    ("FLUIDPROPERTIES:SUPERHEATED", "fluid_name"),
+})
+_BUILTIN_FLUIDS = frozenset({"WATER", "STEAM", "ETHYLENEGLYCOL", "PROPYLENEGLYCOL"})
+
+
+def _is_builtin_name(obj: IDFObject, field_name: str, lists: tuple[str, ...], target: str) -> bool:
+    """Whether EnergyPlus defines the uppercased *target* itself for *field_name* of *obj*."""
+    if (obj.obj_type.upper(), field_name) in _BUILTIN_FLUID_DATA_FIELDS:
+        return target in _BUILTIN_FLUIDS
+    return any(target in _BUILTIN_NAMES.get(name, ()) for name in lists)
+
+
+#: Reference lists whose missing target EnergyPlus only warns about. A schedule naming a
+#: ``ScheduleTypeLimits`` that does not exist runs, its values unchecked against limits.
+_WARN_ONLY_LISTS: dict[tuple[str, ...], str] = {
+    ("ScheduleTypeLimitsNames",): "W006",
+}
+
+
+def _choice(obj: IDFObject, field_name: str, default: str) -> str:
+    """The uppercased choice *obj* holds in *field_name*, or *default* when it is blank."""
+    value = obj.data.get(field_name)
+    return value.strip().upper() if isinstance(value, str) and value.strip() else default.upper()
+
+
+def _afn_wind_pressure_input(doc: AnyIDFDocument) -> bool:
+    """Whether ``AirflowNetwork:SimulationControl`` asks for user-input wind pressure coefficients."""
+    control = doc.collections.get("AirflowNetwork:SimulationControl")
+    first = control.first() if control is not None else None
+    return (
+        first is not None and _choice(first, "wind_pressure_coefficient_type", "SurfaceAverageCalculation") == "INPUT"
+    )
+
+
+#: Modes in which an AirflowNetwork zone or surface reads its temperature setpoint schedule.
+_AFN_SETPOINT_MODES = frozenset({"TEMPERATURE", "ENTHALPY", "ADJACENTTEMPERATURE", "ADJACENTENTHALPY"})
+
+#: Reference fields EnergyPlus reads only in some modes, with the test of whether *obj* is in one.
+#: A name left in a field the chosen mode ignores is never looked up, so it cannot dangle:
+#: CrossVent_1Zone_AirflowNetwork.idf keeps a setpoint schedule that does not exist on a zone
+#: whose ventilation is ``Constant``, and runs without a severe error.
+_MODE_GATED_FIELDS: dict[tuple[str, str], Callable[[AnyIDFDocument, IDFObject], bool]] = {
+    ("AIRFLOWNETWORK:MULTIZONE:ZONE", "ventilation_control_zone_temperature_setpoint_schedule_name"): (
+        lambda _doc, obj: _choice(obj, "ventilation_control_mode", "NoVent") in _AFN_SETPOINT_MODES
+    ),
+    ("AIRFLOWNETWORK:MULTIZONE:SURFACE", "ventilation_control_zone_temperature_setpoint_schedule_name"): (
+        lambda _doc, obj: _choice(obj, "ventilation_control_mode", "ZoneLevel") in _AFN_SETPOINT_MODES
+    ),
+    ("AIRFLOWNETWORK:MULTIZONE:SURFACE", "external_node_name"): lambda doc, _obj: _afn_wind_pressure_input(doc),
+}
+
+
+def _field_in_use(doc: AnyIDFDocument, obj: IDFObject, field_name: str) -> bool:
+    """Whether EnergyPlus reads *field_name* of *obj*, given the modes *obj* and *doc* choose."""
+    gate = _MODE_GATED_FIELDS.get((obj.obj_type.upper(), field_name))
+    return gate is None or gate(doc, obj)
 
 
 @dataclass(frozen=True)
@@ -1035,9 +1668,21 @@ class _DeclaredNames:
     containers: set[str]
     #: Zone names, the only thing an implicit remainder space can be built from.
     zones: set[str]
+    #: Reference list -> the names declared into it. A reference field accepts only these.
+    by_list: dict[str, set[str]]
+    #: Name -> the object types that declare it, for the message when a field names the wrong type.
+    types_by_name: dict[str, set[str]]
+    #: Name -> the reference lists it is declared into.
+    lists_by_name: dict[str, set[str]]
 
 
-def _declared_names(doc: IDFDocument, schema: EpJSONSchema) -> _DeclaredNames:
+def _contributed_lists(schema: EpJSONSchema, obj_type: str, field_name: str) -> list[str]:
+    """The reference lists a field carrying ``reference`` declares its value into."""
+    spec = schema.get_field_schema(obj_type, field_name) or {}
+    return list(spec.get("reference") or [])
+
+
+def _declared_names(doc: AnyIDFDocument, schema: EpJSONSchema) -> _DeclaredNames:
     """Collect the names a document declares.
 
     An object usually declares its name through its name field, but not always. A field may
@@ -1048,58 +1693,208 @@ def _declared_names(doc: IDFDocument, schema: EpJSONSchema) -> _DeclaredNames:
     `obj.name` makes those declarations invisible and reports every reference to them as
     dangling. Eleven fields in the 26.1.0 schema declare a reference this way.
     """
-    declared = _DeclaredNames(all_names=set(), containers=set(), zones=set())
+    declared = _DeclaredNames(
+        all_names=set(), containers=set(), zones=set(), by_list={}, types_by_name={}, lists_by_name={}
+    )
+
+    def declare(name_upper: str, obj_type: str, lists: Iterable[str]) -> None:
+        declared.all_names.add(name_upper)
+        declared.types_by_name.setdefault(name_upper, set()).add(obj_type)
+        name_lists = declared.lists_by_name.setdefault(name_upper, set())
+        for ref_list in lists:
+            name_lists.add(ref_list)
+            declared.by_list.setdefault(ref_list, set()).add(name_upper)
+
     for obj_type, collection in doc.collections.items():
         rules = _object_rules(schema, obj_type)
-        contributing = rules.contributing if rules is not None else ()
+        contributing = [
+            (field_name, _contributed_lists(schema, obj_type, field_name))
+            for field_name in (rules.contributing if rules is not None else ())
+        ]
         type_upper = obj_type.upper()
         # A type without a Name field declares nothing through ``obj.name``: a name stored on
         # one is dropped on write, so a reference to it would dangle in EnergyPlus.
         type_has_name = schema.has_name(obj_type)
+        name_lists = schema.get_name_reference_lists(obj_type)
         for obj in collection:
             if type_has_name and obj.name:
                 name_upper = obj.name.upper()
-                declared.all_names.add(name_upper)
+                declare(name_upper, obj_type, name_lists)
                 if type_upper in ("ZONE", "SPACE"):
                     declared.containers.add(name_upper)
                 if type_upper == "ZONE":
                     declared.zones.add(name_upper)
-            for field_name in contributing:
+            for field_name, lists in contributing:
                 value = obj.data.get(field_name)
                 if isinstance(value, str) and value:
-                    declared.all_names.add(value.upper())
+                    declare(value.upper(), obj_type, lists)
     return declared
 
 
+class _ReferenceResolver:
+    """Decides, per reference, whether its field's ``object_list`` accepts the name it holds.
+
+    Holds the per-field and per-list lookups, so a document with thousands of references to a
+    few lists reads the schema once per field and builds each accepted-name set once.
+    """
+
+    def __init__(self, schema: EpJSONSchema, declared: _DeclaredNames) -> None:
+        self._schema = schema
+        self._declared = declared
+        self._unpopulated = _unpopulated_reference_lists(schema)
+        self._lists_by_field: dict[tuple[str, str], tuple[str, ...]] = {}
+        # None for lists that accept any declared name: no object_list, or one mixing type-name
+        # lists nothing populates with name lists.
+        self._valid_by_lists: dict[tuple[str, ...], set[str] | None] = {}
+        self._kin_by_lists: dict[tuple[str, ...], ReferenceKin] = {}
+
+    def field_lists(self, obj_type: str, field_name: str) -> tuple[str, ...]:
+        """The ``object_list`` of a reference field, inside an extensible group or not."""
+        key = (obj_type, field_name)
+        lists = self._lists_by_field.get(key)
+        if lists is None:
+            lists = tuple(self._schema.get_reference_field_object_list(obj_type, field_name) or ())
+            self._lists_by_field[key] = lists
+        return lists
+
+    def _valid_names(self, lists: tuple[str, ...]) -> set[str]:
+        if lists not in self._valid_by_lists:
+            if not lists or any(name in self._unpopulated for name in lists):
+                self._valid_by_lists[lists] = None
+            else:
+                by_list = self._declared.by_list
+                self._valid_by_lists[lists] = set[str]().union(*(by_list.get(name, set()) for name in lists))
+        valid = self._valid_by_lists[lists]
+        return self._declared.all_names if valid is None else valid
+
+    def _akin(self, lists: tuple[str, ...], target: str, types: list[str]) -> bool:
+        kin = self._kin_by_lists.get(lists)
+        if kin is None:
+            kin = self._kin_by_lists[lists] = self._schema.get_reference_kin(lists)
+        target_lists = self._declared.lists_by_name.get(target, set())
+        return any(kin.admits(obj_type, target_lists) for obj_type in types)
+
+    def resolves(self, lists: tuple[str, ...], target: str) -> bool:
+        """Whether a field with *lists* accepts the uppercased name *target*."""
+        # A field whose every list is unpopulated names object TYPES, which no object declares.
+        if lists and all(name in self._unpopulated for name in lists):
+            return True
+        if target in self._valid_names(lists):
+            return True
+        declared = self._declared
+        types = self.declaring_types(target)
+        if types and self._akin(lists, target, types):
+            return True
+        return _is_zonelist_expanded_name(target, declared.containers, declared.all_names) or (
+            _is_implicit_remainder_space(target, declared.zones)
+        )
+
+    def declaring_types(self, target: str) -> list[str]:
+        """The object types that declare the uppercased name *target*, sorted."""
+        return sorted(self._declared.types_by_name.get(target, ()))
+
+
 def _validate_references(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     schema: EpJSONSchema,
 ) -> list[ValidationError]:
-    """Validate all object references."""
-    errors: list[ValidationError] = []
-    declared = _declared_names(doc, schema)
-    valid_names = declared.all_names
+    """Validate all object references.
 
-    # Check for dangling references, skipping fields whose reference list nothing populates.
-    unpopulated = _unpopulated_reference_lists(schema)
-    for obj, field_name, target in doc.references.get_dangling_references(valid_names):
-        field_spec = _reference_field_spec(schema, obj.obj_type, field_name)
-        lists: list[str] = field_spec.get("object_list") or []
-        if lists and all(name in unpopulated for name in lists):
+    A reference resolves to a name in one of its field's ``object_list`` reference lists, or to an
+    object akin to them (see [ReferenceKin][idfkit.schema.ReferenceKin]), as EnergyPlus resolves
+    it. A schedule field naming a Zone, or a construction field naming a Material, is as broken as
+    one naming nothing: EnergyPlus rejects both.
+    """
+    errors: list[ValidationError] = []
+    resolver = _ReferenceResolver(schema, _declared_names(doc, schema))
+    candidates_by_lists: dict[tuple[str, ...], list[str]] = {}
+    # Removing one widely referenced object leaves thousands of edges to the same target: the
+    # did-you-mean search runs once per (target, reference lists), not once per edge.
+    suggestions: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    for obj, field_name, target in doc.references.iter_references():
+        key = resolver.field_lists(obj.obj_type, field_name)
+        if (
+            resolver.resolves(key, target)
+            or _is_builtin_name(obj, field_name, key, target)
+            or not _field_in_use(doc, obj, field_name)
+        ):
             continue
-        if _is_zonelist_expanded_name(target, declared.containers, valid_names):
-            continue
-        if _is_implicit_remainder_space(target, declared.zones):
-            continue
+        lists = list(key)
+        if key not in candidates_by_lists:
+            candidates_by_lists[key] = _reference_candidates(doc, schema, lists)
+        value = _typed_value(obj, field_name, target)
+        suggestion_key = (target, key)
+        if suggestion_key not in suggestions:
+            suggestions[suggestion_key] = closest_names(value, candidates_by_lists[key], n=3)
+        message = _dangling_message(value, lists, suggestions[suggestion_key], resolver.declaring_types(target))
+        warn_code = _WARN_ONLY_LISTS.get(key)
+        if warn_code is not None:
+            stop = "" if message.endswith("?") else "."
+            message = f"{message}{stop} EnergyPlus only warns, and does not check the values against limits"
         errors.append(
             ValidationError(
-                severity=Severity.ERROR,
+                severity=Severity.ERROR if warn_code is None else Severity.WARNING,
                 obj_type=obj.obj_type,
                 obj_name=obj.name,
+                obj=obj,
                 field=field_name,
-                message=f"Reference to non-existent object '{target}'",
-                code="E009",
+                message=message,
+                code=warn_code or "E009",
             )
         )
 
     return errors
+
+
+def _typed_value(obj: IDFObject, field_name: str, target: str) -> str:
+    """The value *obj* holds for the reference *target*, as the user typed it.
+
+    The reference graph keys a reference by its uppercased value; the message quotes the field's
+    own spelling. A field inside an extensible group is found in the object's groups.
+    """
+    values: list[Any] = [obj.data.get(field_name)]
+    for group_list in obj.data.values():
+        if isinstance(group_list, list):
+            values.extend(
+                cast("dict[str, Any]", group).get(field_name)
+                for group in cast("list[Any]", group_list)
+                if isinstance(group, dict)
+            )
+    for value in values:
+        if isinstance(value, str) and value.strip().upper() == target:
+            return value.strip()
+    return target
+
+
+def _reference_candidates(doc: AnyIDFDocument, schema: EpJSONSchema, lists: list[str]) -> list[str]:
+    """The names the document's objects give the reference lists *lists*, the field's ``object_list``."""
+    names: dict[str, str] = {}
+    for ref_list in lists:
+        for obj_type in schema.get_types_providing_reference(ref_list):
+            collection = doc.collections.get(obj_type)
+            if collection is None:
+                continue
+            for candidate in collection:
+                if candidate.name:
+                    names.setdefault(candidate.name.upper(), candidate.name)
+    return list(names.values())
+
+
+def _dangling_message(value: str, lists: list[str], close: list[str], wrong_types: list[str] | None = None) -> str:
+    """The E009 message: the missing name, the reference list it was looked up in, and the closest names.
+
+    *wrong_types* are the object types that do declare the name, when it exists but is not in
+    any of the field's reference lists.
+    """
+    if wrong_types:
+        kinds = " and ".join(f"{'an' if t[0] in 'AEIOU' else 'a'} {t}" for t in wrong_types)
+        message = f"Reference to '{value}', which is {kinds}"
+        if lists:
+            message += f", not in {' or '.join(lists)}"
+    else:
+        message = f"Reference to non-existent object '{value}'"
+        if lists:
+            message += f" (looked up in {' or '.join(lists)})"
+    if close:
+        message += ". Did you mean " + " or ".join(f"'{name}'" for name in close) + "?"
+    return message

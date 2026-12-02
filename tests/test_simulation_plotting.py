@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from idfkit.exceptions import ResultLookupError
 from idfkit.simulation.parsers.sql import TabularRow, TimeSeriesResult
 from idfkit.simulation.plotting import PlotBackend, get_default_backend
 
@@ -264,6 +265,7 @@ class MockSQLResult:
     ) -> None:
         self._timeseries = timeseries_data or {}
         self._tabular = tabular_data or []
+        self.many_calls = 0
 
     def get_timeseries(
         self,
@@ -277,6 +279,14 @@ class MockSQLResult:
             return self._timeseries[key]
         raise KeyError(f"Variable not found: {variable_name!r} (key={key_value!r})")  # noqa: TRY003
 
+    def get_timeseries_many(
+        self,
+        series: Sequence[tuple[str, str, str | None]],
+        environment: str | None = None,
+    ) -> list[TimeSeriesResult]:
+        self.many_calls += 1
+        return [self.get_timeseries(name, key, frequency) for name, key, frequency in series]
+
     def get_tabular_data(
         self,
         report_name: str | None = None,
@@ -287,6 +297,9 @@ class MockSQLResult:
             result = [r for r in result if r.report_name == report_name]
         if table_name:
             result = [r for r in result if r.table_name == table_name]
+        if not result and (report_name or table_name):
+            # As SQLResult does: a filter that matches nothing raises rather than returning [].
+            raise ResultLookupError(f"No tabular report {report_name!r}")  # noqa: TRY003
         return result
 
 
@@ -373,6 +386,7 @@ class TestPlotTemperatureProfile:
 
         result = plot_temperature_profile(sql, ["ZONE 1", "ZONE 2"], backend=backend)  # type: ignore[arg-type]
 
+        assert sql.many_calls == 1  # every zone in one read
         assert len(backend.calls) == 1
         method, args, _ = backend.calls[0]
         assert method == "multi_line"
@@ -824,6 +838,75 @@ class TestVisualizationsDefaultBackend:
 
 class TestPlotEnergyBalanceEdgeCases:
     """Tests for edge cases in plot_energy_balance."""
+
+    @staticmethod
+    def _row(end_use: str, column: str, units: str, value: str) -> TabularRow:
+        return TabularRow(
+            "AnnualBuildingUtilityPerformanceSummary", "Entire Facility", "End Uses", end_use, column, units, value
+        )
+
+    def test_missing_report_raises(self) -> None:
+        """A database without the end-use report raises ResultLookupError, not an empty chart."""
+        from idfkit.simulation.plotting.visualizations import plot_energy_balance
+
+        sql = MockSQLResult(tabular_data=[])
+        backend = MockBackend()
+        with pytest.raises(ResultLookupError):
+            plot_energy_balance(sql, backend=backend)  # type: ignore[arg-type]
+        assert backend.calls == []
+
+    def test_water_volume_not_added_to_energy(self) -> None:
+        """The Water column (m3) is not energy and must not be summed into the GJ bars."""
+        from idfkit.simulation.plotting.visualizations import plot_energy_balance
+
+        sql = MockSQLResult(
+            tabular_data=[
+                self._row("Water Systems", "Electricity", "GJ", "       60.53"),
+                self._row("Water Systems", "Water", "m3", "      498.27"),
+            ]
+        )
+        backend = MockBackend()
+        plot_energy_balance(sql, backend=backend)  # type: ignore[arg-type]
+
+        _, args, kwargs = backend.calls[0]
+        assert args[0] == ["Water Systems"]
+        assert abs(args[1][0] - 60.53) < 1e-9
+        assert kwargs["ylabel"] == "Energy (GJ)"
+
+    def test_ip_units_label(self) -> None:
+        """An IP report is labelled kBtu, not GJ, and its gallons of water are dropped."""
+        from idfkit.simulation.plotting.visualizations import plot_energy_balance
+
+        sql = MockSQLResult(
+            tabular_data=[
+                self._row("Heating", "Natural Gas", "kBtu", "1000.0"),
+                self._row("Water Systems", "Water", "gal", "5000.0"),
+            ]
+        )
+        backend = MockBackend()
+        plot_energy_balance(sql, backend=backend)  # type: ignore[arg-type]
+
+        _, args, kwargs = backend.calls[0]
+        assert args[0] == ["Heating"]
+        assert kwargs["ylabel"] == "Energy (kBtu)"
+
+    def test_mixed_energy_units_converted(self) -> None:
+        """InchPoundExceptElectricity reports kWh beside kBtu; both are converted to the majority unit."""
+        from idfkit.simulation.plotting.visualizations import plot_energy_balance
+
+        sql = MockSQLResult(
+            tabular_data=[
+                self._row("Heating", "Natural Gas", "kBtu", "100.0"),
+                self._row("Cooling", "Natural Gas", "kBtu", "100.0"),
+                self._row("Heating", "Electricity", "kWh", "1.0"),
+            ]
+        )
+        backend = MockBackend()
+        plot_energy_balance(sql, backend=backend)  # type: ignore[arg-type]
+
+        _, args, kwargs = backend.calls[0]
+        assert kwargs["ylabel"] == "Energy (kBtu)"
+        assert abs(dict(zip(args[0], args[1], strict=True))["Heating"] - (100.0 + 3.412141633)) < 1e-6
 
     def test_skips_empty_row_names(self) -> None:
         """Rows with empty row_name are skipped."""

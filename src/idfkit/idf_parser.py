@@ -11,6 +11,7 @@ Features:
 
 from __future__ import annotations
 
+import codecs
 import logging
 import mmap
 import re
@@ -18,18 +19,43 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Generic, cast
 
 from .cst import CSTNode, DocumentCST
-from .document import IDFDocument
-from .exceptions import IDFParseError, ParseDiagnostic, ParseDiagnosticCode, VersionNotFoundError
+from .document import AnyIDFDocument, IDFDocument
+from .exceptions import (
+    FileFormatError,
+    IDFParseError,
+    ParseDiagnostic,
+    ParseDiagnosticCode,
+    VersionNotFoundError,
+)
 from .objects import IDFObject
 from .schema import SIZING_SENTINELS
+
+__all__ = [
+    "IDFParser",
+    "ParseResult",
+    "get_idf_version",
+    "iter_idf_objects",
+    "parse_idf",
+    "parse_idf_with_diagnostics",
+]
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from typing_extensions import TypeVar
+
     from .schema import EpJSONSchema, ParsingCache
+
+    # The document type a ParseResult carries: what every release has, unless the loader was told the
+    # release (load_idf_with_diagnostics(path, as_type=...) or since=/before=).
+    _DocT = TypeVar("_DocT", bound=AnyIDFDocument, default=AnyIDFDocument, covariant=True)
+else:
+    from typing import TypeVar
+
+    _DocT = TypeVar("_DocT", covariant=True)
 
 # Regex patterns for parsing
 # Components past the patch are accepted and ignored: DesignBuilder writes
@@ -40,6 +66,66 @@ _VERSION_PATTERN = re.compile(
 )
 
 _COMMENT_PATTERN = re.compile(rb"!.*$", re.MULTILINE)
+
+# epJSON is a JSON object, so its first non-space byte is '{'; IDF text never starts with one.
+_EPJSON_START = re.compile(rb"(?:\xef\xbb\xbf)?\s*\{")
+
+_UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def _search_version(content: bytes) -> re.Match[bytes] | None:
+    """The first ``Version`` object in *content*, ignoring any that sits inside a ``!`` comment.
+
+    A comment such as ``! Upgraded from Version,9.0;`` must not choose the schema: the document's
+    version comes from the real object, and a schema of another release would read its fields at
+    the wrong positions.
+    """
+    # Most files state their version once, outside any comment: accept the first match whose line
+    # has no `!` before it, which costs no copy of the file. IDF has no quoting, so a `!` always
+    # opens a comment.
+    pos = 0
+    while (match := _VERSION_PATTERN.search(content, pos)) is not None:
+        line_start = content.rfind(b"\n", 0, match.start()) + 1
+        if b"!" not in content[line_start : match.start()]:
+            return match
+        pos = match.end()
+    # Every match was commented out, or a comment splits the object (`Version, !- id` then `24.1;`
+    # on the next line): search the text without its comments.
+    return _VERSION_PATTERN.search(_COMMENT_PATTERN.sub(b"", content))
+
+
+def _is_utf8(name: str) -> bool:
+    """Whether the codec *name* is UTF-8, with or without the byte-order mark."""
+    return codecs.lookup(name).name in ("utf-8", "utf-8-sig")
+
+
+def _resolve_encoding(content: bytes, requested: str | None) -> tuple[bytes, str, str]:
+    """The text of an IDF file, the codec to decode it with, and the codec to write it back with.
+
+    With no *requested* codec, the file is read as UTF-8 when its bytes are valid UTF-8 and hold
+    more than ASCII, and as latin-1 otherwise, which is what EnergyPlus writes. A leading UTF-8
+    byte-order mark is dropped from the text and remembered in the write codec (``utf-8-sig``), so
+    a lossless round trip writes it back. A *requested* codec is used as given, except that a UTF-8
+    one (``utf-8`` or ``utf-8-sig``) drops a mark the file has and writes one back only then.
+    """
+    has_bom = content.startswith(_UTF8_BOM)
+    if requested is None:
+        if has_bom:
+            return content[len(_UTF8_BOM) :], "utf-8", "utf-8-sig"
+        if content.isascii():
+            return content, "latin-1", "latin-1"
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            return content, "latin-1", "latin-1"
+        return content, "utf-8", "utf-8"
+    if _is_utf8(requested):
+        # The mark is written back only when the file had one, whichever UTF-8 codec was named.
+        if has_bom:
+            return content[len(_UTF8_BOM) :], "utf-8", "utf-8-sig"
+        return content, "utf-8", "utf-8"
+    return content, requested, requested
+
 
 # Pattern to match IDF objects: "ObjectType, field1, field2, ..., fieldN;"
 # Handles multi-line objects and comments
@@ -68,6 +154,11 @@ _UNTERMINATED_EXCERPT = 40
 #: The object type at the start of an unterminated tail, read the way group 1 of `_OBJECT_PATTERN`
 #: reads it, so a tail that does not open like an object is reported with no type.
 _TAIL_TYPE_PATTERN = re.compile(rb"([A-Za-z/*][A-Za-z0-9:_ /*\-]*?)\s*,")
+
+#: A line break straight after a value, with no `,` before it: the first sign of an object whose `;` is
+#: missing, so that the next object's type was read as part of the value (``0\nMaterial``). Rare in a
+#: well-formed file, which ends each line with `,` or `;`, so the fields are only examined when it hits.
+_VALUE_THEN_LINE_BREAK = re.compile(r"[^,\s][ \t\r]*\n")
 
 # Pattern to split fields (handles inline comments)
 _FIELD_SPLIT_PATTERN = re.compile(rb"\s*,\s*")
@@ -107,16 +198,25 @@ _CST_TYPE_NAME_RE = re.compile(r"^(?:![^\n]*\n)*([^;!,\n]*),", re.MULTILINE)
 
 
 def _coerce_value_fast(field_type: str | None, value: str) -> Any:
-    """Coerce a field value using a pre-resolved type string."""
+    """Coerce a field value using a pre-resolved type string.
+
+    ``nan``, ``inf`` and ``infinity`` are left as text, as any other word is: ``float()`` reads them,
+    but EnergyPlus does not, and neither format can write them back as a number.
+    """
     if field_type == "number":
         try:
-            return float(value)
+            number = float(value)
         except ValueError:
             return value
+        # `x - x` is 0.0 for every finite float and NaN for NaN and both infinities. Cheaper than a
+        # call to math.isfinite on the parser's hottest line.
+        return number if number - number == 0.0 else value
     if field_type == "integer":
         try:
             number = float(value)
         except ValueError:
+            return value
+        if number - number != 0.0:
             return value
         # A fractional value is kept as written rather than truncated, so validation can report it.
         return int(number) if number.is_integer() else number
@@ -156,7 +256,7 @@ def _string_is_legal(obj_schema: dict[str, Any] | None, field_name: str, value: 
     """Whether *value*, a string the numeric coercion rejected, is legal for this field anyway.
 
     Two things make a string legal. Either it is a sizing sentinel, which any numeric field takes
-    whatever its own enum says (see :data:`_SIZING_SENTINELS`), or the field declares an
+    whatever its own enum says (see ``_SIZING_SENTINELS``), or the field declares an
     ``anyOf`` whose string branch admits it.
 
     Consulted only when coercion has already failed, so the parse path pays nothing for it.
@@ -195,10 +295,37 @@ def _string_is_legal(obj_schema: dict[str, Any] | None, field_name: str, value: 
     return False
 
 
+def _detect_newline(content: bytes) -> str:
+    """The line ending of *content*: CRLF when its first line ends with one, else LF."""
+    first = content.find(b"\n")
+    return "\r\n" if first > 0 and content[first - 1 : first] == b"\r" else "\n"
+
+
+def _swallowed_field_name(pc: ParsingCache, index: int) -> str:
+    """Name the field at *index* in an object's raw values, extensible fields included.
+
+    A value past the fixed fields is named by its extensible field and group, such as
+    ``'vertex_z_coordinate (vertices item 4)'``, since that is where a ``;`` most often goes missing.
+    """
+    if pc.has_name:
+        if index == 0:
+            return "name"
+        index -= 1
+    field_names = pc.field_names if pc.has_name else pc.all_field_names
+    if index < len(field_names):
+        return field_names[index]
+    ext_index = index - len(field_names)
+    if pc.extensible and pc.ext_size > 0 and pc.ext_field_names:
+        group, slot = divmod(ext_index, pc.ext_size)
+        if slot < len(pc.ext_field_names):
+            return f"{pc.ext_field_names[slot]} ({pc.ext_wrapper_key or 'extensible'} item {group + 1})"
+    return f"field {index + 1 + (1 if pc.has_name else 0)}"
+
+
 def _field_offset(fields_raw: str, index: int) -> int | None:
     """Character offset in *fields_raw* where field *index* begins, or None if it runs out.
 
-    Walks the text the way :meth:`IDFParser._parse_fields` does, stepping over ``!`` comments so a
+    Walks the text the way ``IDFParser._parse_fields`` does, stepping over ``!`` comments so a
     comma inside one is not counted as a separator. Only called when a finding is being built, so
     the cost lands on the malformed object rather than on every field of every object.
     """
@@ -226,8 +353,11 @@ def _field_offset(fields_raw: str, index: int) -> int | None:
     return None if index else 0
 
 
-@dataclass(frozen=True, slots=True)
-class ParseResult:
+# No slots=True, as for MigrationReport: on Python 3.10 a frozen dataclass rebuilt with slots cannot
+# be constructed through a subscripted alias (ParseResult[X](...)), because the alias sets
+# __orig_class__ and the generated __setattr__'s super() refers to the class before rebuild.
+@dataclass(frozen=True)
+class ParseResult(Generic[_DocT]):
     """A document, and the recoverable findings from the parse that produced it.
 
     What `load_idf_with_diagnostics` hands back. The findings here are the ones that did NOT stop
@@ -237,9 +367,14 @@ class ParseResult:
 
     Field names match the other language's `ParseResult` exactly, so a reader moving between the
     two reads the same two names in the same order.
+
+    Generic in the document's type: ``ParseResult`` alone carries an ``AnyIDFDocument``, since a
+    file's release is known only once it is read, and
+    ``load_idf_with_diagnostics(path, as_type=IDFDocumentV9_4)`` returns a
+    ``ParseResult[IDFDocumentV9_4]``.
     """
 
-    document: IDFDocument
+    document: _DocT
     diagnostics: tuple[ParseDiagnostic, ...]
 
 
@@ -247,11 +382,12 @@ def parse_idf(
     filepath: Path | str,
     schema: EpJSONSchema | None = None,
     version: tuple[int, int, int] | None = None,
-    encoding: str = "latin-1",
+    encoding: str | None = None,
     strict_parsing: bool = True,
     strict: bool = True,
     *,
     preserve_formatting: bool = False,
+    normalize_choices: bool = True,
 ) -> IDFDocument:
     """
     Parse an IDF file into an IDFDocument.
@@ -260,15 +396,23 @@ def parse_idf(
         filepath: Path to the IDF file
         schema: Optional EpJSONSchema for field ordering and type coercion
         version: Optional version override (auto-detected if not provided)
-        encoding: File encoding (default: latin-1 for compatibility)
+        encoding: File encoding. ``None`` (the default) reads the file as UTF-8 when its bytes
+            are valid UTF-8, and as latin-1 otherwise. A leading UTF-8 byte-order mark is dropped.
+            The document remembers the encoding, and [save_idf][idfkit.writers.save_idf] writes it
+            back unless told otherwise.
         strict_parsing: If True, fail fast on malformed objects (default: True)
         strict: When ``True``, accessing or setting an unknown field name on any
-            IDFObject raises :class:`~idfkit.exceptions.InvalidFieldError` instead
-            of returning ``None``.
+            IDFObject raises [InvalidFieldError][idfkit.exceptions.InvalidFieldError] instead
+            of returning ``None``, and assigning a value the schema refuses raises
+            [ValidationFailedError][idfkit.exceptions.ValidationFailedError], as ``add()`` does.
         preserve_formatting: If ``True``, build a Concrete Syntax Tree (CST)
             so that writing the document back preserves original formatting,
             comments, and whitespace for unmodified objects.  The default
             code path is unchanged — no performance penalty when ``False``.
+        normalize_choices: When ``True`` (the default), each choice value is stored in the
+            spelling its schema declares, whatever case the file used: ``WALL`` reads back
+            ``"Wall"``, as the field's ``Literal`` type says. ``False`` keeps the file's text.
+            Either way, a ``preserve_formatting=True`` write emits unmodified objects verbatim.
 
     Returns:
         Parsed IDFDocument
@@ -308,18 +452,21 @@ def parse_idf(
         raise FileNotFoundError(f"IDF file not found: {filepath}")  # noqa: TRY003
 
     parser = IDFParser(filepath, schema, encoding, strict_parsing=strict_parsing)
-    return parser.parse(version, strict=strict, preserve_formatting=preserve_formatting)
+    return parser.parse(
+        version, strict=strict, preserve_formatting=preserve_formatting, normalize_choices=normalize_choices
+    )
 
 
 def parse_idf_with_diagnostics(
     filepath: Path | str,
     schema: EpJSONSchema | None = None,
     version: tuple[int, int, int] | None = None,
-    encoding: str = "latin-1",
+    encoding: str | None = None,
     *,
     strict: bool = True,
     preserve_formatting: bool = False,
-) -> ParseResult:
+    normalize_choices: bool = True,
+) -> ParseResult[IDFDocument]:
     """Parse an IDF file, keeping the findings that did not stop the parse.
 
     The same work `parse_idf(..., strict_parsing=False)` does, handing back the recoverable
@@ -331,6 +478,8 @@ def parse_idf_with_diagnostics(
 
     Every logging announcement fires exactly as it does today. A caller with a handler installed
     sees no change (FR-014); this is a second way to reach the same findings, not a replacement.
+
+    `encoding` and `normalize_choices` are the parameters of [parse_idf][idfkit.idf_parser.parse_idf].
     """
     filepath = Path(filepath)
 
@@ -338,7 +487,9 @@ def parse_idf_with_diagnostics(
         raise FileNotFoundError(f"IDF file not found: {filepath}")  # noqa: TRY003
 
     parser = IDFParser(filepath, schema, encoding, strict_parsing=False)
-    document = parser.parse(version, strict=strict, preserve_formatting=preserve_formatting)
+    document = parser.parse(
+        version, strict=strict, preserve_formatting=preserve_formatting, normalize_choices=normalize_choices
+    )
     return ParseResult(document=document, diagnostics=parser.diagnostics)
 
 
@@ -349,26 +500,43 @@ class IDFParser:
     Uses memory mapping for large files and regex for tokenization.
     """
 
-    __slots__ = ("_content", "_diagnostics", "_encoding", "_filepath", "_schema", "_strict_parsing")
+    __slots__ = (
+        "_content",
+        "_diagnostics",
+        "_encoding",
+        "_filepath",
+        "_normalize_choices",
+        "_requested_encoding",
+        "_schema",
+        "_strict_parsing",
+    )
 
     _filepath: Path
     _schema: EpJSONSchema | None
+    #: The codec the parse in progress decodes with: the requested one, else the detected one.
     _encoding: str
+    #: The codec the caller asked for, or ``None`` to detect it from each file's bytes.
+    _requested_encoding: str | None
     _content: bytes | None
     _strict_parsing: bool
     _diagnostics: list[ParseDiagnostic]
+    #: Whether the parse in progress stores choices in their schema's spelling; set by
+    #: [parse][idfkit.idf_parser.IDFParser.parse].
+    _normalize_choices: bool
 
     def __init__(
         self,
         filepath: Path,
         schema: EpJSONSchema | None = None,
-        encoding: str = "latin-1",
+        encoding: str | None = None,
         strict_parsing: bool = True,
     ):
         self._filepath = filepath
         self._schema = schema
-        self._encoding = encoding
+        self._requested_encoding = encoding
+        self._encoding = encoding or "latin-1"
         self._strict_parsing = strict_parsing
+        self._normalize_choices = True
         self._content: bytes | None = None
         # Recoverable findings from the last parse: the ones that did not stop it.
         #
@@ -422,6 +590,7 @@ class IDFParser:
         *,
         strict: bool = True,
         preserve_formatting: bool = False,
+        normalize_choices: bool = True,
     ) -> IDFDocument:
         """
         Parse the IDF file into an IDFDocument.
@@ -430,6 +599,7 @@ class IDFParser:
             version: Optional version override
             strict: Enforce strict field access on the resulting document.
             preserve_formatting: Build a CST for lossless round-tripping.
+            normalize_choices: Store each choice value in the spelling its schema declares.
 
         Returns:
             Parsed IDFDocument
@@ -437,10 +607,13 @@ class IDFParser:
         t0 = time.perf_counter()
         # A parser may be reused, and findings belong to one parse rather than to its whole life.
         self._diagnostics = []
+        self._normalize_choices = normalize_choices
         logger.debug("Parsing IDF file %s", self._filepath)
 
         # Load content (with mmap for large files)
-        content = self._load_content()
+        content, self._encoding, source_encoding = _resolve_encoding(self._load_content(), self._requested_encoding)
+        if _EPJSON_START.match(content):
+            raise FileFormatError(str(self._filepath), "epjson")
 
         # Detect version if not provided
         if version is None:
@@ -455,7 +628,15 @@ class IDFParser:
             schema = get_schema(version)
 
         # Create document
-        doc = IDFDocument(version=version, schema=schema, filepath=self._filepath, strict=strict)  # type: ignore[reportCallIssue]  # .pyi uses covariant Strict
+        doc = IDFDocument(
+            version=version,
+            schema=schema,
+            filepath=self._filepath,
+            strict=strict,
+            normalize_choices=normalize_choices,
+        )
+        doc._source_encoding = source_encoding
+        doc._source_newline = _detect_newline(content)
 
         # Parse objects
         self._parse_objects(content, doc, schema)
@@ -464,6 +645,7 @@ class IDFParser:
         if preserve_formatting:
             original_text = content.decode(self._encoding)
             cst = _build_idf_cst(original_text)
+            cst.encoding = source_encoding
             if _link_cst_to_objects(cst, doc, self._diagnostics, str(self._filepath)):
                 doc._cst = cst  # pyright: ignore[reportAttributeAccessIssue]
                 doc._raw_text = original_text  # pyright: ignore[reportAttributeAccessIssue]
@@ -504,7 +686,7 @@ class IDFParser:
         # saves nothing here and costs correctness: nothing in the format puts
         # the Version object near the top, and three of the example files
         # shipped with EnergyPlus 26.1.0 carry it past the first 10 KB.
-        match = _VERSION_PATTERN.search(content)
+        match = _search_version(content)
         if match:
             major = int(match.group(1))
             minor = int(match.group(2))
@@ -516,7 +698,7 @@ class IDFParser:
     def _parse_objects(
         self,
         content: bytes,
-        doc: IDFDocument,
+        doc: AnyIDFDocument,
         schema: EpJSONSchema | None,
     ) -> None:
         """Parse all objects from content into document."""
@@ -528,7 +710,8 @@ class IDFParser:
         type_cache: dict[str, ParsingCache | None] = {}
         canonical_cache: dict[str, str] = {}
         encoding = self._encoding
-        addidfobject = doc.addidfobject
+        # Values are normalized while the fields are read, so objects are filed as they are.
+        addidfobject = doc._adopt  # pyright: ignore[reportPrivateUsage]
         skipped_types: set[str] = set()
 
         # Every match ends at a `;`, so nothing past the last one can match. Bounding the scan there
@@ -559,7 +742,7 @@ class IDFParser:
                 if should_skip:
                     continue
 
-                obj = self._parse_object_cached(match, pc, encoding, obj_type_override=decoded_obj_type)
+                obj = self._parse_object_cached(match, pc, encoding, obj_type_override=decoded_obj_type, schema=schema)
                 if obj:
                     addidfobject(obj)
             except IDFParseError:
@@ -626,14 +809,22 @@ class IDFParser:
         encoding: str,
         *,
         obj_type_override: str | None = None,
+        schema: EpJSONSchema | None = None,
     ) -> IDFObject | None:
-        """Parse a single object from regex match using cached metadata."""
+        """Parse a single object from regex match using cached metadata.
+
+        *schema* names the object types a value running onto the next line is checked against.
+        """
         obj_type = obj_type_override or match.group(1).decode(encoding).strip()
         fields_raw = match.group(2).decode(encoding)
 
         fields = self._parse_fields(fields_raw)
         if not fields:
             return None
+
+        swallowed: int | None = None
+        if pc is not None and schema is not None and _VALUE_THEN_LINE_BREAK.search(fields_raw) is not None:
+            swallowed = self._check_swallowed_object(match, fields_raw, encoding, obj_type, fields, pc, schema)
 
         if pc is not None:
             has_name = pc.has_name
@@ -644,6 +835,10 @@ class IDFParser:
 
             invalid: list[tuple[int, str, str]] = []
             data = self._build_data_dict_cached(remaining_fields, field_names, pc, invalid)
+            if invalid and swallowed is not None:
+                # The values from the swallowed one on are the lost object's, read into this one's
+                # fields; the missing ';' was reported once already, so they are not reported again.
+                invalid = [entry for entry in invalid if entry[0] + (1 if has_name else 0) < swallowed]
             if invalid:
                 self._report_invalid_fields(match, fields_raw, encoding, obj_type, fields, pc, invalid)
 
@@ -669,6 +864,50 @@ class IDFParser:
                 data[f"field_{i + 1}"] = value
         return IDFObject(obj_type=obj_type, name=name, data=data)
 
+    def _check_swallowed_object(
+        self,
+        match: re.Match[bytes],
+        fields_raw: str,
+        encoding: str,
+        obj_type: str,
+        fields: list[str],
+        pc: ParsingCache,
+        schema: EpJSONSchema,
+    ) -> int | None:
+        """Report a value that runs onto a line starting with an object type: a missing ``;``.
+
+        ``Zone, A, 0, 0, 0`` followed by ``Material, M;`` reads as one Zone whose y origin is
+        ``"0\nMaterial"``, and the Material is lost. The finding never stops the parse, in either mode:
+        a line break inside a value is legal (``My`` then ``Zone,`` is the one name ``"My Zone"``), so
+        the object is kept as read, a warning is logged, and a ``ParseError`` diagnostic is recorded,
+        which [load_idf_with_diagnostics][idfkit.load_idf_with_diagnostics] returns.
+
+        Returns the index in *fields* of the value reported, or ``None`` when there is none.
+        """
+        for index, value in enumerate(fields):
+            if "\n" not in value:
+                continue
+            before, _, after = value.partition("\n")
+            next_type = next((line.strip() for line in after.split("\n") if line.strip()), "")
+            if schema.resolve_type_name(next_type) is None:
+                continue
+            field_name = _swallowed_field_name(pc, index)
+            message = (
+                f"Field {field_name!r} runs onto the next line, which starts with {next_type!r}: "
+                f"missing ';' after {before.strip()!r}, before {next_type!r}?"
+            )
+            offset = _field_offset(fields_raw, index)
+            prefix = 0 if offset is None else len(fields_raw[:offset].encode(encoding))
+            position = match.start(2) + prefix
+            # When the name itself ran on, the object's name is the part before the line break.
+            obj_name = (before.strip() if index == 0 else fields[0]) if pc.has_name else None
+            logger.warning("Possible missing ';' in %s %r: %s", obj_type, obj_name, message)
+            self._record(
+                message, code="ParseError", obj_type=obj_type, obj_name=obj_name, content=match.string, offset=position
+            )
+            return index
+        return None
+
     def _report_invalid_fields(
         self,
         match: re.Match[bytes],
@@ -683,7 +922,8 @@ class IDFParser:
 
         Never raises, in either mode. A value of the wrong kind does not stop the parse: the object
         is built and the document is returned, so a caller who was reading strictly still gets what
-        they got before (FR-014). This adds a finding where there was silence, and nothing else.
+        they got before (FR-014). The value is kept as read, so ``validate_document()`` reports it.
+        This adds a finding where there was silence, and nothing else.
 
         The finding is positioned at the offending FIELD rather than at the object, because that is
         what makes it useful: the shape this catches is a missing semicolon swallowing the object
@@ -724,10 +964,15 @@ class IDFParser:
 
         Whether such a value is actually wrong is not decided here. A numeric field routinely
         accepts ``autosize``; that question needs the schema and is asked on the reporting path.
+
+        A value left a string is, when it folds to one of its field's choices, stored in the
+        spelling the schema declares, so the field's ``Literal`` type holds for any file. The
+        same identity test confines that lookup to strings: a coerced number never pays for it.
         """
         data: dict[str, Any] = {}
         field_types = pc.field_types
         num_named = len(field_names)
+        choices = pc.choice_spellings if self._normalize_choices else None
 
         # zip stops at the named fields: the extensible tail is bucketed below, not walked here.
         for i, (field_name, value) in enumerate(zip(field_names, remaining_fields, strict=False)):
@@ -737,9 +982,12 @@ class IDFParser:
             if value:
                 field_type = field_types.get(field_name)
                 coerced = _coerce_value_fast(field_type, value)
+                if coerced is value:
+                    if invalid is not None and field_type in _NUMERIC_FIELD_TYPES:
+                        invalid.append((i, field_name, value))
+                    if choices and (table := choices.get(field_name)) is not None:
+                        coerced = table.get(value.casefold(), value)
                 data[field_name] = coerced
-                if invalid is not None and coerced is value and field_type in _NUMERIC_FIELD_TYPES:
-                    invalid.append((i, field_name, value))
 
         if len(remaining_fields) > num_named:
             extra = remaining_fields[num_named:]
@@ -794,6 +1042,7 @@ class IDFParser:
         num_ext = len(ext_names)
         ext_types = tuple(field_types.get(name) for name in ext_names)
         wrapper_key = pc.ext_wrapper_key
+        ext_choices = pc.ext_choice_spellings if self._normalize_choices else None
 
         items: list[dict[str, Any]] = []
         for group_start in range(0, len(extra), ext_size):
@@ -807,6 +1056,11 @@ class IDFParser:
             # Drop all-empty groups (e.g. an extra "," at the end of the extensible block).
             # Keeping them would emit phantom vertices.
             if item:
+                if ext_choices:
+                    for name, value in item.items():
+                        table = ext_choices.get(name)
+                        if table is not None and type(value) is str:
+                            item[name] = table.get(value.casefold(), value)
                 items.append(item)
 
         if items and wrapper_key is not None:
@@ -936,7 +1190,7 @@ class IDFParser:
 
 def iter_idf_objects(
     filepath: Path | str,
-    encoding: str = "latin-1",
+    encoding: str | None = None,
 ) -> Iterator[tuple[str, str, list[str]]]:
     """
     Iterate over objects in an IDF file without loading into document.
@@ -945,6 +1199,7 @@ def iter_idf_objects(
         Tuples of (object_type, name, [field_values])
 
     This is useful for quick scanning or filtering without full parsing.
+    ``encoding`` is read as [parse_idf][idfkit.idf_parser.parse_idf] reads it: ``None`` detects UTF-8 or latin-1.
 
     Note:
         Type names are returned exactly as they appear in the IDF file
@@ -979,6 +1234,7 @@ def iter_idf_objects(
 
     with open(filepath, "rb") as f:
         content = f.read()
+    content, encoding, _ = _resolve_encoding(content, encoding)
 
     # Strip comments before matching to prevent phantom objects
     content = _COMMENT_PATTERN.sub(b"", content)
@@ -1039,11 +1295,12 @@ def get_idf_version(filepath: Path | str) -> tuple[int, int, int]:
 
     with open(filepath, "rb") as f:
         head = f.read(_VERSION_SCAN_BYTES)
-        match = _VERSION_PATTERN.search(head)
+        # A comment's `!` precedes its text, so the window holds it whenever it holds the text.
+        match = _search_version(head)
         if match is None:
             # The scan window may have split the Version object, so re-search
             # the whole file rather than only the remainder.
-            match = _VERSION_PATTERN.search(head + f.read())
+            match = _search_version(head + f.read())
 
     if match:
         major = int(match.group(1))
@@ -1060,16 +1317,16 @@ def get_idf_version(filepath: Path | str) -> tuple[int, int, int]:
 
 
 def _build_idf_cst(text: str) -> DocumentCST:
-    """Build a :class:`DocumentCST` from the original IDF source text.
+    """Build a [DocumentCST][idfkit.cst.DocumentCST] from the original IDF source text.
 
-    The returned CST is a flat list of :class:`CSTNode` items whose ``text``
+    The returned CST is a flat list of [CSTNode][idfkit.cst.CSTNode] items whose ``text``
     attributes, when concatenated, reproduce *text* exactly.  Nodes that
     correspond to IDF objects are distinguished from pure-text nodes
     (comments, blank lines, preamble) so that the writer can substitute
     freshly formatted output for mutated objects while keeping everything
     else verbatim.
 
-    Performance: single-pass regex scanner using :data:`_CST_OBJECT_RE`.
+    Performance: single-pass regex scanner using ``_CST_OBJECT_RE``.
     """
     nodes: list[CSTNode] = []
     pos = 0
@@ -1087,11 +1344,11 @@ def _build_idf_cst(text: str) -> DocumentCST:
 
 def _link_cst_to_objects(
     cst: DocumentCST,
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     diagnostics: list[ParseDiagnostic] | None = None,
     filepath: str | None = None,
 ) -> bool:
-    """Link object :class:`CSTNode` items to their parsed :class:`IDFObject`.
+    """Link object [CSTNode][idfkit.cst.CSTNode] items to their parsed [IDFObject][idfkit.objects.IDFObject].
 
     The CST preserves file order while ``doc.all_objects`` groups objects by
     type.  Within each type the collection preserves insertion (= file) order,

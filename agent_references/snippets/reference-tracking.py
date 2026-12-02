@@ -42,6 +42,17 @@ for obj, field in doc.references.get_referencing_with_fields("Office"):
 # --8<-- [end:find-referencing]
 
 
+# --8<-- [start:typed-referencing]
+# Ask the collection of the type you want: the same graph lookup, typed as that
+# type's objects (for the document's release, or Any<Class> via AnyIDFDocument).
+# Any reference field counts: a neighbour's interzone wall naming "Office" is included.
+for surface in doc["BuildingSurface:Detailed"].referencing("Office"):
+    print(surface.name, surface.zone_name, surface.construction_name)  # checked fields
+    for window in doc["FenestrationSurface:Detailed"].referencing(surface):  # name or object
+        print(" ", window.name, window.building_surface_name)
+# --8<-- [end:typed-referencing]
+
+
 # --8<-- [start:rename]
 doc["Zone"]["Office"].name = "Open_Office"
 # All fields across the document that pointed to "Office" now say "Open_Office":
@@ -50,6 +61,14 @@ doc["Zone"]["Office"].name = "Open_Office"
 #   ZoneInfiltration:DesignFlowRate.zone_or_zonelist_or_space_or_spacelist_name
 #   ...
 # --8<-- [end:rename]
+
+
+# --8<-- [start:rename-shared-name]
+doc.constructions.add("Concrete", outside_layer="Concrete")  # named like its Material
+doc["Material"]["Concrete"].name = "Concrete 200mm"
+# Construction "Concrete".outside_layer is now "Concrete 200mm";
+# every surface's construction_name still says "Concrete", the Construction.
+# --8<-- [end:rename-shared-name]
 
 
 # --8<-- [start:find-references]

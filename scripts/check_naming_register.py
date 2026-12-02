@@ -78,8 +78,10 @@ REASON_REQUIRED_KINDS = frozenset({"divergent", "excluded"})
 
 # Files that carry no library surface of their own. `_generated_types.pyi` is one register entry
 # ("generated object types"), not a thousand of them, so its classes are not indexed as names.
+# `_creation` holds a creation-signature class under each of those names (stub only), skipped for
+# the same reason: indexed, it would answer for a register name such as `OutputVariable`.
 INDEX_SKIP_NAMES = frozenset({"_generated_types.pyi"})
-INDEX_SKIP_DIRS = frozenset({"schemas", "data", ".agents", "__pycache__"})
+INDEX_SKIP_DIRS = frozenset({"schemas", "data", ".agents", "__pycache__", "_creation"})
 
 
 # ---------------------------------------------------------------------------
@@ -416,12 +418,26 @@ def _module_file(package_root: Path, dotted: str) -> str:
 
 
 def _document_stub_members(stub_path: Path) -> list[tuple[str, int]]:
-    """Read the public members of IDFDocument out of the generated stub."""
+    """Read the public members of IDFDocument out of the generated stub.
+
+    The stub declares IDFDocument's methods on a private base it shares with the per-version
+    document types (``_IDFDocumentMethods``), so the members of every class IDFDocument derives
+    from within the stub are IDFDocument's too.
+    """
     tree = ast.parse(stub_path.read_text(encoding="utf-8"))
+    classes = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
     members: list[tuple[str, int]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef) or node.name != "IDFDocument":
-            continue
+    seen: set[str] = set()
+
+    def collect(name: str) -> None:
+        node = classes.get(name)
+        if node is None or name in seen:
+            return
+        seen.add(name)
+        for base in node.bases:
+            base_name = base.value if isinstance(base, ast.Subscript) else base
+            if isinstance(base_name, ast.Name):
+                collect(base_name.id)
         for item in node.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
                 members.append((item.name, item.lineno))
@@ -431,6 +447,8 @@ def _document_stub_members(stub_path: Path) -> list[tuple[str, int]]:
                 and not item.target.id.startswith("_")
             ):
                 members.append((item.target.id, item.lineno))
+
+    collect("IDFDocument")
     return members
 
 
@@ -486,8 +504,10 @@ def collect_surface(repo: Path) -> Surface:
         )
 
     # The per-object-type accessors are the Python half of "generated object types". They are
-    # recognised through the machinery that emits them rather than re-derived here.
-    generated = set(_build_resolver(get_schema(LATEST_VERSION)).accessors())
+    # recognised through the machinery that emits them rather than re-derived here. That includes the
+    # deprecated plural of each type a model holds at most one of, which the stub still declares.
+    resolver = _build_resolver(get_schema(LATEST_VERSION))
+    generated = set(resolver.accessors()) | set(resolver.deprecated_accessors())
     document_members = tuple(
         PublicName(
             symbol=name,

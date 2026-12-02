@@ -37,7 +37,7 @@ from idfkit.weather.index import (
     _temp_cache_dir,  # pyright: ignore[reportPrivateUsage]
     default_cache_dir,
 )
-from idfkit.weather.station import WeatherStation
+from idfkit.weather.station import SearchResult, SpatialResult, WeatherStation
 
 
 def _fixture_stations() -> list[WeatherStation]:
@@ -718,7 +718,8 @@ class TestScoreStation:
         """
         station = _fixture_stations()[0]
         score, field = _score_station(station, "ohare intl", ["ohare", "intl"])
-        assert score > 0.85
+        # Found after the name's first word, so it scores in the non-leading band.
+        assert 0.7 < score < 0.75
         assert field == "name"
 
     def test_all_tokens_prefix_match(self) -> None:
@@ -726,12 +727,12 @@ class TestScoreStation:
 
         Station: New.York.J.F.Kennedy.Intl.AP -> name_lower = "new york j f kennedy intl ap" (28 chars)
         tokens: ["new", "ken"] -> total token length = 6
-        coverage = 6/28; score = 0.6 + 0.3 * (6/28)
+        coverage = 6/28; "new" matches the name's first token, so score = 0.75 + 0.15 * (6/28)
         """
         station = _fixture_stations()[2]  # New.York.J.F.Kennedy.Intl.AP
         # Tokens: "new", "ken" — "new" prefixes "new", "ken" prefixes "kennedy"
         score, field = _score_station(station, "new ken", ["new", "ken"])
-        assert score == pytest.approx(0.6 + 0.3 * 6 / 28)
+        assert score == pytest.approx(0.75 + 0.15 * 6 / 28)
         assert field == "name"
 
     def test_partial_token_overlap(self) -> None:
@@ -796,7 +797,8 @@ class TestSearch:
         results = idx.search("ohare")
         assert len(results) >= 1
         assert results[0].station.city == "Chicago.Ohare.Intl.AP"
-        assert results[0].score > 0.8
+        # "ohare" follows "chicago" in the name, so it scores in the non-leading substring band.
+        assert results[0].score > 0.7
 
     def test_multi_token(self) -> None:
         idx = StationIndex.from_stations(_fixture_stations())
@@ -860,9 +862,10 @@ class TestSearchTokenization:
     """Punctuation, diacritics and location qualifiers in queries (idfkit/idfkit#248)."""
 
     @staticmethod
-    def _index() -> StationIndex:
+    def _index(*extra: tuple[str, str, str, str]) -> StationIndex:
         base = _fixture_stations()[0]
         rows = [
+            *extra,
             ("USA", "CO", "Boulder.Muni.AP", "724699"),
             ("USA", "CO", "Nederland-Univ.Colorado.Boulder.Mountain.Research.Stn", "720533"),
             ("USA", "MS", "Columbus-Golden.Triangle.Rgnl.AP", "723307"),
@@ -942,6 +945,85 @@ class TestSearchTokenization:
         assert boulder.score == pytest.approx(0.2)
 
 
+def _station(base: WeatherStation, country: str, state: str, city: str, wmo: str) -> WeatherStation:
+    """*base* moved to another station, with a URL of its own so search keeps it apart."""
+    url = f"https://climate.onebuilding.org/{country}_{state}_{city}.{wmo}_TMYx.zip"
+    return replace(base, country=country, state=state, city=city, wmo=wmo, url=url)
+
+
+class TestSearchLeadingMatch:
+    """A name that starts with the query outranks one that contains it later on."""
+
+    @staticmethod
+    def _index(*extra: tuple[str, str, str, str]) -> StationIndex:
+        base = _fixture_stations()[0]
+        rows = [
+            *extra,
+            ("ZAF", "EC", "East.London.AP", "688580"),
+            ("RUS", "MAG", "Jack.London.Lake", "251290"),
+            ("GBR", "NIR", "Derry.Londonderry.AP", "039800"),
+            ("GBR", "ENG", "London.City.AP", "037683"),
+            ("GBR", "ENG", "London-Gatwick.AP", "037760"),
+            ("GBR", "ENG", "London-Heathrow.Intl.AP", "037720"),
+            ("CAN", "ON", "London.Intl.AP.CS", "715234"),
+        ]
+        return StationIndex.from_stations([
+            _station(base, country, state, city, wmo) for country, state, city, wmo in rows
+        ])
+
+    def test_leading_substring_outranks_later_substring(self) -> None:
+        results = self._index().search("london")
+        leading = [r.station.city.startswith("London") for r in results]
+        # Every London-first name ranks above East London and Jack London Lake.
+        assert leading == sorted(leading, reverse=True)
+        assert results[0].station.city == "London.City.AP"
+        assert {r.station.city for r in results[-3:]} == {
+            "East.London.AP",
+            "Jack.London.Lake",
+            "Derry.Londonderry.AP",
+        }
+
+    def test_leading_scores_stay_below_exact_wmo(self) -> None:
+        idx = self._index()
+        assert all(r.score < 1.0 for r in idx.search("london"))
+        wmo = idx.search("037720")
+        assert wmo[0].score == 1.0
+        assert wmo[0].match_field == "wmo"
+
+    def test_exact_name_ranks_first_among_leading_matches(self) -> None:
+        base = _fixture_stations()[0]
+        idx = StationIndex.from_stations([
+            _station(base, "USA", "CA", "San.Francisco.Intl.AP", "724940"),
+            _station(base, "PHL", "CNV", "San.Francisco", "984420"),
+            _station(base, "USA", "CA", "Fairfield-San.Francisco.Bay.Reserve", "745160"),
+        ])
+        assert [r.station.wmo for r in idx.search("san francisco")] == ["984420", "724940", "745160"]
+
+    def test_country_qualifier_keeps_leading_preference(self) -> None:
+        results = self._index().search("London, GBR")
+        cities = [r.station.city for r in results if r.score >= 0.6]
+        # Only British stations match in full; Derry Londonderry contains the token later on,
+        # so it trails every London-first station.
+        assert cities == ["London.City.AP", "London-Gatwick.AP", "London-Heathrow.Intl.AP", "Derry.Londonderry.AP"]
+
+    def test_state_qualifier_ranks_leading_tokens_above_later_substring(self) -> None:
+        """A display name containing the whole qualified query later on still trails leading names.
+
+        'greater london, eng, gbr' contains "london, eng" as a substring, while the London-first
+        stations only match it token by token.
+        """
+        results = self._index(("GBR", "ENG", "Greater.London", "999999")).search("London, ENG")
+        cities = [r.station.city for r in results if r.score >= 0.6]
+        assert cities[:3] == ["London.City.AP", "London-Gatwick.AP", "London-Heathrow.Intl.AP"]
+        assert "Greater.London" in cities[3:]
+
+    def test_country_argument_filters_leading_matches(self) -> None:
+        results = self._index().search("London", country="GBR")
+        assert all(r.station.country == "GBR" for r in results)
+        assert results[0].station.city == "London.City.AP"
+        assert results[-1].station.city == "Derry.Londonderry.AP"
+
+
 class TestGetByFilename:
     def test_exact_filename_stem(self) -> None:
         idx = StationIndex.from_stations(_fixture_stations())
@@ -991,6 +1073,93 @@ class TestGetByFilename:
         """Filename without extractable WMO and no exact match -> empty (line 478)."""
         idx = StationIndex.from_stations(_fixture_stations())
         assert idx.get_by_filename("no_match_here") == []
+
+
+def _ohare_variants() -> list[WeatherStation]:
+    """O'Hare's datasets as the index lists them: oldest range first, then the undated one."""
+    base = _fixture_stations()[0]
+    stem = base.url.removesuffix("_TMYx.2009-2023.zip")
+    return [
+        replace(base, source="Custom-725300", url=f"{stem}_TMYx.2004-2018.zip", latitude=41.99),
+        replace(base, source="SRC-TMYx", url=f"{stem}_TMYx.2009-2023.zip"),
+        replace(base, source="SRC-TMYx", url=f"{stem}_TMYx.2011-2025.zip"),
+        replace(base, source="SRC-TMYx", url=f"{stem}_TMYx.zip"),
+    ]
+
+
+class TestDatasetVariants:
+    def _index(self) -> StationIndex:
+        return StationIndex.from_stations([*_ohare_variants(), *_fixture_stations()[1:]])
+
+    def test_search_returns_one_hit_per_station_newest_first(self) -> None:
+        results = self._index().search("ohare")
+        assert [r.station.city for r in results].count("Chicago.Ohare.Intl.AP") == 1
+        top = results[0]
+        assert top.station.dataset_variant == "TMYx.2011-2025"
+        assert [v.dataset_variant for v in top.variants] == [
+            "TMYx.2011-2025",
+            "TMYx.2009-2023",
+            "TMYx.2004-2018",
+            "TMYx",
+        ]
+        assert top.variants[0] is top.station
+
+    def test_variants_do_not_use_up_the_limit(self) -> None:
+        results = self._index().search("chicago", limit=2)
+        assert {r.station.wmo for r in results} == {"725300", "725340"}
+
+    def test_nearest_returns_one_hit_per_station_newest_first(self) -> None:
+        results = self._index().nearest(41.98, -87.92, limit=2)
+        assert [r.station.wmo for r in results] == ["725300", "725340"]
+        assert results[0].station.dataset_variant == "TMYx.2011-2025"
+        assert len(results[0].variants) == 4
+
+    def test_exact_filename_still_returns_that_dataset(self) -> None:
+        results = self._index().search("USA_IL_Chicago.Ohare.Intl.AP.725300_TMYx.2004-2018")
+        assert [r.station.dataset_variant for r in results] == ["TMYx.2004-2018"]
+        assert results[0].variants == (results[0].station,)
+
+    def test_dataset_years_and_station_key(self) -> None:
+        old, _, _, plain = _ohare_variants()
+        assert old.dataset_years == (2004, 2018)
+        assert plain.dataset_years is None
+        assert old.station_key == plain.station_key == "USA_IL_Chicago.Ohare.Intl.AP.725300"
+
+    def test_nearest_measures_each_dataset_at_its_own_coordinates(self) -> None:
+        # As in the real index: the newer datasets of a station sit at 0.0, 0.0.
+        base, *_ = _ohare_variants()
+        moved = [
+            base,
+            *(replace(v, latitude=0.0, longitude=0.0) for v in _ohare_variants()[1:]),
+        ]
+        idx = StationIndex.from_stations([*moved, *_fixture_stations()[1:]])
+        near = idx.nearest(base.latitude, base.longitude, limit=1, max_distance_km=1)
+        assert len(near) == 1
+        assert near[0].station is base
+        assert near[0].variants == (base,)
+        assert near[0].distance_km == pytest.approx(0.0, abs=1e-6)
+
+        # Without a distance cap the far datasets form a result of their own, at their real distance.
+        everything = idx.nearest(base.latitude, base.longitude, limit=10)
+        ohare = [r for r in everything if r.station.station_key == base.station_key]
+        assert [r.station.dataset_variant for r in ohare] == ["TMYx.2004-2018", "TMYx.2011-2025"]
+        assert ohare[1].distance_km > 4000
+        assert [r.distance_km for r in everything] == sorted(r.distance_km for r in everything)
+
+    def test_nearest_reports_the_newest_datasets_own_distance(self) -> None:
+        # The newest dataset sits 2 km from the oldest: one result, the newest's distance.
+        variants = _ohare_variants()
+        variants[2] = replace(variants[2], latitude=variants[1].latitude + 0.018)
+        idx = StationIndex.from_stations([*variants, *_fixture_stations()[1:]])
+        top = idx.nearest(variants[1].latitude, variants[1].longitude, limit=1)[0]
+        assert top.station.dataset_variant == "TMYx.2011-2025"
+        assert len(top.variants) == 4
+        assert top.distance_km == pytest.approx(2.0, abs=0.1)
+
+    def test_results_built_without_variants_list_their_station(self) -> None:
+        station = _fixture_stations()[0]
+        assert SpatialResult(station=station, distance_km=1.0).variants == (station,)
+        assert SearchResult(station=station, score=1.0, match_field="name").variants == (station,)
 
 
 class TestNearest:
@@ -1190,6 +1359,26 @@ class TestLoadBundled:
         assert (tmp_path / (_CACHED_INDEX + ".stale")).is_file()
         # User-visible warning explains what happened.
         assert any("could not be loaded" in r.message for r in caplog.records)
+
+    def test_a_truncated_cache_falls_back_instead_of_raising(self, tmp_path: Path) -> None:
+        # A gzip cut short (a refresh killed mid-write, or read while being written by an older
+        # idfkit) raised EOFError out of load(), which caught only the decoded-content errors.
+        stations = _fixture_stations()[:2]
+        dest = tmp_path / _CACHED_INDEX
+        _save_compressed_index(stations, {}, dest)
+        dest.write_bytes(dest.read_bytes()[:40])
+
+        idx = StationIndex.load(cache_dir=tmp_path)
+
+        assert len(idx) > 2  # the bundled index
+
+    def test_the_index_is_published_in_one_rename(self, tmp_path: Path) -> None:
+        stations = _fixture_stations()[:2]
+        dest = tmp_path / _CACHED_INDEX
+        with patch("idfkit.weather.index.write_bytes_atomically") as publish:
+            _save_compressed_index(stations, {}, dest)
+        publish.assert_called_once()
+        assert publish.call_args.args[0] == dest
 
 
 class TestCheckForUpdates:

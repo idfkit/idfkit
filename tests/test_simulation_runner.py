@@ -15,18 +15,22 @@ from conftest import (
     REFUSAL_R1,
     REFUSAL_R2,
     InMemoryFileSystem,
+    design_day_model,
     ground_heat_model,
     refusal_r3,
     refusal_r4,
+    runnable_model,
 )
 
 from idfkit import LATEST_VERSION, new_document
 from idfkit.exceptions import ExpandObjectsError, SimulationError
+from idfkit.simulation.cache import SimulationCache
 from idfkit.simulation.config import EnergyPlusConfig
 from idfkit.simulation.runner import _build_command, _ensure_sql_output, _prepare_run_directory, simulate
 
 if TYPE_CHECKING:
-    pass
+    from idfkit import IDFDocument
+    from idfkit._generated_types import SimulationControl
 
 
 @pytest.fixture
@@ -202,13 +206,13 @@ class TestEnsureSqlOutput:
     """Tests for _ensure_sql_output()."""
 
     def test_adds_when_missing(self) -> None:
-        doc = new_document()
+        doc = runnable_model()
         assert "Output:SQLite" not in doc
         _ensure_sql_output(doc)
         assert "Output:SQLite" in doc
 
     def test_no_duplicate(self) -> None:
-        doc = new_document()
+        doc = runnable_model()
         doc.add("Output:SQLite", option_type="SimpleAndTabular")
         _ensure_sql_output(doc)
         assert len(doc["Output:SQLite"]) == 1
@@ -288,39 +292,51 @@ class TestPrepareRunDirectory:
 class TestSimulate:
     """Tests for simulate()."""
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_success(self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
-        model = new_document()
+        model = runnable_model()
         result = simulate(model, weather_file, energyplus=mock_config)
         assert result.success
         assert result.exit_code == 0
         mock_run.assert_called_once()
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_failure(self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="error occurred")
-        model = new_document()
+        model = runnable_model()
         result = simulate(model, weather_file, energyplus=mock_config)
         assert not result.success
         assert result.exit_code == 1
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_timeout(self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_run.side_effect = subprocess.TimeoutExpired(cmd=["energyplus"], timeout=10)
-        model = new_document()
+        model = runnable_model()
         with pytest.raises(SimulationError, match="timed out"):
             simulate(model, weather_file, energyplus=mock_config, timeout=10)
+        # The temporary run directory idfkit created is deleted, since no result can own it.
+        assert not Path(mock_run.call_args.kwargs["cwd"]).exists()
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_timeout_keeps_caller_output_dir(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd=["energyplus"], timeout=10)
+        out = tmp_path / "out"
+        with pytest.raises(SimulationError, match="timed out"):
+            simulate(runnable_model(), weather_file, energyplus=mock_config, timeout=10, output_dir=out)
+        assert (out / "model.idf").exists()
 
     def test_missing_weather(self, mock_config: EnergyPlusConfig) -> None:
-        model = new_document()
+        model = runnable_model()
         with pytest.raises(SimulationError, match="Weather file not found"):
             simulate(model, "/nonexistent/weather.epw", energyplus=mock_config)
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_model_not_mutated(self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-        model = new_document()
+        model = runnable_model()
         assert "Output:SQLite" not in model
         simulate(model, weather_file, energyplus=mock_config)
         # Original model should not have Output:SQLite
@@ -328,17 +344,17 @@ class TestSimulate:
 
     def test_fs_requires_output_dir(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         fs = InMemoryFileSystem()
-        model = new_document()
+        model = runnable_model()
         with pytest.raises(ValueError, match="output_dir is required"):
             simulate(model, weather_file, energyplus=mock_config, fs=fs)
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_simulate_with_fs_uploads_results(
         self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
         fs = InMemoryFileSystem()
-        model = new_document()
+        model = runnable_model()
         result = simulate(
             model,
             weather_file,
@@ -349,9 +365,44 @@ class TestSimulate:
         assert result.success
         assert result.fs is fs
         assert result.run_dir == Path("remote/output")
-        # Verify files were uploaded — at minimum in.idf and weather should be there
         uploaded = [k for k in fs._files if k.startswith("remote/output/")]
-        assert len(uploaded) > 0
+        assert "remote/output/model.idf" in uploaded
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_fs_run_skips_weather_and_deletes_local_dir(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        """The input weather file is not uploaded, and the local run directory is gone afterwards."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        fs = InMemoryFileSystem()
+        simulate(runnable_model(), weather_file, energyplus=mock_config, output_dir="remote/output", fs=fs)
+        local_dir = Path(mock_run.call_args.kwargs["cwd"])
+        assert not local_dir.exists()
+        assert f"remote/output/{weather_file.name}" not in fs._files
+        assert "remote/output/model.idf" in fs._files
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_fs_run_skips_symlinked_weather(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        """A symlinked weather file is copied under its target's name, which the upload still skips."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        link = tmp_path / "link.epw"
+        link.symlink_to(weather_file)
+        fs = InMemoryFileSystem()
+        simulate(runnable_model(), link, energyplus=mock_config, output_dir="remote/output", fs=fs)
+        assert not [k for k in fs._files if k.endswith(".epw")]
+        assert "remote/output/model.idf" in fs._files
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_fs_run_deletes_local_dir_on_timeout(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd=["energyplus"], timeout=10)
+        fs = InMemoryFileSystem()
+        with pytest.raises(SimulationError, match="timed out"):
+            simulate(runnable_model(), weather_file, energyplus=mock_config, output_dir="remote/output", fs=fs)
+        assert not Path(mock_run.call_args.kwargs["cwd"]).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -364,18 +415,18 @@ class TestSimulatePreprocessing:
 
     def test_auto_preprocesses_slab_model(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         """simulate() calls _run_preprocessing for models with slab objects."""
-        model = new_document(version=LATEST_VERSION)
+        model = runnable_model(version=LATEST_VERSION)
         model.add("GroundHeatTransfer:Slab:Materials", "", {}, validate=False)
         model.add("Zone", "Office", {"x_origin": 0.0})
 
-        preprocessed = new_document(version=LATEST_VERSION)
+        preprocessed = runnable_model(version=LATEST_VERSION)
         preprocessed.add("Zone", "Office", {"x_origin": 0.0})
 
         sim_proc = MagicMock(returncode=0, stdout="ok", stderr="")
 
         with (
             patch("idfkit.simulation.expand.run_preprocessing", return_value=preprocessed) as mock_preprocess,
-            patch("idfkit.simulation.runner.subprocess.run", return_value=sim_proc) as mock_sim_run,
+            patch("idfkit.simulation.runner.run_process", return_value=sim_proc) as mock_sim_run,
         ):
             result = simulate(model, weather_file, energyplus=mock_config)
 
@@ -387,18 +438,18 @@ class TestSimulatePreprocessing:
 
     def test_auto_preprocesses_basement_model(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         """simulate() calls _run_preprocessing for models with basement objects."""
-        model = new_document(version=LATEST_VERSION)
+        model = runnable_model(version=LATEST_VERSION)
         model.add("GroundHeatTransfer:Basement:SimParameters", "", {}, validate=False)
         model.add("Zone", "Office", {"x_origin": 0.0})
 
-        preprocessed = new_document(version=LATEST_VERSION)
+        preprocessed = runnable_model(version=LATEST_VERSION)
         preprocessed.add("Zone", "Office", {"x_origin": 0.0})
 
         sim_proc = MagicMock(returncode=0, stdout="ok", stderr="")
 
         with (
             patch("idfkit.simulation.expand.run_preprocessing", return_value=preprocessed) as mock_preprocess,
-            patch("idfkit.simulation.runner.subprocess.run", return_value=sim_proc) as mock_sim_run,
+            patch("idfkit.simulation.runner.run_process", return_value=sim_proc) as mock_sim_run,
         ):
             result = simulate(model, weather_file, energyplus=mock_config)
 
@@ -407,13 +458,13 @@ class TestSimulatePreprocessing:
         assert "-x" not in sim_cmd
         assert result.success
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_no_preprocessing_for_plain_model(
         self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         """simulate() does not run preprocessing for models without GHT objects."""
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
-        model = new_document(version=LATEST_VERSION)
+        model = runnable_model(version=LATEST_VERSION)
         model.add("Zone", "Office", {"x_origin": 0.0})
 
         with patch("idfkit.simulation.expand.run_preprocessing") as mock_preprocess:
@@ -425,13 +476,13 @@ class TestSimulatePreprocessing:
         assert "-x" in sim_cmd
         assert result.success
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_no_preprocessing_when_expand_objects_false(
         self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         """simulate(expand_objects=False) skips preprocessing even with GHT objects."""
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
-        model = new_document(version=LATEST_VERSION)
+        model = runnable_model(version=LATEST_VERSION)
         model.add("GroundHeatTransfer:Slab:Materials", "", {}, validate=False)
         model.add("Zone", "Office", {"x_origin": 0.0})
 
@@ -445,7 +496,7 @@ class TestSimulatePreprocessing:
 
     def test_preprocessing_error_propagates(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         """ExpandObjectsError from preprocessing propagates through simulate()."""
-        model = new_document(version=LATEST_VERSION)
+        model = runnable_model(version=LATEST_VERSION)
         model.add("GroundHeatTransfer:Slab:Materials", "", {}, validate=False)
         model.add("Zone", "Office", {"x_origin": 0.0})
 
@@ -460,20 +511,20 @@ class TestSimulatePreprocessing:
 
     def test_model_not_mutated_with_preprocessing(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         """Original model is not mutated when preprocessing runs."""
-        model = new_document(version=LATEST_VERSION)
+        model = runnable_model(version=LATEST_VERSION)
         model.add("GroundHeatTransfer:Slab:Materials", "", {}, validate=False)
         model.add("Zone", "Office", {"x_origin": 0.0})
 
         original_types = set(model.keys())
 
-        preprocessed = new_document(version=LATEST_VERSION)
+        preprocessed = runnable_model(version=LATEST_VERSION)
         preprocessed.add("Zone", "Office", {"x_origin": 0.0})
 
         sim_proc = MagicMock(returncode=0, stdout="ok", stderr="")
 
         with (
             patch("idfkit.simulation.expand.run_preprocessing", return_value=preprocessed),
-            patch("idfkit.simulation.runner.subprocess.run", return_value=sim_proc),
+            patch("idfkit.simulation.runner.run_process", return_value=sim_proc),
         ):
             simulate(model, weather_file, energyplus=mock_config)
 
@@ -489,13 +540,13 @@ class TestSimulatePreprocessing:
 class TestRunSimpleOSError:
     """Tests for the OSError exception path in _run_simple()."""
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_os_error_raises_simulation_error(
         self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
-        """subprocess.run raising OSError should raise SimulationError."""
+        """run_process raising OSError should raise SimulationError."""
         mock_run.side_effect = OSError("No such file or directory")
-        model = new_document()
+        model = runnable_model()
         with pytest.raises(SimulationError, match="Failed to start EnergyPlus"):
             simulate(model, weather_file, energyplus=mock_config)
 
@@ -537,26 +588,28 @@ class TestResolveConfig:
 class TestSimulateWithoutWeather:
     """Tests for simulate() with weather=None on a design-day-only run."""
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_command_has_no_weather(self, mock_run: MagicMock, mock_config: EnergyPlusConfig, tmp_path: Path) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
-        result = simulate(new_document(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run")
+        result = simulate(design_day_model(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run")
         cmd = mock_run.call_args[0][0]
         assert "-D" in cmd
         assert "-w" not in cmd
         assert result.success
         assert list(result.run_dir.glob("*.epw")) == []
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_positional_none(self, mock_run: MagicMock, mock_config: EnergyPlusConfig, tmp_path: Path) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
-        result = simulate(new_document(), None, design_day=True, energyplus=mock_config, output_dir=tmp_path / "run")
+        result = simulate(
+            design_day_model(), None, design_day=True, energyplus=mock_config, output_dir=tmp_path / "run"
+        )
         cmd = mock_run.call_args[0][0]
         assert "-D" in cmd
         assert "-w" not in cmd
         assert list(result.run_dir.glob("*.epw")) == []
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_log_states_no_weather(
         self,
         mock_run: MagicMock,
@@ -566,7 +619,7 @@ class TestSimulateWithoutWeather:
     ) -> None:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
         with caplog.at_level(logging.DEBUG, logger="idfkit.simulation"):
-            simulate(new_document(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run")
+            simulate(design_day_model(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run")
         messages = [record.getMessage() for record in caplog.records]
         assert "Starting simulation without a weather file" in messages
         assert not any("in.epw" in m for m in messages)
@@ -580,9 +633,9 @@ class TestWeatherAdmission:
         # Not ``or``: an IDFDocument with no objects is falsy.
         model = kwargs.pop("model", None)
         if model is None:
-            model = new_document()
+            model = runnable_model()
         with (
-            patch("idfkit.simulation.runner.subprocess.run") as mock_run,
+            patch("idfkit.simulation.runner.run_process") as mock_run,
             patch("idfkit.simulation.expand.run_preprocessing") as mock_preprocess,
             pytest.raises(SimulationError, match=re.escape(message)),
         ):
@@ -634,7 +687,7 @@ class TestWeatherAdmission:
         """Without an enabled Slab or Basement solver, only ExpandObjects runs, and it reads no weather file."""
         model = ground_heat_model(slab=slab, basement=basement)
         with (
-            patch("idfkit.simulation.runner.subprocess.run") as mock_run,
+            patch("idfkit.simulation.runner.run_process") as mock_run,
             patch("idfkit.simulation.expand.run_preprocessing", side_effect=lambda m, **_: m.copy()) as mock_pre,
         ):
             mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
@@ -643,18 +696,72 @@ class TestWeatherAdmission:
         assert mock_pre.call_args.kwargs["weather"] is None
         assert result.success
 
+    def test_annual_without_run_period_refused(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
+        """EnergyPlus would add a run period, simulate nothing and report success, so the run is refused."""
+        with (
+            patch("idfkit.simulation.runner.run_process") as mock_run,
+            pytest.raises(SimulationError, match="annual=True, but the model has no RunPeriod"),
+        ):
+            simulate(new_document(), weather_file, annual=True, energyplus=mock_config)
+        mock_run.assert_not_called()
+
+    def test_design_day_without_design_days_refused(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
+        """EnergyPlus would blame the weather data input, so the run is refused and names the fix."""
+        model = new_document()
+        model.add("RunPeriod", "Annual", begin_month=1, begin_day_of_month=1, end_month=12, end_day_of_month=31)
+        with (
+            patch("idfkit.simulation.runner.run_process") as mock_run,
+            pytest.raises(
+                SimulationError, match=r"design_day=True, but the model has no SizingPeriod:DesignDay"
+            ) as exc,
+        ):
+            simulate(model, weather_file, design_day=True, energyplus=mock_config)
+        mock_run.assert_not_called()
+        assert "apply_to_model" in str(exc.value)
+        assert "apply_ashrae_sizing" in str(exc.value)
+
+    def test_design_day_refused_before_energyplus_discovery(self, weather_file: Path) -> None:
+        with (
+            patch("idfkit.simulation._common.find_energyplus") as mock_find,
+            pytest.raises(SimulationError, match="no SizingPeriod:DesignDay"),
+        ):
+            simulate(runnable_model(), weather_file, design_day=True)
+        mock_find.assert_not_called()
+
+    def test_design_day_with_design_day_runs(
+        self, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        with patch("idfkit.simulation.runner.run_process") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            result = simulate(
+                design_day_model(), weather_file, design_day=True, energyplus=mock_config, output_dir=tmp_path / "run"
+            )
+        assert result.success
+        assert "-D" in mock_run.call_args.args[0]
+
+    def test_annual_with_run_period_runs(
+        self, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        model = new_document()
+        model.add("RunPeriod", "Annual", begin_month=1, begin_day_of_month=1, end_month=12, end_day_of_month=31)
+        with patch("idfkit.simulation.runner.run_process") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            result = simulate(model, weather_file, annual=True, energyplus=mock_config, output_dir=tmp_path / "run")
+        assert result.success
+        assert "-a" in mock_run.call_args.args[0]
+
     def test_weather_refused_before_energyplus_discovery(self) -> None:
         """An invalid weather argument is reported even on a machine without EnergyPlus."""
         with (
             patch("idfkit.simulation._common.find_energyplus") as mock_find,
             pytest.raises(SimulationError, match=re.escape(REFUSAL_R2)),
         ):
-            simulate(new_document(), annual=True)  # pyright: ignore[reportCallIssue]
+            simulate(runnable_model(), annual=True)  # pyright: ignore[reportCallIssue]
         mock_find.assert_not_called()
 
     def test_r3_not_raised_without_expand_objects(self, mock_config: EnergyPlusConfig, tmp_path: Path) -> None:
         with (
-            patch("idfkit.simulation.runner.subprocess.run") as mock_run,
+            patch("idfkit.simulation.runner.run_process") as mock_run,
             patch("idfkit.simulation.expand.run_preprocessing") as mock_preprocess,
         ):
             mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
@@ -698,11 +805,11 @@ class TestWeatherAdmission:
 
     def test_r3_not_raised_for_emptied_collection(self, mock_config: EnergyPlusConfig, tmp_path: Path) -> None:
         """A type whose every object was removed leaves an empty collection, which needs no weather file."""
-        model = new_document(version=LATEST_VERSION)
+        model = design_day_model(version=LATEST_VERSION)
         slab = model.add("GroundHeatTransfer:Slab:Materials", "", {}, validate=False)
         model.removeidfobject(slab)
         with (
-            patch("idfkit.simulation.runner.subprocess.run") as mock_run,
+            patch("idfkit.simulation.runner.run_process") as mock_run,
             patch("idfkit.simulation.expand.run_preprocessing") as mock_preprocess,
         ):
             mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
@@ -718,7 +825,7 @@ class TestWeatherAdmission:
 
 
 def _schedule_file_model(file_name: str) -> Any:
-    model = new_document()
+    model = runnable_model()
     model.add("Schedule:File", "Staged", file_name=file_name, column_number=1, rows_to_skip_at_top=0, validate=False)
     return model
 
@@ -726,7 +833,7 @@ def _schedule_file_model(file_name: str) -> Any:
 class TestSimulateCacheCoversExternalFiles:
     """The key hashes every file the model names, so a changed input is a miss and a restored one a hit."""
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_staged_file_in_output_dir(
         self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
     ) -> None:
@@ -739,20 +846,21 @@ class TestSimulateCacheCoversExternalFiles:
         csv = run_dir / "data" / "hourly.csv"
         model = _schedule_file_model("data/hourly.csv")
 
-        def run() -> Path:
-            return simulate(model, weather_file, energyplus=mock_config, output_dir=run_dir, cache=cache).run_dir
+        def run() -> bool:
+            result = simulate(model, weather_file, energyplus=mock_config, output_dir=run_dir, cache=cache)
+            assert result.run_dir == run_dir.resolve()
+            return result.cached
 
         csv.write_text("0.5\n")
-        first = run()
-        assert first == run_dir.resolve()
-        assert run().parent == tmp_path / "cache"  # unchanged CSV: hit
+        assert not run()
+        assert run()  # unchanged CSV: hit
         csv.write_text("1.0\n")
-        assert run() == run_dir.resolve()  # changed CSV: miss
+        assert not run()  # changed CSV: miss
         csv.write_text("0.5\n")
-        assert run().parent == tmp_path / "cache"  # restored CSV: hit on the first entry
+        assert run()  # restored CSV: hit on the first entry
         assert mock_run.call_count == 2
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_file_outside_output_dir(
         self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
     ) -> None:
@@ -772,7 +880,7 @@ class TestSimulateCacheCoversExternalFiles:
         simulate(model, weather_file, energyplus=mock_config, cache=cache)
         assert mock_run.call_count == 2
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_python_plugin_is_never_cached(
         self,
         mock_run: MagicMock,
@@ -785,7 +893,7 @@ class TestSimulateCacheCoversExternalFiles:
 
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
         cache = SimulationCache(cache_dir=tmp_path / "cache")
-        model = new_document()
+        model = runnable_model()
         model.add("PythonPlugin:Instance", "Plugin", python_module_name="plugin", plugin_class_name="P", validate=False)
 
         with caplog.at_level(logging.WARNING, logger="idfkit.simulation.cache"):
@@ -796,7 +904,7 @@ class TestSimulateCacheCoversExternalFiles:
         assert "Not using the simulation cache" in caplog.text
         assert "PythonPlugin:Instance" in caplog.text
 
-    @patch("idfkit.simulation.runner.subprocess.run")
+    @patch("idfkit.simulation.runner.run_process")
     def test_reused_output_dir_still_hits(
         self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
     ) -> None:
@@ -805,9 +913,236 @@ class TestSimulateCacheCoversExternalFiles:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
         cache = SimulationCache(cache_dir=tmp_path / "cache")
         run_dir = tmp_path / "run"
-        model = new_document()
+        model = runnable_model()
         simulate(model, weather_file, energyplus=mock_config, output_dir=run_dir)  # leftovers, no cache
         (run_dir / "notes.txt").write_text("unrelated\n")
         simulate(model, weather_file, energyplus=mock_config, output_dir=run_dir, cache=cache)
         simulate(model, weather_file, energyplus=mock_config, output_dir=run_dir, cache=cache)
         assert mock_run.call_count == 2
+
+
+class TestSimulateCacheHitLocalOutputDir:
+    """A local hit is copied into ``output_dir`` like a fresh run, and says it was cached."""
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_hit_is_copied_into_output_dir(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        from idfkit.simulation.cache import CACHE_META_FILE, SimulationCache
+
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+
+        first = simulate(model, weather_file, energyplus=mock_config, output_dir=tmp_path / "a", cache=cache)
+        assert not first.cached
+        second = simulate(model, weather_file, energyplus=mock_config, output_dir=tmp_path / "b", cache=cache)
+        assert mock_run.call_count == 1
+        assert second.cached
+        assert "cached=True" in repr(second)
+        assert second.run_dir == (tmp_path / "b").resolve()
+        names_a = {p.name for p in first.run_dir.iterdir()}
+        names_b = {p.name for p in second.run_dir.iterdir()}
+        assert names_b == names_a
+        assert CACHE_META_FILE not in names_b
+
+        # Writing into the hit's run_dir leaves the cache entry intact.
+        (second.run_dir / "model.idf").write_text("scribbled")
+        third = simulate(model, weather_file, energyplus=mock_config, output_dir=tmp_path / "c", cache=cache)
+        assert third.cached
+        assert (third.run_dir / "model.idf").read_text() != "scribbled"
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_hit_without_output_dir_reads_the_entry_in_place(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        """Without output_dir a hit copies nothing, so repeated hits do not fill the temp directory."""
+        from idfkit.simulation.cache import SimulationCache
+
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+
+        simulate(model, weather_file, energyplus=mock_config, cache=cache)
+        with patch("idfkit.simulation._common.shutil.copytree") as copytree:
+            hit = simulate(model, weather_file, energyplus=mock_config, cache=cache)
+        copytree.assert_not_called()
+        assert hit.cached
+        assert (tmp_path / "cache").resolve() in hit.run_dir.resolve().parents
+        assert (hit.run_dir / "model.idf").is_file()
+
+
+class TestSimulateCacheWithFileSystem:
+    """``cache=`` and ``fs=`` together: a miss is stored locally and a hit is uploaded to ``output_dir``."""
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_miss_stores_then_hit_uploads(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        from idfkit.simulation.cache import CACHE_META_FILE, SimulationCache
+
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        fs = InMemoryFileSystem()
+        model = runnable_model()
+
+        first = simulate(model, weather_file, energyplus=mock_config, cache=cache, fs=fs, output_dir="runs/a")
+        assert first.run_dir == Path("runs/a")
+        assert first.fs is fs
+        # The miss was stored from the local staging directory, not the remote path.
+        assert len([p for p in (tmp_path / "cache").iterdir() if not p.name.startswith(".")]) == 1
+
+        second = simulate(model, weather_file, energyplus=mock_config, cache=cache, fs=fs, output_dir="runs/b")
+        assert mock_run.call_count == 1  # hit
+        assert second.success
+        assert second.cached
+        assert not first.cached
+        assert second.run_dir == Path("runs/b")
+        assert second.fs is fs
+        names_a = {k.removeprefix("runs/a/") for k in fs._files if k.startswith("runs/a/")}
+        names_b = {k.removeprefix("runs/b/") for k in fs._files if k.startswith("runs/b/")}
+        assert names_b
+        assert names_b == names_a
+        assert CACHE_META_FILE not in names_b
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_hit_uploads_from_entry_without_local_copy(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        from idfkit.simulation.cache import SimulationCache
+
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        fs = InMemoryFileSystem()
+        model = runnable_model()
+        simulate(model, weather_file, energyplus=mock_config, cache=cache, fs=fs, output_dir="runs/a")
+        with patch("idfkit.simulation.runner.restore_cached_result", side_effect=AssertionError("local copy")):
+            hit = simulate(model, weather_file, energyplus=mock_config, cache=cache, fs=fs, output_dir="runs/b")
+        assert hit.cached
+        assert "runs/b/model.idf" in fs._files
+        assert not [k for k in fs._files if k.endswith(".epw")]
+
+    def test_put_failure_is_logged(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        from idfkit.simulation.cache import CacheKey, SimulationCache
+        from idfkit.simulation.result import SimulationResult
+
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        result = SimulationResult(
+            run_dir=tmp_path / "missing", success=True, exit_code=0, stdout="", stderr="", runtime_seconds=1.0
+        )
+        key = CacheKey(hex_digest="ab" * 32)
+        with caplog.at_level(logging.WARNING, logger="idfkit.simulation.cache"):
+            cache.put(key, result)
+        assert not cache.contains(key)
+        assert "Could not cache result" in caplog.text
+
+
+def _simulation_control(model: IDFDocument) -> SimulationControl:
+    control = model["SimulationControl"].first()
+    assert control is not None
+    return control
+
+
+class TestDefaultModeAdmission:
+    """Without annual or design_day, a model that gives EnergyPlus no environment is refused."""
+
+    def test_new_document_is_refused_before_energyplus_starts(self, weather_file: Path) -> None:
+        """new_document() seeds SimulationControl but no RunPeriod or design day: nothing would run."""
+        with (
+            patch("idfkit.simulation._common.find_energyplus") as mock_find,
+            pytest.raises(SimulationError, match="nothing to simulate: it has no RunPeriod") as exc,
+        ):
+            simulate(new_document(), weather_file)
+        mock_find.assert_not_called()
+        assert 'model.add("RunPeriod"' in str(exc.value)
+        assert "apply_to_model" in str(exc.value)
+
+    @pytest.mark.parametrize("environment", ["RunPeriod", "SizingPeriod:DesignDay"])
+    def test_one_environment_is_enough(
+        self, environment: str, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        model = runnable_model() if environment == "RunPeriod" else design_day_model()
+        with patch("idfkit.simulation.runner.run_process") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            result = simulate(model, weather_file, energyplus=mock_config, output_dir=tmp_path / "run")
+        assert result.success
+
+    def test_run_period_turned_off_by_simulation_control(self, weather_file: Path) -> None:
+        model = runnable_model()
+        _simulation_control(model).update(run_simulation_for_weather_file_run_periods="No")
+        with pytest.raises(SimulationError, match="SimulationControl turns off weather-file run periods"):
+            simulate(model, weather_file)
+
+    def test_sizing_only_run_is_admitted(self) -> None:
+        """Sizing periods with every run flag off still size the HVAC when a sizing calculation is on."""
+        from idfkit.simulation._common import admit_environments
+
+        model = design_day_model()
+        _simulation_control(model).update(
+            do_zone_sizing_calculation="Yes",
+            run_simulation_for_sizing_periods="No",
+            run_simulation_for_weather_file_run_periods="No",
+        )
+        admit_environments(model, annual=False, design_day=False)
+        _simulation_control(model).update(do_zone_sizing_calculation="No")
+        with pytest.raises(SimulationError, match="turns off sizing periods"):
+            admit_environments(model, annual=False, design_day=False)
+
+
+class TestModelAdmission:
+    """simulate() names its model argument when given something that is not a document."""
+
+    @pytest.mark.parametrize("model", [None, "model.idf"])
+    def test_non_document_raises_type_error(self, model: object, weather_file: Path) -> None:
+        with pytest.raises(TypeError, match="model must be an IDFDocument, got"):
+            simulate(model, weather_file)  # pyright: ignore[reportArgumentType]
+
+    def test_path_hint(self, weather_file: Path) -> None:
+        with pytest.raises(TypeError, match=r"load_idf\(path\)"):
+            simulate("model.idf", weather_file)  # pyright: ignore[reportArgumentType]
+
+
+class TestSimulateCleanup:
+    """simulate() marks the temp run directory it creates as owned, so cleanup() deletes it."""
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_temp_run_dir_deleted_by_with_block(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        with simulate(runnable_model(), weather_file, energyplus=mock_config) as result:
+            assert result.owns_run_dir
+            assert (result.run_dir / "model.idf").exists()
+        assert not result.run_dir.exists()
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_output_dir_never_deleted(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        out = tmp_path / "out"
+        with simulate(runnable_model(), weather_file, energyplus=mock_config, output_dir=out) as result:
+            assert not result.owns_run_dir
+        result.cleanup()
+        assert (out / "model.idf").exists()
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_cache_entry_never_deleted(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        with simulate(runnable_model(), weather_file, energyplus=mock_config, cache=cache):
+            pass  # the miss's temp dir is deleted after it was cached
+        with simulate(runnable_model(), weather_file, energyplus=mock_config, cache=cache) as hit:
+            assert hit.cached
+            assert not hit.owns_run_dir
+        assert hit.run_dir.exists()
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_fs_result_not_owned(self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        fs = InMemoryFileSystem()
+        with simulate(runnable_model(), weather_file, energyplus=mock_config, output_dir="remote/out", fs=fs) as result:
+            assert not result.owns_run_dir
+        assert fs.exists("remote/out/model.idf")

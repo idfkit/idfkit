@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import json
 from pathlib import Path
 
@@ -12,6 +13,43 @@ from idfkit import IDFDocument, new_document
 from idfkit.objects import IDFObject
 from idfkit.references import ReferenceGraph
 from idfkit.schema import EpJSONSchema, get_schema
+
+# ---------------------------------------------------------------------------
+# Generated stubs, once per session
+# ---------------------------------------------------------------------------
+#
+# A stub generation takes seconds (more under coverage), and several tests only read what it
+# produced. They share one generation per worker; the output is a string, so no test can change
+# what the next one reads. The cache is keyed on the release set the generator would describe as
+# well as the argument, so a call made inside ``supported_up_to`` or under a patched
+# ``ENERGYPLUS_VERSIONS`` generates afresh rather than reading, or leaving, another set's stubs.
+
+_Version = tuple[int, int, int]
+
+
+def generated_stubs(version: _Version | None = None) -> str:
+    """``generate_stubs(version)`` (``_generated_types.pyi``), generated once per session."""
+    from idfkit.codegen import generate_stubs as gen
+
+    return _generated("stubs", version, gen.SUPPORTED.versions, gen.ENERGYPLUS_VERSIONS)
+
+
+def generated_document_pyi(version: _Version | None = None) -> str:
+    """``generate_document_pyi(version)`` (``document.pyi``), generated once per session."""
+    from idfkit.codegen import generate_stubs as gen
+
+    return _generated("document", version, gen.SUPPORTED.versions, gen.ENERGYPLUS_VERSIONS)
+
+
+@functools.cache
+def _generated(
+    kind: str, version: _Version | None, supported: tuple[_Version, ...], bundled: tuple[_Version, ...]
+) -> str:
+    """One generation; *supported* and *bundled* are part of the key, not read here."""
+    from idfkit.codegen import generate_stubs as gen
+
+    return gen.generate_stubs(version) if kind == "stubs" else gen.generate_document_pyi(version)
+
 
 # ---------------------------------------------------------------------------
 # Weather admission refusals
@@ -48,11 +86,43 @@ def refusal_r4(run_dir: Path) -> str:
     )
 
 
+def add_design_day(model: IDFDocument) -> IDFDocument:
+    """Add one ``SizingPeriod:DesignDay`` to *model* and return it.
+
+    ``simulate(design_day=True)`` refuses a model without one, as EnergyPlus would.
+    """
+    model.add(
+        "SizingPeriod:DesignDay",
+        "Summer Design Day",
+        {"month": 7, "day_of_month": 21, "day_type": "SummerDesignDay"},
+        validate=False,
+    )
+    return model
+
+
+def design_day_model(version: tuple[int, int, int] | None = None) -> IDFDocument:
+    """Return a new document with one design day, runnable with ``design_day=True``."""
+    model = new_document() if version is None else new_document(version=version)
+    return add_design_day(model)
+
+
+def runnable_model(version: tuple[int, int, int] | None = None, *, strict: bool = True) -> IDFDocument:
+    """Return a new document with one annual ``RunPeriod``, so a default-mode ``simulate`` admits it.
+
+    ``new_document()`` adds no run period and no design day, and a run of such a model is refused
+    before EnergyPlus starts (it would simulate nothing).
+    """
+    model = new_document(strict=strict) if version is None else new_document(version=version, strict=strict)
+    model.add("RunPeriod", "Annual", begin_month=1, begin_day_of_month=1, end_month=12, end_day_of_month=31)
+    return model
+
+
 def ground_heat_model(*, slab: str | None = "Yes", basement: str | None = "Yes") -> IDFDocument:
     """Return a model with one Slab and one Basement object.
 
     *slab* and *basement* set the ``GroundHeatTransfer:Control`` fields;
-    when both are ``None`` the control object is omitted.
+    when both are ``None`` the control object is omitted. The model also has
+    one design day, so a design-day-only run of it is admitted.
     """
     from idfkit.versions import LATEST_VERSION
 
@@ -62,7 +132,7 @@ def ground_heat_model(*, slab: str | None = "Yes", basement: str | None = "Yes")
     if slab is not None or basement is not None:
         fields = {"run_slab_preprocessor": slab or "", "run_basement_preprocessor": basement or ""}
         model.add("GroundHeatTransfer:Control", "", fields, validate=False)
-    return model
+    return add_design_day(model)
 
 
 def fixed_vertices(*vertices: tuple[float, float, float]) -> dict[str, float]:

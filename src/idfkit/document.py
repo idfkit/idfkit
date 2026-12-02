@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import sys
 import warnings
@@ -18,20 +19,38 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
-from ._accessors import AccessorAttributeError, AccessorResolver
+from ._accessors import AccessorAttributeError, AccessorResolver, deprecated_plural_message
 from ._compat import EppyDocumentMixin
+from ._document_types import DocumentTypeMeta
+from ._object_types import ALL_OBJECT_TYPES
 from .cst import CSTNode, DocumentCST, SourceSpan
-from .exceptions import DuplicateObjectError, InvalidFieldError, UnknownObjectTypeError, ValidationFailedError
+from .exceptions import (
+    DuplicateObjectError,
+    InvalidFieldError,
+    UnknownObjectTypeError,
+    UnknownObjectTypeWarning,
+    ValidationFailedError,
+    closest_name,
+)
 from .introspection import ObjectDescription, describe_object_type
 from .objects import (
     IDFCollection,
     IDFObject,
+    is_blank_slot,
+    object_not_found,
     refuse_name_for_nameless_type,
     refuse_unknown_fields_for_add,
 )
 from .references import ReferenceGraph
+from .schema import canonicalize_choices
 from .validation import validate_object
 from .versions import LATEST_VERSION
+
+__all__ = [
+    "AnyIDFDocument",
+    "IDFDocument",
+    "IDFDocumentAllVersions",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +135,51 @@ _PYTHON_TO_IDF = {
 _IDF_TO_PYTHON = {v.upper(): k for k, v in _PYTHON_TO_IDF.items()}
 
 
+@functools.lru_cache(maxsize=32)
+def _surface_types_upper(schema: EpJSONSchema) -> frozenset[str]:
+    """The upper-cased types that provide ``SurfaceNames`` in *schema*: what a zone's surfaces are."""
+    return frozenset(t.upper() for t in schema.get_types_providing_reference("SurfaceNames"))
+
+
+@functools.cache
+def _object_types_by_folded_name() -> frozenset[str]:
+    """Every object type of every bundled release, case-folded."""
+    return frozenset(name.casefold() for name in ALL_OBJECT_TYPES)
+
+
+@functools.lru_cache(maxsize=256)
+def _closest_object_type(obj_type: str) -> str | None:
+    """The bundled object type closest to *obj_type*, or ``None`` if none is close.
+
+    Cached because it runs on every miss, before ``warnings.warn`` can tell whether the warning
+    will be shown (``warn`` formats the message before it consults the filters), and a long name
+    costs difflib milliseconds: a loop probing one misspelt name pays that once.
+    """
+    return closest_name(obj_type, ALL_OBJECT_TYPES)
+
+
+def _warn_if_unknown_object_type(obj_type: str, *, stacklevel: int) -> None:
+    """Warn [UnknownObjectTypeWarning][idfkit.exceptions.UnknownObjectTypeWarning] if no bundled release has *obj_type*.
+
+    Judged against every bundled release, never the document's own schema, so the answer is the
+    same with or without a schema, and probing a real type this release lacks stays silent.
+    *stacklevel* is counted as ``warnings.warn`` counts it, from this function's caller.
+    """
+    if obj_type.casefold() in _object_types_by_folded_name():
+        return
+    warnings.warn(UnknownObjectTypeWarning(obj_type, _closest_object_type(obj_type)), stacklevel=stacklevel + 1)
+
+
 def _build_resolver(schema: EpJSONSchema) -> AccessorResolver:
-    """Build the attribute resolver for *schema*; cached on the schema itself."""
-    return AccessorResolver(schema.object_types, shorthands=_PYTHON_TO_IDF, reserved=_RESERVED)
+    """Build the attribute resolver for *schema*; cached on the schema itself.
+
+    A type the schema caps at one object per model (``"maxProperties": 1``) is named in the
+    singular, every other type in the plural. Uniqueness is read from *schema*, so it follows
+    the release: a type unique in one release and not in another is named for each release.
+    """
+    types = schema.object_types
+    unique = [t for t in types if (schema.get_object_schema(t) or {}).get("maxProperties") == 1]
+    return AccessorResolver(types, shorthands=_PYTHON_TO_IDF, reserved=_RESERVED, unique=unique)
 
 
 class IDFDocument(EppyDocumentMixin, Generic[Strict]):
@@ -138,11 +199,14 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         "_count_at_read",
         "_cst",
         "_derived",
+        "_normalize_choices",
         "_raw_text",
         "_references",
         "_revision",
         "_schedules_cache",
         "_schema",
+        "_source_encoding",
+        "_source_newline",
         "_spans",
         "_strict",
         "_version",
@@ -155,9 +219,18 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
     _references: ReferenceGraph
     _schedules_cache: dict[str, IDFObject] | None
     _strict: bool
+    _normalize_choices: bool
     _cst: DocumentCST | None
     _spans: dict[IDFObject, tuple[SourceSpan, CSTNode]] | None
     _raw_text: str | None
+    #: The encoding of the IDF file the document was read from, which ``save_idf`` writes back;
+    #: ``None`` for a document not read from an IDF file. Read with ``getattr``: a document pickled
+    #: before the slot existed has no value in it.
+    _source_encoding: str | None
+    #: The line ending of the IDF file the document was read from, ``"\r\n"`` or ``"\n"``, which
+    #: ``save_idf`` writes back; ``None`` for a document not read from an IDF file. Read with
+    #: ``getattr``, as ``_source_encoding`` is.
+    _source_newline: str | None
     """How many objects the document held when a preserving read finished.
 
     ``None`` unless the document was parsed with ``preserve_formatting=True``.
@@ -176,6 +249,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         filepath: Path | str | None = None,
         *,
         strict: bool = True,
+        normalize_choices: bool = True,
     ) -> None:
         """
         Initialize an IDFDocument.
@@ -186,9 +260,17 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             filepath: Source file path
             strict: When ``True``, accessing or setting an unknown field name on any
                 [IDFObject][idfkit.objects.IDFObject] owned by this document raises
-                :class:`~idfkit.exceptions.InvalidFieldError` instead of returning ``None``.  This
+                [InvalidFieldError][idfkit.exceptions.InvalidFieldError] instead of returning ``None``.  This
                 is useful during migration from eppy to catch field-name
-                typos early.  This value is immutable after construction.
+                typos early.  A value assigned to a field, or passed to ``update()``, is
+                also checked as ``add()`` checks it, raising
+                [ValidationFailedError][idfkit.exceptions.ValidationFailedError] for a wrong type, an unlisted
+                choice or an out-of-range number.  This value is immutable after construction.
+            normalize_choices: When ``True`` (the default), a choice value added or assigned
+                through this document is stored in the spelling its schema declares, whatever
+                its case: ``surface_type="WALL"`` reads back ``"Wall"``, so the ``Literal``
+                types of the stubs hold. ``False`` stores values as given. The loaders take
+                the same flag for values read from a file. Immutable after construction.
         """
         self._version = version or LATEST_VERSION
         self.filepath = Path(filepath) if filepath else None
@@ -197,11 +279,14 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         self._references = ReferenceGraph()
         self._schedules_cache: dict[str, IDFObject] | None = None
         self._strict = strict
+        self._normalize_choices = normalize_choices
         self._cst: DocumentCST | None = None
         # Built once on the first ask. The retained tree does not change after the read.
         self._spans: dict[IDFObject, tuple[SourceSpan, CSTNode]] | None = None
         self._raw_text: str | None = None
         self._count_at_read: int | None = None
+        self._source_encoding: str | None = None
+        self._source_newline: str | None = None
         self._revision = 0
         # Derived views (HVAC topology, results index), each stored with the revision it was built at.
         self._derived: dict[str, tuple[int, object]] = {}
@@ -235,11 +320,33 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         """Whether strict field access mode is enabled.
 
         When ``True``, accessing or setting an unknown field name on objects in this
-        document raises :class:`~idfkit.exceptions.InvalidFieldError` instead of returning ``None``.
+        document raises [InvalidFieldError][idfkit.exceptions.InvalidFieldError] instead of returning ``None``,
+        and assigning a value the schema refuses raises
+        [ValidationFailedError][idfkit.exceptions.ValidationFailedError], as ``add()`` does.
 
         This property is read-only; set it via the constructor.
         """
         return self._strict
+
+    @property
+    def normalize_choices(self) -> bool:
+        """Whether choice values are stored in the spelling the schema declares.
+
+        When ``True`` (the default), a choice field holds its schema's spelling whatever case the
+        file, ``add()`` or an assignment used: a surface read from a file that says ``WALL``
+        has ``surface_type == "Wall"``, which is what its ``Literal["Wall", ...]`` type
+        promises. EnergyPlus matches choices case-insensitively, so this changes no simulation.
+
+        When ``False``, values are kept as written, and a choice field's ``Literal`` type does
+        not hold for a value read from a file or assigned in another case; compare such values
+        with ``str.casefold()``.
+
+        This property is read-only; set it via the loader or the constructor. A document pickled
+        by a release before the setting existed holds its values as written, and reports ``False``.
+        """
+        # Read with a default rather than restored by a __setstate__ hook: unpickling builds the
+        # object without __init__, and an older pickle has no such slot.
+        return getattr(self, "_normalize_choices", False)
 
     @property
     def version(self) -> tuple[int, int, int]:
@@ -295,7 +402,9 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         [removeidfobject][idfkit.document.IDFDocument.removeidfobject] all agree
         with this one.
 
-        Returns an empty collection if no objects of that type exist yet.
+        Returns an empty collection if no objects of that type exist yet, and
+        warns [UnknownObjectTypeWarning][idfkit.exceptions.UnknownObjectTypeWarning]
+        if no bundled EnergyPlus release has the type at all.
 
         !!! note "Why an unknown type name returns empty rather than raising"
 
@@ -319,13 +428,29 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             cannot look up.  To ask the question directly, use
             ``model.schema.resolve_type_name(name) is not None``.
 
+            The read itself does not stay silent, though: a name that *no
+            bundled EnergyPlus release* has warns
+            [UnknownObjectTypeWarning][idfkit.exceptions.UnknownObjectTypeWarning],
+            naming the closest real type, and still returns the empty
+            collection.  A warning meets all three objections.  It is judged
+            against every bundled release, never this document's schema, so a
+            document with no schema answers the same way, and probing a real
+            type this release lacks (``model["Space"]`` on 9.4) stays silent.
+            ``"Foo" in model`` does not warn, because asking is not a misspelt
+            read.  And probing code keeps working unchanged; it can silence the
+            warning by class.  [get_collection][idfkit.document.IDFDocument.get_collection],
+            ``idfobjects[...]``, [getobject][idfkit._compat.EppyDocumentMixin.getobject],
+            ``popidfobject`` and ``removeallidfobjects`` warn the same way.
+
             What this method must never do, and no longer does, is *store* the
             empty collection it returns.  A read that mutates the document is
             wrong on its own terms: probing five misspelled names used to leave
             five junk keys in ``collections``, visible to every later iteration
             over the document.  The empty collection returned for an absent type
-            is detached, so adding to it does not add to the document; use
-            [add][idfkit.document.IDFDocument.add] for that.
+            is detached: it is stored only when an object is created through it
+            with [IDFCollection.add][idfkit.objects.IDFCollection.add], which adds
+            the object to the document as [add][idfkit.document.IDFDocument.add]
+            does.
 
             ``@idfkit/core`` resolves and declines to store on exactly the same
             terms, in ``IdfDocument.all()``.
@@ -352,10 +477,15 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             >>> model["Zone"]["Perimeter_ZN_1"].name
             'Perimeter_ZN_1'
 
-            An unknown type name is empty, and reading it leaves no trace:
+            An unknown type name is empty, warns, and reading it leaves no trace:
 
-            >>> len(model["Zoen"])
+            >>> import warnings
+            >>> with warnings.catch_warnings(record=True) as caught:
+            ...     warnings.simplefilter("always")
+            ...     len(model["Zoen"])
             0
+            >>> print(caught[0].message)
+            Object type 'Zoen' is in no bundled EnergyPlus release; the collection is empty. Did you mean 'Zone'?
             >>> "Zoen" in model.collections
             False
         """
@@ -365,7 +495,24 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         collection = self._collections.get(obj_type)
         if collection is not None:
             return collection
-        return self._lookup_collection(obj_type)
+        return self._read_collection(obj_type, stacklevel=2)
+
+    def _read_collection(self, obj_type: str, *, stacklevel: int) -> IDFCollection[IDFObject]:
+        """Look *obj_type* up for a caller that named it, warning if no bundled release has it.
+
+        Every public name-keyed read ([__getitem__][idfkit.document.IDFDocument.__getitem__],
+        [get_collection][idfkit.document.IDFDocument.get_collection] and the eppy ones) comes
+        here; ``__getitem__`` only after its own one-dict-hit hot path has missed. *stacklevel* is
+        counted as ``warnings.warn`` counts it, from the public method that called this one,
+        so ``2`` points the warning at that method's caller.
+        """
+        collection = self._collections.get(obj_type)
+        if collection is not None:
+            return collection
+        collection = self._lookup_collection(obj_type)
+        if not collection:
+            _warn_if_unknown_object_type(obj_type, stacklevel=stacklevel + 1)
+        return collection
 
     def _lookup_collection(self, obj_type: str) -> IDFCollection[IDFObject]:
         """Resolve *obj_type* and return its stored collection, or a detached empty one.
@@ -393,9 +540,11 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                 if existing_type.upper() == obj_type_upper:
                     return existing
 
-        return IDFCollection(canonical)
+        # Built as a plain IDFCollection: subscripting it per call costs a generic alias each time.
+        detached: IDFCollection[IDFObject] = IDFCollection(canonical, self)
+        return detached
 
-    def _collection_for_write(self, obj_type: str) -> IDFCollection[IDFObject]:
+    def _collection_for_write(self, obj_type: str, adopt: IDFCollection[Any] | None = None) -> IDFCollection[IDFObject]:
         """Get the collection objects of *obj_type* are filed under, creating and storing it if absent.
 
         The only path that may add a key to ``_collections``.  Reads go through
@@ -413,7 +562,12 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         if collection is not None:
             return collection
 
-        created: IDFCollection[IDFObject] = IDFCollection(canonical, self)  # type: ignore[reportArgumentType]  # .pyi uses covariant Strict
+        # A detached collection read for this absent type, created through, becomes the stored one,
+        # so the caller's reference holds what was created through it.
+        if adopt is not None and adopt.obj_type == canonical and adopt._document is self and not adopt:  # pyright: ignore[reportPrivateUsage]
+            created: IDFCollection[IDFObject] = adopt
+        else:
+            created = IDFCollection(canonical, self)
         self._collections[canonical] = created
         return created
 
@@ -422,21 +576,35 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
 
         Same lookup as ``model[obj_type]``, including the case-insensitive
         match and the refusal to store anything on a miss.
+
+        The result is an untyped ``IDFCollection[IDFObject]`` whatever
+        *obj_type* is, and a type checker does not check the name. Use this
+        for a name held in a variable; for a literal one, ``model["Zone"]``
+        is typed and checked. ``idfkit check`` reports literal names passed
+        here (rules ``C003`` and ``C004``).
+
+        A name no bundled release has warns
+        [UnknownObjectTypeWarning][idfkit.exceptions.UnknownObjectTypeWarning],
+        as ``model[obj_type]`` does.
         """
-        return self[obj_type]
+        return self._read_collection(obj_type, stacklevel=2)
 
     def __getattr__(self, name: str) -> IDFCollection[IDFObject]:
         """
         Get collection by Python-style attribute name.
 
         Every object type in the document's schema is reachable this way as its
-        ``snake_case`` plural (``model.air_loop_hvacs``), which the stub types as
-        ``IDFCollection`` of the generated class. Hand-written shorthands in
+        ``snake_case`` plural (``model.air_loop_hvacs``), or, for a type a model holds
+        at most one of, its singular (``model.output_sqlite``, ``model.building``). The
+        stub types either as ``IDFCollection`` of the generated class. The plural of such
+        a type (``model.output_sqlites``) still resolves, with a ``DeprecationWarning``. Hand-written shorthands in
         ``_PYTHON_TO_IDF`` (e.g. ``building_surfaces`` -> ``BuildingSurface:Detailed``,
         ``ideal_loads`` -> ``ZoneHVAC:IdealLoadsAirSystem``) also resolve, and keep
         their meaning where one coincides with a derived name. The raw type name, with
         ``_`` in place of ``:`` and in any case (``model.Site_Location``,
-        ``model.ZONE``), resolves as it did before derived names existed.
+        ``model.ZONE``, ``model.zone``), resolves as it did before derived names existed,
+        but the stub does not declare it: a type checker reports it, as it reports a typo
+        (``model.zonez``). Use the derived accessor or ``model["Site:Location"]``.
 
         Without a schema loaded, only the hand-written shorthands and a
         case-insensitive match against existing collections are available.
@@ -472,8 +640,12 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         if resolver is not None:
             resolved = resolver.resolve(name)
             if resolved is not None:
+                old = resolver.deprecated.get(name)
+                if old is not None:
+                    message = deprecated_plural_message(name, *old)
+                    warnings.warn(f"{message}. The plural will be removed.", DeprecationWarning, stacklevel=2)
                 return self[resolved]
-            raise AccessorAttributeError(type(self).__name__, name, resolver)
+            raise AccessorAttributeError(type(self).__name__, name, resolver, self._version)
 
         # No schema: shorthands, then a case-insensitive match on existing collections.
         obj_type = _PYTHON_TO_IDF.get(name)
@@ -514,7 +686,14 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         Matched case-insensitively and resolved against the schema, the same
         way [__getitem__][idfkit.document.IDFDocument.__getitem__] does, so
         ``"zone" in model`` and ``len(model["zone"]) > 0`` can never disagree.
-        An unrecognised type name answers False rather than raising.
+        An unrecognised type name answers False rather than raising, and
+        never warns: asking is not a misspelt read.
+
+        A type checker does not narrow the document's type on this test.
+        False does not mean the release lacks the type, only that the document
+        holds none of it, and True does not say which release the document is
+        of. To reach an object type only some releases have, narrow with
+        [as_version][idfkit.versioned.as_version] instead.
 
         Examples:
             Check whether the model contains any zones or materials:
@@ -532,7 +711,11 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             >>> "Zoen" in model
             False
         """
-        return len(self[obj_type]) > 0
+        # Not through ``__getitem__``: asking whether a type is present is not a misspelt read, so it never warns.
+        collection = self._collections.get(obj_type)
+        if collection is None:
+            collection = self._lookup_collection(obj_type)
+        return len(collection) > 0
 
     def __iter__(self) -> Iterator[str]:
         """Iterate over object type names."""
@@ -712,7 +895,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         """Store a trailing-underscore field given without its underscore under the schema's key.
 
         ``cond_flag_is_the_basement_conditioned`` is stored as
-        ``cond_flag_is_the_basement_conditioned_`` (:attr:`ParsingCache.field_aliases`). Two keys
+        ``cond_flag_is_the_basement_conditioned_``
+        ([ParsingCache.field_aliases][idfkit.schema.ParsingCache.field_aliases]). Two keys
         naming one field are refused, even when one of them is blank.
         """
         aliases = pc.field_aliases if pc is not None else None
@@ -784,8 +968,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             validate: If True (default), validate the object against schema before adding.
                 Raises ValidationFailedError if validation fails. Set to False for
                 bulk operations where performance matters: values, required fields
-                and ranges are then not checked, but a key the schema does not name
-                still raises InvalidFieldError, whatever its value.
+                and ranges are then not checked. A key the schema does not name
+                raises InvalidFieldError in either mode, whatever its value.
             **kwargs: Additional field values
 
         Returns:
@@ -793,14 +977,14 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
 
         Raises:
             UnknownObjectTypeError: If the object type is not recognised by
-                the schema
+                the schema; the message names the closest type, if one is close
             DuplicateObjectError: If a singleton object type (marked with
                 schema ``maxProperties == 1``) already exists in the document
-            ValidationFailedError: If validation fails (unknown fields, missing
-                required fields, invalid values)
-            InvalidFieldError: If ``validate=False`` and a key is not a field of
-                the object type, naming every such key (the name goes in ``name``,
-                not in ``fields``); or, in either mode, if ``name`` is not empty and
+            ValidationFailedError: If validation fails (missing required fields,
+                invalid values)
+            InvalidFieldError: If a key is not a field of the object type, naming
+                every such key and the closest field to each (the name goes in
+                ``name``, not in ``fields``); or if ``name`` is not empty and
                 the type has no Name field (the message names the field to use
                 instead, e.g. ``key_name`` for Output:Meter)
             TypeError: If the extensible wrapper value is not a list of groups,
@@ -842,7 +1026,38 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         # Merge fields and kwargs
         field_data = dict(fields) if fields else {}
         field_data.update(kwargs)
+        return self._add(obj_type, name, field_data, validate, None)
 
+    def _holds(self, collection: IDFCollection[Any]) -> bool:
+        """Whether *collection* is the one this document stores its type's objects in."""
+        return self._collections.get(collection.obj_type) is collection
+
+    def _create_in(
+        self, collection: IDFCollection[Any], name: str, fields: dict[str, Any], validate: bool
+    ) -> IDFObject:
+        """Create an object for [IDFCollection.add][idfkit.objects.IDFCollection.add].
+
+        Validated or not by *validate*, as ``add()`` is. *collection* is the one the caller holds: if
+        it is the detached empty collection read for an absent type, it becomes the stored one.
+        """
+        return self._add(collection.obj_type, name, fields, validate, collection)
+
+    def _add(
+        self,
+        obj_type: str,
+        name: str,
+        field_data: dict[str, Any],
+        validate: bool,
+        adopt: IDFCollection[Any] | None,
+        *,
+        name_optional: bool = False,
+    ) -> IDFObject:
+        """The body of [add][idfkit.document.IDFDocument.add], with *field_data* already merged and owned by the call.
+
+        *adopt* is a detached collection of this document to store if the type has none yet (see
+        ``_collection_for_write``). *name_optional* drops the missing-name error from validation,
+        for eppy's ``newidfobject(type)``, whose callers name the object after creating it.
+        """
         # Get schema info
         resolved_obj_type = obj_type
         obj_schema: dict[str, Any] | None = None
@@ -862,7 +1077,9 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             field_data = self._resolve_field_aliases(resolved_obj_type, field_data, pc)
 
             if obj_schema is None:
-                raise UnknownObjectTypeError(obj_type, version=self.version)
+                raise UnknownObjectTypeError(
+                    obj_type, version=self.version, suggestion=closest_name(obj_type, self._schema.object_types)
+                )
 
             # A type without a Name field drops a name on write; refuse it in either mode.
             refuse_name_for_nameless_type(resolved_obj_type, name, obj_schema)
@@ -874,6 +1091,16 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             parsing_cache = self._schema.get_parsing_cache(resolved_obj_type)
             field_order = self._build_field_order_for_add(field_order, field_data, parsing_cache)
             ref_fields = self._compute_ref_fields(self._schema, resolved_obj_type)
+
+        # A blank value leaves the field unset, as the IDF parser and assignment already store it
+        # (idfkit#183): reading it then gives None, or MissingRequiredFieldError, never "".
+        # A blank under a key the type does not name is kept, so the unknown-key check below refuses it.
+        known = parsing_cache.known_keys if parsing_cache is not None else frozenset[str]()
+        field_data = {key: value for key, value in field_data.items() if key not in known or not is_blank_slot(value)}
+        # A choice is stored in its schema's spelling, so `surface_type="WALL"` reads back the "Wall"
+        # its Literal type promises. `field_data` is this call's own dict; groups are copied on change.
+        if parsing_cache is not None and self.normalize_choices:
+            canonicalize_choices(field_data, parsing_cache)
 
         # Create object
         obj = IDFObject(
@@ -891,19 +1118,20 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         )
 
         # A key the type does not name would be stored, then dropped by write_idf() and written as
-        # an unknown property by write_epjson(). validate=True reports such keys (W003) with every
-        # other finding below; skipping validation must not let one through either.
+        # an unknown property by write_epjson(). It is refused with InvalidFieldError, as update()
+        # and attribute assignment refuse it, whether or not the values are validated below.
         if parsing_cache is not None:
-            refuse_unknown_fields_for_add(obj, parsing_cache, check_names=not validate)
+            refuse_unknown_fields_for_add(obj, parsing_cache)
 
         # Validate if requested
         if validate and self._schema:
             errors = validate_object(obj, self._schema)
+            errors = [e for e in errors if not (name_optional and e.code == "E001" and e.field == "name")]
             if errors:
                 raise ValidationFailedError(errors)
 
         # Add to collection (the write path: this may create the collection)
-        self._collection_for_write(resolved_obj_type)._insert(obj)  # pyright: ignore[reportPrivateUsage]
+        self._collection_for_write(resolved_obj_type, adopt)._append(obj)  # pyright: ignore[reportPrivateUsage]
 
         # Index references
         self._index_object_references(obj)
@@ -920,8 +1148,32 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         """Add an existing IDFObject to the document.
 
         Overrides the eppy-compatibility method from
-        :class:`~idfkit._compat.EppyDocumentMixin` to keep ``_version`` in sync
+        ``EppyDocumentMixin`` to keep ``_version`` in sync
         when a ``Version`` object is added (e.g. during parsing or copy).
+
+        In a document that normalizes choices (the default), the object's choice
+        values are rewritten in the spelling its schema declares, as ``add()``
+        stores them, so an object built elsewhere or copied from a document that
+        opted out holds what its ``Literal`` types say.
+        """
+        result = self._adopt(obj)
+        # Rewritten only once the object is accepted: a refused one (a duplicate name) stays as
+        # it was, in the document it came from. A rewrite is a change, so it is recorded as one.
+        if self.normalize_choices and self._schema is not None:
+            pc = self._schema.get_parsing_cache(obj.obj_type)
+            if pc is not None:
+                before = dict(obj.data)
+                canonicalize_choices(obj.data, pc)
+                if obj.data != before:
+                    obj._bump_version()  # pyright: ignore[reportPrivateUsage]
+        return result
+
+    def _adopt(self, obj: IDFObject) -> IDFObject:
+        """File *obj* as [addidfobject][idfkit.document.IDFDocument.addidfobject] does, with its values taken as they
+        are.
+
+        For objects already in this document's spelling: the parsers', which normalize while
+        they read, and the twins [copy][idfkit.document.IDFDocument.copy] makes of a document with the same setting.
         """
         result = super().addidfobject(obj)
         self._revision += 1
@@ -939,13 +1191,21 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             This method is also the recommended idfkit API.  Alternatively,
             use `popidfobject()` to remove by index.
         """
-        obj_type = obj.obj_type
-
         # Resolved, not a raw dict hit: ``attach``-style callers file an object
         # under the schema's spelling, so a mis-cased ``obj.obj_type`` would
         # look in a collection that does not exist and leave the object in the
         # document while reporting it removed.
-        self._lookup_collection(obj_type)._discard(obj)  # pyright: ignore[reportPrivateUsage]
+        self._remove_from(self._lookup_collection(obj.obj_type), obj)
+
+    def _remove_from(self, collection: IDFCollection[Any], obj: IDFObject) -> None:
+        """Remove *obj* from *collection*, the reference graph and the CST.
+
+        The body of [removeidfobject][idfkit.document.IDFDocument.removeidfobject], and what
+        [IDFCollection.remove][idfkit.objects.IDFCollection.remove] calls for a collection of
+        this document.
+        """
+        obj_type = obj.obj_type
+        collection._discard(obj)  # pyright: ignore[reportPrivateUsage]
 
         # Remove from reference graph
         self._references.unregister(obj)
@@ -1030,9 +1290,11 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             >>> model.getobject("Zone", "Perimeter_ZN_South").name
             'Perimeter_ZN_South'
         """
-        obj = self.getobject(obj_type, old_name)
+        # Read here, not through getobject(), so a misspelt type is reported at the caller's line.
+        collection = self._read_collection(obj_type, stacklevel=2)
+        obj = collection.get(old_name)
         if not obj:
-            raise KeyError(f"No {obj_type} named '{old_name}'")  # noqa: TRY003
+            raise object_not_found(collection, old_name)
 
         # Setting the name triggers _set_name -> _on_name_change which handles
         # collection index, referencing objects, and graph updates.
@@ -1065,7 +1327,10 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         # 2. Update referencing objects' _data directly (bypass _set_field to avoid recursion).
         #    An edge carrying a group index points inside an extensible group, so the value to
         #    rewrite is in the wrapper array rather than at the top level of _data.
-        referencing = self._references.get_referencing_edges(old_name)
+        #    Only fields that can point at this object's type follow it: a Material and a
+        #    Construction may share a name, and a surface's construction field must keep naming
+        #    the Construction when the Material is renamed.
+        referencing = self._rename_edges(obj_type, old_name)
         for ref_obj, field_name, group_index in referencing:
             slot = self._rename_slot(ref_obj, field_name, group_index)
             if slot is None:
@@ -1076,7 +1341,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                 object.__setattr__(ref_obj, "_source_text", None)
 
         # 3. Update graph indexes
-        self._references.rename_target(old_name, new_name)
+        self._references.rename_target(old_name, new_name, referencing)
 
         # 4. Invalidate schedules cache if needed
         if obj_type.upper().startswith("SCHEDULE"):
@@ -1091,6 +1356,74 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             new_name,
             len(referencing),
         )
+
+    def _rename_edges(self, obj_type: str, old_name: str) -> set[tuple[IDFObject, str, int | None]]:
+        """The reference edges to *old_name* that point at the renamed object of *obj_type*.
+
+        Two objects of different types may share a name: a single-layer Construction is often named
+        like its Material. A field accepts names from the reference lists in its ``object_list``,
+        and follows the rename when *obj_type*'s name is in one of them. A field whose lists are
+        merely akin to *obj_type* (see [ReferenceKin][idfkit.schema.ReferenceKin]) follows it too,
+        unless another object of that name is in the field's lists. Any other field points at a
+        different object and is left alone. Without a schema every edge to the name follows.
+        """
+        edges = self._references.get_referencing_edges(old_name)
+        schema = self._schema
+        if schema is None or not edges:
+            return edges
+        provided = set(schema.get_name_reference_lists(obj_type))
+        while True:
+            kept, follows = self._edges_following(schema, edges, obj_type, old_name, provided)
+            # A field that follows the rename and also carries ``reference`` re-declares the name
+            # into further lists (an HVACTemplate zone's zone_name fills the template's zone list),
+            # and fields pointing into those lists name the same object, so they follow too.
+            contributed: set[str] = set()
+            for key in follows:
+                contributed.update(schema.get_reference_field_contributed_lists(*key))
+            if contributed <= provided:
+                return kept
+            provided |= contributed
+
+    def _edges_following(
+        self,
+        schema: EpJSONSchema,
+        edges: set[tuple[IDFObject, str, int | None]],
+        obj_type: str,
+        old_name: str,
+        provided: set[str],
+    ) -> tuple[set[tuple[IDFObject, str, int | None]], set[tuple[str, str]]]:
+        """The edges whose field takes a name from *provided*, or is akin to *obj_type*, and those fields."""
+        # Reference lists given by other objects that carry the same name, read on first need.
+        others: set[str] | None = None
+        follows: dict[tuple[str, str], bool] = {}
+        kept: set[tuple[IDFObject, str, int | None]] = set()
+        for edge in edges:
+            ref_obj, field_name, _ = edge
+            key = (ref_obj.obj_type, field_name)
+            ok = follows.get(key)
+            if ok is None:
+                lists = schema.get_reference_field_object_list(ref_obj.obj_type, field_name)
+                if lists is None or not provided.isdisjoint(lists):
+                    ok = True
+                else:
+                    if others is None:
+                        others = self._name_reference_lists_of(old_name, besides=obj_type)
+                    ok = others.isdisjoint(lists) and schema.get_reference_kin(lists).admits(obj_type, provided)
+                follows[key] = ok
+            if ok:
+                kept.add(edge)
+        return kept, {key for key, ok in follows.items() if ok}
+
+    def _name_reference_lists_of(self, name: str, *, besides: str) -> set[str]:
+        """The reference lists the objects named *name*, other than those of type *besides*, are in."""
+        schema = self._schema
+        lists: set[str] = set()
+        if schema is None:
+            return lists
+        for other_type, collection in self._collections.items():
+            if other_type != besides and name in collection:
+                lists |= schema.get_name_reference_lists(other_type)
+        return lists
 
     def _rename_slot(self, ref_obj: IDFObject, field_name: str, group_index: int | None) -> dict[str, Any] | None:
         """Return the dict holding *field_name* for a reference edge, or None if it is gone."""
@@ -1178,6 +1511,12 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         Uses the reference graph for O(1) lookup.  This is the primary
         way to find all surfaces in a zone, all objects using a schedule,
         or all surfaces assigned to a construction.
+
+        The objects come back as plain ``IDFObject``, of whatever types refer
+        to *name*.  When you want one type, ask its collection instead:
+        ``model["BuildingSurface:Detailed"].referencing(name)`` does the same
+        lookup, keeps that type, and is typed as its objects (see
+        [IDFCollection.referencing][idfkit.objects.IDFCollection.referencing]).
 
         Examples:
             Find every surface that belongs to a zone:
@@ -1283,8 +1622,50 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
     # -------------------------------------------------------------------------
 
     def get_zone_surfaces(self, zone_name: str) -> list[IDFObject]:
-        """Get all surfaces belonging to a zone."""
-        return list(self._references.get_referencing(zone_name))
+        """Get the heat-transfer surfaces that belong to a zone.
+
+        A surface belongs to a zone when its own ``zone_name`` field names it. The surface types
+        come from the schema: every type whose name provides the ``SurfaceNames`` reference list,
+        which is ``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed``,
+        ``RoofCeiling:Detailed`` and the simple surfaces (``Wall:Exterior``, ``Roof``,
+        ``Floor:GroundContact``, ...).
+
+        Other objects that name the zone are not returned: loads such as ``Lights`` or
+        ``People``, equipment connections, and a surface in another zone whose
+        ``outside_boundary_condition_object`` is this zone. Neither are fenestration, which
+        names its host surface rather than the zone, and ``InternalMass``, which the schema
+        does not list as a ``SurfaceNames`` provider. Use
+        [get_referencing][idfkit.document.IDFDocument.get_referencing] for every object that
+        names the zone.
+
+        The lookup goes through the reference graph, so its cost does not grow with the
+        size of the model. The order of the returned list is not specified.
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> model.add("Zone", "Office")  # doctest: +ELLIPSIS
+            Zone('Office')
+            >>> model.add("BuildingSurface:Detailed", "Office_Floor",
+            ...     surface_type="Floor", construction_name="", zone_name="Office",
+            ...     outside_boundary_condition="Ground", validate=False)  # doctest: +ELLIPSIS
+            BuildingSurface:Detailed('Office_Floor')
+            >>> model.add("Lights", "Office_Lights",
+            ...     zone_or_zonelist_or_space_or_spacelist_name="Office",
+            ...     validate=False)  # doctest: +ELLIPSIS
+            Lights('Office_Lights')
+            >>> model.get_zone_surfaces("Office")
+            [BuildingSurface:Detailed('Office_Floor')]
+        """
+        if self._schema is None:
+            return []
+        # Upper-cased, because addidfobject keeps an object's type as the caller spelled it.
+        surface_types = _surface_types_upper(self._schema)
+        return [
+            obj
+            for obj, field_name in self._references.get_referencing_with_fields(zone_name)
+            if field_name == "zone_name" and obj.obj_type.upper() in surface_types
+        ]
 
     # -------------------------------------------------------------------------
     # Iteration
@@ -1302,8 +1683,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         Empty for a document read with ``preserve_formatting=True`` and not edited since. Every
         object for a document read without it, because there is nothing to reproduce.
 
-        :attr:`raw_text` answers whether a write will preserve at all. This answers how many
-        objects it will REWRITE, and it is the part a consumer cannot work out for itself: a rename
+        [raw_text][idfkit.document.IDFDocument.raw_text] answers whether a write will preserve at all. This answers how
+        many objects it will REWRITE, and it is the part a consumer cannot work out for itself: a rename
         clears the record on every object that referred to the renamed one, so counting from your
         own edit log reports one where the answer is nine.
 
@@ -1311,11 +1692,11 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         two.** An object removed from the document is no longer in it to be yielded, so this can
         return nothing for a write that changes the file. A consumer treating an empty result as
         "the file is unchanged" would be wrong on every removal. To ask whether the file will
-        differ at all, compare the write with :attr:`raw_text`; ask this for how much of it is
-        being written afresh.
+        differ at all, compare the write with [raw_text][idfkit.document.IDFDocument.raw_text]; ask this for how much of
+        it is being written afresh.
 
-        :attr:`IDFObject.source_text` is the same record read one object at a time, and it is the
-        retained TEXT rather than a flag: a reader has to know that HAVING text means unchanged.
+        [IDFObject.source_text][idfkit.objects.IDFObject.source_text] is the same record read one object at a time, and
+        it is the retained TEXT rather than a flag: a reader has to know that HAVING text means unchanged.
         This asks the question directly.
 
         Examples:
@@ -1331,22 +1712,24 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                 yield obj
 
     def region_of(self, obj: IDFObject) -> SourceSpan | None:
-        """Where *obj*'s characters sit in :attr:`raw_text`, or ``None`` if they sit nowhere.
+        """Where *obj*'s characters sit in [raw_text][idfkit.document.IDFDocument.raw_text], or ``None`` if they sit
+        nowhere.
 
         ``None`` for an object added since the read and for a document read without
         ``preserve_formatting=True``.
 
-        This is what makes :meth:`changed_objects` usable. Turning an edit into the smallest
-        possible change to a file takes three things: WHICH objects will be rewritten, WHAT text
+        This is what makes [changed_objects][idfkit.document.IDFDocument.changed_objects] usable. Turning an edit into
+        the smallest possible change to a file takes three things: WHICH objects will be rewritten, WHAT text
         each becomes, and WHERE the old one was. Without the third a consumer has to write the whole
-        file and compare, which is the work :meth:`changed_objects` exists to avoid.
+        file and compare, which is the work [changed_objects][idfkit.document.IDFDocument.changed_objects] exists to
+        avoid.
 
         The range is where the object WAS, and stays answerable after it changes. That is the case
         it is for: the objects worth locating are the ones being rewritten.
 
         **Where the replacement text comes from is not settled here.** A preserving write hands the
         formatter the object's own source, so text produced any other way differs from what
-        :func:`~idfkit.writers.write_idf` would have produced for the same object: the author's
+        [write_idf][idfkit.writers.write_idf] would have produced for the same object: the author's
         units and notes come back as generated labels. A consumer that needs the two to agree takes
         the whole file from ``write_idf``. That gap is open, and it is recorded rather than papered
         over.
@@ -1364,15 +1747,16 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
     def _anchored(self) -> dict[IDFObject, tuple[SourceSpan, CSTNode]]:
         """Every anchored object's span and its node, keyed by the object and built once.
 
-        One pass, because both accessors want the same walk: :meth:`region_of` wants the span and
-        :meth:`render_object` wants the node's text. Each doing its own scan made the loop both
-        their docstrings recommend, over every changed object, quadratic in the size of the file.
+        One pass, because both accessors want the same walk: [region_of][idfkit.document.IDFDocument.region_of] wants
+        the span and [render_object][idfkit.document.IDFDocument.render_object] wants the node's text. Each doing its
+        own scan made the loop both their docstrings recommend, over every changed object, quadratic in the size of the
+        file.
 
         Safe to keep, because the tree does not change after the read. An object added since is
         absent from it, which is the answer both accessors owe for one.
 
         Keyed by the object rather than by its ``id()``. The two mean the same lookup, because an
-        :class:`IDFObject` hashes by identity, but they differ under a copy: ``pickle`` and
+        [IDFObject][idfkit.objects.IDFObject] hashes by identity, but they differ under a copy: ``pickle`` and
         ``copy.deepcopy`` rebuild a dict by re-inserting its keys, so this index comes back keyed by
         the copied objects and keeps answering, where one keyed by the originals' ``id()`` would come
         back populated and miss on every lookup (#217).
@@ -1392,12 +1776,12 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
     def render_object(self, obj: IDFObject, *, field_comments: FieldComments = "preserve") -> str | None:
         """*obj*, rendered exactly as a preserving write would render it.
 
-        The text that belongs in the range :meth:`region_of` returns, so the two compose into an
-        edit that leaves the file where :func:`~idfkit.writers.write_idf` would have left it.
+        The text that belongs in the range [region_of][idfkit.document.IDFDocument.region_of] returns, so the two
+        compose into an edit that leaves the file where [write_idf][idfkit.writers.write_idf] would have left it.
         ``None`` for an object the retained source does not hold, which is the same set
-        :meth:`region_of` declines.
+        [region_of][idfkit.document.IDFDocument.region_of] declines.
 
-        :meth:`~idfkit.writers.IDFWriter.format_object` is not this, and that is the reason this
+        [format_object][idfkit.writers.IDFWriter.format_object] is not this, and that is the reason this
         exists. A preserving write hands the formatter the object's own source text, so a caller
         who does not have that text gets the author's units and notes back as generated labels:
         ``!- North Axis {deg}`` becomes ``!- North Axis``. That is a unit lost from an engineering
@@ -1448,8 +1832,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         low-level HVAC equivalents and returns a **new** document.  The
         current document is not mutated.
 
-        If the document contains no expandable objects, a copy is returned
-        immediately without invoking the preprocessor.
+        If the document contains no expandable objects, a copy with no
+        ``filepath`` is returned immediately without invoking the preprocessor.
 
         Args:
             energyplus: Pre-configured EnergyPlus installation.  If ``None``,
@@ -1459,6 +1843,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
 
         Returns:
             A new [IDFDocument][idfkit.document.IDFDocument] with all template objects expanded.
+            Its ``filepath`` is ``None``: save it to an explicit path.
 
         Raises:
             EnergyPlusNotFoundError: If no EnergyPlus installation is found.
@@ -1497,13 +1882,15 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         The copy is independent -- modifying the copy does not affect
         the original.  Strict mode is preserved, and so is the source
         formatting of a ``preserve_formatting=True`` read: the copy writes
-        the same bytes the original would, and :meth:`region_of` and
-        :meth:`render_object` answer for its objects.
+        the same bytes the original would, and [region_of][idfkit.document.IDFDocument.region_of] and
+        [render_object][idfkit.document.IDFDocument.render_object] answer for its objects.
 
         ``copy.deepcopy`` and ``pickle`` give the same result through the
-        default machinery, which needs no hooks here: every slot of a document
-        copies correctly on its own, and the schema travels by version (see
-        :meth:`EpJSONSchema.__reduce__ <idfkit.schema.EpJSONSchema.__reduce__>`).
+        default machinery: every slot of a document copies correctly on its
+        own, and the schema travels by version (see
+        ``EpJSONSchema.__reduce__``).
+        A document pickled by an earlier release has no ``normalize_choices``
+        slot, and reads it as ``False``.
         This method is the faster of the two, as it rebuilds the model
         object by object instead of walking every field through the memo.
 
@@ -1523,12 +1910,15 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             >>> len(variant) == len(baseline) + 1
             True
         """
-        new_doc: IDFDocument[bool] = IDFDocument(  # type: ignore[reportCallIssue]  # .pyi uses covariant Strict
+        new_doc: IDFDocument[bool] = IDFDocument(
             version=self._version,
             schema=self._schema,
             filepath=self.filepath,
             strict=self._strict,
+            normalize_choices=self.normalize_choices,
         )
+        new_doc._source_encoding = getattr(self, "_source_encoding", None)
+        new_doc._source_newline = getattr(self, "_source_newline", None)
 
         # Keyed by the object: IDFObject hashes by identity, and the tree below needs
         # to find each original's twin.
@@ -1541,7 +1931,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                 # copied document is the object as read, and this is the writer's clean/dirty flag:
                 # `None` would make a preserving write reformat every object the copy holds.
                 object.__setattr__(new_obj, "_source_text", obj.source_text)
-            new_doc.addidfobject(new_obj)
+            # A twin already holds the spelling this document's setting gives, and the copy shares it.
+            new_doc._adopt(new_obj)
             twins[obj] = new_obj
 
         # The tree ties to the original only through `node.obj`. Re-pointing each anchor at
@@ -1580,3 +1971,18 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
 # fire for them. Computed after the class body so dir() sees every one, and from the
 # class rather than an instance, so it never runs an instance __dir__.
 _RESERVED: frozenset[str] = frozenset(dir(IDFDocument))
+
+
+class AnyIDFDocument(IDFDocument[Strict], metaclass=DocumentTypeMeta):
+    """A document of any supported EnergyPlus version.
+
+    For a type checker (``document.pyi``) this is the type every version's document is assignable to.
+    At run time no document is created as one: ``isinstance`` holds for every
+    [IDFDocument][idfkit.document.IDFDocument].
+    """
+
+    _energyplus_version = None
+
+
+# The version-agnostic member of AnyIDFDocument in document.pyi; at run time the same stand-in.
+IDFDocumentAllVersions = AnyIDFDocument

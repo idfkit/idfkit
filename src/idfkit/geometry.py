@@ -13,21 +13,49 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
 
+from ._surface_types import VERTEX_SURFACE_TYPES as _VERTEX_SURFACE_TYPES
+from ._zones import resolve_zone_name
+
+__all__ = [
+    "Polygon2D",
+    "Polygon3D",
+    "Vector3D",
+    "calculate_surface_area",
+    "calculate_surface_azimuth",
+    "calculate_surface_tilt",
+    "calculate_zone_ceiling_area",
+    "calculate_zone_floor_area",
+    "calculate_zone_height",
+    "calculate_zone_volume",
+    "get_surface_coords",
+    "get_zone_origin",
+    "get_zone_rotation",
+    "intersect_match",
+    "is_convex_2d",
+    "line_intersect_2d",
+    "polygon_area_2d",
+    "polygon_contains_2d",
+    "polygon_difference_2d",
+    "polygon_difference_parts_2d",
+    "polygon_intersection_2d",
+    "rotate_building",
+    "set_surface_coords",
+    "set_wwr",
+    "translate_building",
+    "translate_to_world",
+    "triangulate_2d",
+]
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from .document import IDFDocument
-    from .objects import IDFCollection, IDFObject
+    from .document import AnyIDFDocument
+    from .objects import IDFObject
 
-# Surface types that carry vertex geometry.  Used by translate_building,
-# rotate_building, scale_building, and related functions.
-VERTEX_SURFACE_TYPES: list[str] = [
-    "BuildingSurface:Detailed",
-    "FenestrationSurface:Detailed",
-    "Shading:Site:Detailed",
-    "Shading:Building:Detailed",
-    "Shading:Zone:Detailed",
-]
+# Surface types that carry vertex geometry, as a public list. translate_building, rotate_building,
+# scale_building and translate_to_world read the typed tuple in ``_surface_types`` instead, so
+# changing this list does not change which types they move.
+VERTEX_SURFACE_TYPES: list[str] = list(_VERTEX_SURFACE_TYPES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,7 +653,7 @@ def get_zone_rotation(zone: IDFObject) -> float:
     return float(angle) if angle else 0.0
 
 
-def translate_to_world(doc: IDFDocument) -> None:
+def translate_to_world(doc: AnyIDFDocument) -> None:
     """Rewrite every detailed surface's vertices into the frame the engine computes, in place.
 
     This is the mutating counterpart of [get_scene][idfkit.scene.get_scene], and it is that function
@@ -718,10 +746,10 @@ def translate_to_world(doc: IDFDocument) -> None:
     # across them, and the scene reports both, so this is the pairing that finds the object the
     # scene resolved rather than one that happens to share its name.
     objects: dict[tuple[str, str], IDFObject] = {}
-    for object_type in VERTEX_SURFACE_TYPES:
+    for object_type in _VERTEX_SURFACE_TYPES:
         if object_type not in doc:
             continue
-        for obj in cast("IDFCollection[IDFObject]", doc[object_type]):
+        for obj in doc[object_type]:
             objects[(object_type, obj.name.upper())] = obj
 
     for resolved in scene.surfaces:
@@ -747,7 +775,7 @@ def translate_to_world(doc: IDFDocument) -> None:
     )
 
 
-def _restate_resolved_declarations(doc: IDFDocument, *, was_relative: bool, was_clockwise: bool) -> None:
+def _restate_resolved_declarations(doc: AnyIDFDocument, *, was_relative: bool, was_clockwise: bool) -> None:
     """Rewrite what the vertices were resolved against, so that a reread applies nothing again.
 
     The zone fields are cleared only when they were applied. Under the world system they were not,
@@ -859,11 +887,26 @@ def calculate_surface_azimuth(surface: IDFObject) -> float:
     return coords.azimuth if coords else 0.0
 
 
-def calculate_zone_floor_area(doc: IDFDocument, zone_name: str) -> float:
+def _zone_surfaces(doc: AnyIDFDocument, zone: str | IDFObject) -> list[IDFObject]:
+    """Return the ``BuildingSurface:Detailed`` objects of *zone*, refusing an unknown zone."""
+    key = resolve_zone_name(doc, zone).upper()
+    return [s for s in doc["BuildingSurface:Detailed"] if (getattr(s, "zone_name", None) or "").upper() == key]
+
+
+def calculate_zone_floor_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the total floor area of a zone.
 
     Sums the area of all ``BuildingSurface:Detailed`` objects whose
     ``surface_type`` is ``"Floor"`` and whose ``zone_name`` matches.
+
+    Args:
+        doc: The document holding the zone.
+        zone_name: The zone's name (matched case-insensitively) or the ``Zone`` object.
+
+    Raises:
+        ObjectNotFoundError: If *doc* has no ``Zone`` of that name (a ``KeyError`` that
+            suggests the closest zone names), rather than a silent ``0.0``.
+        TypeError: If *zone_name* is an object of another type than ``Zone``.
 
     Examples:
         Calculate the floor area of a 5 m x 4 m office:
@@ -889,10 +932,7 @@ def calculate_zone_floor_area(doc: IDFDocument, zone_name: str) -> float:
     """
     total_area = 0.0
 
-    for surface in doc["BuildingSurface:Detailed"]:
-        if (getattr(surface, "zone_name", None) or "").upper() != zone_name.upper():
-            continue
-
+    for surface in _zone_surfaces(doc, zone_name):
         surface_type = getattr(surface, "surface_type", None) or ""
         if surface_type and surface_type.lower() == "floor":
             total_area += calculate_surface_area(surface)
@@ -900,11 +940,20 @@ def calculate_zone_floor_area(doc: IDFDocument, zone_name: str) -> float:
     return total_area
 
 
-def calculate_zone_ceiling_area(doc: IDFDocument, zone_name: str) -> float:
+def calculate_zone_ceiling_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the total ceiling/roof area of a zone (eppy compatibility).
 
     Sums the area of all surfaces whose ``surface_type`` is ``"Ceiling"``
     or ``"Roof"`` in the given zone.
+
+    Args:
+        doc: The document holding the zone.
+        zone_name: The zone's name (matched case-insensitively) or the ``Zone`` object.
+
+    Raises:
+        ObjectNotFoundError: If *doc* has no ``Zone`` of that name (a ``KeyError`` that
+            suggests the closest zone names), rather than a silent ``0.0``.
+        TypeError: If *zone_name* is an object of another type than ``Zone``.
 
     Examples:
         Calculate the ceiling area of a 5 m x 4 m office at z=3 m:
@@ -930,10 +979,7 @@ def calculate_zone_ceiling_area(doc: IDFDocument, zone_name: str) -> float:
     """
     total_area = 0.0
 
-    for surface in doc["BuildingSurface:Detailed"]:
-        if (getattr(surface, "zone_name", None) or "").upper() != zone_name.upper():
-            continue
-
+    for surface in _zone_surfaces(doc, zone_name):
         surface_type = getattr(surface, "surface_type", None) or ""
         if surface_type and surface_type.lower() in ("ceiling", "roof"):
             total_area += calculate_surface_area(surface)
@@ -941,11 +987,20 @@ def calculate_zone_ceiling_area(doc: IDFDocument, zone_name: str) -> float:
     return total_area
 
 
-def calculate_zone_height(doc: IDFDocument, zone_name: str) -> float:
+def calculate_zone_height(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the height of a zone from its surfaces.
 
     Returns the difference between the maximum and minimum Z coordinates
     across all surfaces belonging to the zone.
+
+    Args:
+        doc: The document holding the zone.
+        zone_name: The zone's name (matched case-insensitively) or the ``Zone`` object.
+
+    Raises:
+        ObjectNotFoundError: If *doc* has no ``Zone`` of that name (a ``KeyError`` that
+            suggests the closest zone names), rather than a silent ``0.0``.
+        TypeError: If *zone_name* is an object of another type than ``Zone``.
 
     Examples:
         Determine the floor-to-ceiling height of a 3 m tall office:
@@ -973,10 +1028,7 @@ def calculate_zone_height(doc: IDFDocument, zone_name: str) -> float:
     z_min = float("inf")
     z_max = float("-inf")
 
-    for surface in doc["BuildingSurface:Detailed"]:
-        if (getattr(surface, "zone_name", None) or "").upper() != zone_name.upper():
-            continue
-
+    for surface in _zone_surfaces(doc, zone_name):
         coords = get_surface_coords(surface)
         if coords is None:
             continue
@@ -990,7 +1042,7 @@ def calculate_zone_height(doc: IDFDocument, zone_name: str) -> float:
     return z_max - z_min
 
 
-def translate_building(doc: IDFDocument, offset: Vector3D) -> None:
+def translate_building(doc: AnyIDFDocument, offset: Vector3D) -> None:
     """Translate all building surfaces by the given offset vector.
 
     Modifies the document in-place, shifting every surface's vertices
@@ -1024,14 +1076,14 @@ def translate_building(doc: IDFDocument, offset: Vector3D) -> None:
         >>> wall.vertices[0].vertex_x_coordinate
         100.0
     """
-    for stype in VERTEX_SURFACE_TYPES:
-        for surface in doc.get_collection(stype):
+    for stype in _VERTEX_SURFACE_TYPES:
+        for surface in doc[stype]:
             coords = get_surface_coords(surface)
             if coords is not None:
                 set_surface_coords(surface, coords.translate(offset))
 
 
-def rotate_building(doc: IDFDocument, angle_deg: float, anchor: Vector3D | None = None) -> None:
+def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | None = None) -> None:
     """Rotate all building surfaces around the Z axis.
 
     Only vertex coordinates are modified; ``Building.north_axis`` and
@@ -1047,26 +1099,31 @@ def rotate_building(doc: IDFDocument, angle_deg: float, anchor: Vector3D | None 
     if anchor is None:
         anchor = Vector3D.origin()
 
-    for stype in VERTEX_SURFACE_TYPES:
-        for surface in doc.get_collection(stype):
+    for stype in _VERTEX_SURFACE_TYPES:
+        for surface in doc[stype]:
             coords = get_surface_coords(surface)
             if coords is not None:
                 set_surface_coords(surface, coords.rotate_z(angle_deg, anchor=anchor))
 
 
-def calculate_zone_volume(doc: IDFDocument, zone_name: str) -> float:
-    """
-    Calculate the volume of a zone from its surfaces.
+def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
+    """Calculate the volume of a zone from its surfaces.
 
     Uses the divergence theorem to compute volume from surface polygons.
     Returns 0.0 if the zone has no surfaces.
+
+    Args:
+        doc: The document holding the zone.
+        zone_name: The zone's name (matched case-insensitively) or the ``Zone`` object.
+
+    Raises:
+        ObjectNotFoundError: If *doc* has no ``Zone`` of that name (a ``KeyError`` that
+            suggests the closest zone names), rather than a silent ``0.0``.
+        TypeError: If *zone_name* is an object of another type than ``Zone``.
     """
     volume = 0.0
 
-    for surface in doc["BuildingSurface:Detailed"]:
-        if (getattr(surface, "zone_name", None) or "").upper() != zone_name.upper():
-            continue
-
+    for surface in _zone_surfaces(doc, zone_name):
         coords = get_surface_coords(surface)
         if coords is None or coords.num_vertices < 3:
             continue
@@ -1089,7 +1146,7 @@ def calculate_zone_volume(doc: IDFDocument, zone_name: str) -> float:
 
 
 def set_wwr(  # noqa: C901
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     wwr: float,
     *,
     construction: str | None = None,
@@ -2065,7 +2122,7 @@ def polygon_contains_2d(
 # ---------------------------------------------------------------------------
 
 
-def intersect_match(doc: IDFDocument) -> None:
+def intersect_match(doc: AnyIDFDocument) -> None:
     """Intersect and match adjacent interzone surfaces, splitting as needed.
 
     Coplanar, oppositely-facing surfaces that overlap are split into

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import pickle
+
 import pytest
 
+from idfkit import IDFDocument, new_document
 from idfkit.exceptions import (
     DanglingReferenceError,
     DuplicateObjectError,
@@ -13,6 +16,7 @@ from idfkit.exceptions import (
     IDFParseError,
     InvalidFieldError,
     NoDesignDaysError,
+    ObjectNotFoundError,
     ParseDiagnostic,
     ParseError,
     RangeError,
@@ -130,6 +134,27 @@ class TestUnknownObjectTypeError:
     def test_is_key_error(self) -> None:
         assert isinstance(UnknownObjectTypeError("X"), KeyError)
 
+    def test_str_is_the_message_not_its_repr(self) -> None:
+        """KeyError.__str__ would quote the message and show its line break as a literal backslash-n."""
+        err = UnknownObjectTypeError("Zoen", version=(24, 1, 0), suggestion="Zone")
+        text = str(err)
+        assert text.startswith("Unknown object type: 'Zoen'. Did you mean 'Zone'?")
+        assert "\\n" not in text
+        assert err.suggestion == "Zone"
+
+    def test_pickles(self) -> None:
+        import pickle
+
+        err = pickle.loads(pickle.dumps(UnknownObjectTypeError("Zoen", (24, 1, 0), "Zone")))  # noqa: S301
+        assert (err.obj_type, err.version, err.suggestion) == ("Zoen", (24, 1, 0), "Zone")
+
+    def test_add_suggests_the_closest_type(self) -> None:
+        from idfkit import new_document
+
+        with pytest.raises(UnknownObjectTypeError, match="Did you mean 'Zone'") as exc_info:
+            new_document().add("Zoen", "Z")
+        assert exc_info.value.suggestion == "Zone"
+
 
 class TestInvalidFieldError:
     def test_basic(self) -> None:
@@ -196,6 +221,86 @@ class TestDanglingReferenceError:
         obj = IDFObject(obj_type="X", name="Y")
         assert isinstance(DanglingReferenceError(obj, "f", "t"), IdfKitError)
 
+    def test_suggestion(self) -> None:
+        obj = IDFObject(obj_type="Construction", name="Wall")
+        err = DanglingReferenceError(obj, "layer_2", "Insulx", suggestion="Insulation")
+        assert err.suggestion == "Insulation"
+        assert str(err).endswith(". Did you mean 'Insulation'?")
+
+
+class TestObjectNotFoundError:
+    def _doc(self) -> IDFDocument:
+        doc = new_document()
+        for name in ("SPACE1-1", "SPACE2-1", "PLENUM-1"):
+            doc.add("Zone", name)
+        return doc
+
+    def test_lookup_by_name_suggests_the_closest_name(self) -> None:
+        with pytest.raises(ObjectNotFoundError) as excinfo:
+            _ = self._doc()["Zone"]["SPACE1_1"]
+        err = excinfo.value
+        assert isinstance(err, KeyError)
+        assert isinstance(err, IdfKitError)
+        assert (
+            str(err) == "No Zone named 'SPACE1_1'. Did you mean 'SPACE1-1'?\n  Zone names: SPACE1-1, SPACE2-1, PLENUM-1"
+        )
+        assert (err.obj_type, err.name) == ("Zone", "SPACE1_1")
+        assert err.suggestions[0] == "SPACE1-1"
+        assert err.available == ("SPACE1-1", "SPACE2-1", "PLENUM-1")
+
+    def test_rename_and_dotted_update_raise_it_too(self) -> None:
+        doc = self._doc()
+        with pytest.raises(ObjectNotFoundError, match="Did you mean 'SPACE1-1'"):
+            doc.rename("Zone", "SPACE1_1", "X")
+        with pytest.raises(ObjectNotFoundError, match="Did you mean 'SPACE1-1'"):
+            doc.update({"Zone.SPACE1_1.x_origin": 1.0})
+
+    def test_empty_collection_says_so(self) -> None:
+        with pytest.raises(ObjectNotFoundError, match="The document has no Material objects"):
+            _ = self._doc()["Material"]["Concrete"]
+
+    def test_long_listing_is_truncated(self) -> None:
+        err = ObjectNotFoundError("Zone", "Q", [f"Z{i}" for i in range(25)])
+        assert "Z9, ... (15 more)" in str(err)
+        assert "Z10" not in str(err)
+
+    def test_nameless_type_does_not_claim_the_document_has_none(self) -> None:
+        doc = new_document()
+        assert len(doc["SimulationControl"]) == 1
+        with pytest.raises(ObjectNotFoundError) as excinfo:
+            _ = doc["SimulationControl"]["foo"]
+        message = str(excinfo.value)
+        assert "has no SimulationControl objects" not in message
+        assert "1 SimulationControl object has no name" in message
+
+    def test_names_are_not_computed_until_the_message_is_read(self) -> None:
+        calls: list[int] = []
+
+        def names() -> list[str]:
+            calls.append(1)
+            return ["SPACE1-1"]
+
+        err = ObjectNotFoundError("Zone", "SPACE1_1", names)
+        assert calls == []
+        assert err.suggestions == ("SPACE1-1",)
+        _ = str(err)
+        assert calls == [1]
+
+    def test_caught_miss_does_not_build_the_message(self) -> None:
+        doc = self._doc()
+        try:
+            _ = doc["Zone"]["SPACE1_1"]
+        except KeyError as exc:
+            assert isinstance(exc, ObjectNotFoundError)
+            assert exc._message is None  # pyright: ignore[reportPrivateUsage]
+            assert exc._suggestions is None  # pyright: ignore[reportPrivateUsage]
+
+    def test_pickle_round_trip(self) -> None:
+        err = ObjectNotFoundError("Zone", "SPACE1_1", lambda: ["SPACE1-1"], object_count=1)
+        clone = pickle.loads(pickle.dumps(err))  # noqa: S301
+        assert str(clone) == str(err)
+        assert clone.available == err.available
+
 
 class TestRangeError:
     def test_basic(self) -> None:
@@ -219,7 +324,18 @@ class TestValidationFailedError:
     def test_truncation(self) -> None:
         errors: list[object] = [f"error {i}" for i in range(10)]
         err = ValidationFailedError(errors)
-        assert "5 more errors" in str(err)
+        assert "... and 5 more" in str(err)
+
+    def test_header_counts_by_severity(self) -> None:
+        """A warning is counted as a warning, not as an error."""
+        from idfkit.validation import Severity, ValidationError
+
+        def issue(severity: Severity) -> ValidationError:
+            return ValidationError(severity=severity, obj_type="Zone", obj_name="Z", field=None, message="m", code="X")
+
+        err = ValidationFailedError([issue(Severity.ERROR), issue(Severity.WARNING), issue(Severity.WARNING)])
+        assert str(err).startswith("Validation failed with 1 error(s), 2 warning(s):")
+        assert str(ValidationFailedError([issue(Severity.WARNING)])).startswith("Validation failed with 1 warning(s):")
 
     def test_is_idfkit_error(self) -> None:
         assert isinstance(ValidationFailedError([]), IdfKitError)

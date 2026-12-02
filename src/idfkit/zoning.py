@@ -52,17 +52,36 @@ from .geometry import Polygon3D, Vector3D, polygon_difference_parts_2d, set_surf
 from .geometry_builders import (
     WALL_ORDER,
     HorizontalAdjacency,
+    counter_clockwise_footprint,
     detect_horizontal_adjacencies,
     get_geometry_convention,
     horizontal_poly,
     link_horizontal_surfaces,
     split_horizontal_surface_by_regions,
 )
+from .versioned import as_version
 from .versions import version_string
 
 if TYPE_CHECKING:
-    from .document import IDFDocument
+    from .document import AnyIDFDocument
     from .objects import IDFObject
+
+__all__ = [
+    "ASHRAE_PERIMETER_DEPTH",
+    "ZoneFootprint",
+    "ZonedBlock",
+    "ZoningScheme",
+    "create_block",
+    "create_courtyard_block",
+    "footprint_courtyard",
+    "footprint_courtyard_parts",
+    "footprint_h_shape",
+    "footprint_l_shape",
+    "footprint_rectangle",
+    "footprint_t_shape",
+    "footprint_u_shape",
+    "link_blocks",
+]
 
 # ASHRAE 90.1 Appendix G default perimeter depth (15 ft ≈ 4.57 m).
 ASHRAE_PERIMETER_DEPTH: float = 4.57
@@ -732,7 +751,7 @@ class _StorySpec:
 
 
 def _build_story_surfaces(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     base_name: str,
     spec: _StorySpec,
     num_stories: int,
@@ -752,7 +771,7 @@ def _build_story_surfaces(
         zone_names_this_story.append(zone_name)
 
         # --- Zone ---
-        zone = doc.add("Zone", zone_name, validate=False)
+        zone = doc.zones.add(zone_name, validate=False)
         created.append(zone)
 
         fp = zf.polygon
@@ -780,8 +799,7 @@ def _build_story_surfaces(
                 sun = "SunExposed"
                 wind = "WindExposed"
 
-            wall = doc.add(
-                "BuildingSurface:Detailed",
+            wall = doc["BuildingSurface:Detailed"].add(
                 wall_name,
                 surface_type="Wall",
                 construction_name="",
@@ -818,8 +836,7 @@ def _build_story_surfaces(
             floor_bc = "Surface"
             floor_bc_obj = f"{below_zone} Ceiling"
 
-        floor_srf = doc.add(
-            "BuildingSurface:Detailed",
+        floor_srf = doc["BuildingSurface:Detailed"].add(
             floor_name,
             surface_type="Floor",
             construction_name="",
@@ -852,8 +869,7 @@ def _build_story_surfaces(
             ceil_sun = "NoSun"
             ceil_wind = "NoWind"
 
-        ceil_srf = doc.add(
-            "BuildingSurface:Detailed",
+        ceil_srf = doc["BuildingSurface:Detailed"].add(
             ceil_name,
             surface_type=ceil_type,
             construction_name="",
@@ -936,14 +952,18 @@ def _find_adjacent_zone(
     return None
 
 
-def _apply_air_boundaries(doc: IDFDocument, created: list[IDFObject]) -> None:
+def _apply_air_boundaries(doc: AnyIDFDocument, created: list[IDFObject]) -> None:
     """Set ``Construction:AirBoundary`` on inter-zone walls.
 
     Creates a single ``Construction:AirBoundary`` object if one doesn't
     already exist, then assigns it to all ``Surface``-boundary walls.
     """
     air_name = "Air Boundary"
-    if not list(doc["Construction:AirBoundary"]):
+    # Construction:AirBoundary exists from EnergyPlus 9.2 on, so through AnyIDFDocument it is a key
+    # that may be missing. ZonedBlock.build refuses an older model before anything reaches here, so
+    # narrowing to 9.2 and later only restates that guard where the type checker can see it.
+    air = as_version(doc, since="9.2")
+    if not air["Construction:AirBoundary"]:
         doc.add("Construction:AirBoundary", air_name, validate=False)
 
     for obj in created:
@@ -969,7 +989,8 @@ class ZonedBlock:
 
     Attributes:
         name: Base name for zones and surfaces.
-        footprint: 2-D footprint as ``(x, y)`` tuples (CCW).
+        footprint: 2-D footprint as ``(x, y)`` tuples, stored
+            counter-clockwise (a clockwise one is reversed).
         floor_to_floor: Floor-to-floor height in metres.
         num_stories: Number of above-ground stories.
         zoning: Zoning strategy.
@@ -994,9 +1015,15 @@ class ZonedBlock:
     base_elevation: float = 0.0
 
     def __post_init__(self) -> None:
-        if len(self.footprint) < 3:
-            msg = f"Footprint must have at least 3 vertices, got {len(self.footprint)}"
-            raise ValueError(msg)
+        # A clockwise footprint would extrude into an inside-out block (walls facing in, floor
+        # facing up, roof facing down), which EnergyPlus runs with only warnings; store it CCW.
+        object.__setattr__(self, "footprint", counter_clockwise_footprint(self.footprint))
+        if self.custom_zones:
+            zones = [
+                ZoneFootprint(z.name_suffix, counter_clockwise_footprint(z.polygon, f"Zone {z.name_suffix!r} polygon"))
+                for z in self.custom_zones
+            ]
+            object.__setattr__(self, "custom_zones", zones)
         if self.floor_to_floor <= 0:
             msg = f"floor_to_floor must be positive, got {self.floor_to_floor}"
             raise ValueError(msg)
@@ -1028,7 +1055,7 @@ class ZonedBlock:
         """Total floor area across all stories in square metres."""
         return self.floor_area * self.num_stories
 
-    def build(self, doc: IDFDocument) -> list[IDFObject]:
+    def build(self, doc: AnyIDFDocument) -> list[IDFObject]:
         """Realise the zoned geometry in the document.
 
         Returns:
@@ -1041,7 +1068,11 @@ class ZonedBlock:
         """
         # Check before creating any surface, so an unsupported version does
         # not leave the document holding a half-built block.
-        if self.air_boundary and doc.schema is not None and "Construction:AirBoundary" not in doc.schema:
+        # A schema-less document is judged by its version, as _apply_air_boundaries' as_version is.
+        has_air_boundary = (
+            "Construction:AirBoundary" in doc.schema if doc.schema is not None else doc.version >= (9, 2, 0)
+        )
+        if self.air_boundary and not has_air_boundary:
             version = version_string(doc.version)
             msg = (
                 f"air_boundary=True needs Construction:AirBoundary, which EnergyPlus {version} does not have "
@@ -1088,7 +1119,7 @@ class ZonedBlock:
 
 
 def create_block(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     name: str,
     footprint: Sequence[tuple[float, float]],
     floor_to_floor: float,
@@ -1107,12 +1138,14 @@ def create_block(
     a single function call.
 
     For setback buildings, create multiple blocks at different elevations
-    and link them with :func:`link_blocks`.
+    and link them with [link_blocks][idfkit.zoning.link_blocks].
 
     Args:
         doc: The document to add objects to.
         name: Base name for zones and surfaces (e.g. ``"Office"``).
-        footprint: 2-D footprint as ``(x, y)`` tuples (CCW order).
+        footprint: 2-D footprint as ``(x, y)`` tuples.  Counter-clockwise
+            is expected; a clockwise footprint is reversed, so the block is
+            never built inside-out.
         floor_to_floor: Floor-to-floor height in metres.
         num_stories: Number of above-ground stories.
         zoning: Zoning strategy (default: one zone per floor).
@@ -1133,7 +1166,8 @@ def create_block(
     Raises:
         ValueError: If ``air_boundary`` is ``True`` and the document's
             EnergyPlus version is older than 9.2, which has no
-            ``Construction:AirBoundary``.
+            ``Construction:AirBoundary``, or if the footprint has fewer
+            than 3 vertices or no area.
 
     Examples:
         Core-perimeter zoning for a 3-story office:
@@ -1172,7 +1206,7 @@ def create_block(
 
 
 def create_courtyard_block(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     name: str,
     outer: Sequence[tuple[float, float]],
     courtyards: Sequence[Sequence[tuple[float, float]]],
@@ -1275,15 +1309,15 @@ def create_courtyard_block(
 
 
 @overload
-def link_blocks(doc: IDFDocument) -> list[IDFObject]: ...
+def link_blocks(doc: AnyIDFDocument) -> list[IDFObject]: ...
 
 
 @overload
-def link_blocks(doc: IDFDocument, lower: str, upper: str) -> list[IDFObject]: ...
+def link_blocks(doc: AnyIDFDocument, lower: str, upper: str) -> list[IDFObject]: ...
 
 
 def link_blocks(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     lower: str | None = None,
     upper: str | None = None,
 ) -> list[IDFObject]:
@@ -1299,9 +1333,9 @@ def link_blocks(
     * ``link_blocks(doc, "Base", "Tower")`` — link only the named
       blocks (surfaces whose zone name starts with the given prefix).
 
-    Uses the lower-level :func:`~idfkit.geometry_builders.detect_horizontal_adjacencies`,
-    :func:`~idfkit.geometry_builders.split_horizontal_surface_by_regions`, and
-    :func:`~idfkit.geometry_builders.link_horizontal_surfaces` functions.
+    Uses the lower-level [detect_horizontal_adjacencies][idfkit.geometry_builders.detect_horizontal_adjacencies],
+    [split_horizontal_surface_by_regions][idfkit.geometry_builders.split_horizontal_surface_by_regions], and
+    [link_horizontal_surfaces][idfkit.geometry_builders.link_horizontal_surfaces] functions.
 
     Args:
         doc: The document containing the blocks.

@@ -12,17 +12,18 @@ from idfkit.migration import (
     SubprocessMigrator,
 )
 from idfkit.simulation import SimulationResult, simulate
+from idfkit.versioned import AnyIDFDocument
 
 doc: IDFDocument = ...  # type: ignore[assignment]
 old_doc: IDFDocument = ...  # type: ignore[assignment]
-new_doc: IDFDocument = ...  # type: ignore[assignment]
+edited_doc: IDFDocument = ...  # type: ignore[assignment]
+new_doc: AnyIDFDocument | None = ...  # type: ignore[assignment]
 doc_v22: IDFDocument = ...  # type: ignore[assignment]
-doc_v25: IDFDocument = ...  # type: ignore[assignment]
+doc_v25: AnyIDFDocument | None = ...  # type: ignore[assignment]
 report: MigrationReport = ...  # type: ignore[assignment]
 diff: MigrationDiff = ...  # type: ignore[assignment]
 step: MigrationStep = ...  # type: ignore[assignment]
 change: object = ...  # type: ignore[assignment]
-chain: list[MigrationStep] = ...  # type: ignore[assignment]
 result: SimulationResult = ...  # type: ignore[assignment]
 migrator: Migrator = ...  # type: ignore[assignment]
 async_migrator: AsyncMigrator = ...  # type: ignore[assignment]
@@ -38,7 +39,7 @@ doc = load_idf("legacy_v22.idf")  # version (22, 1, 0)
 config = find_energyplus()  # e.g. (25, 2, 0)
 
 report = migrate(doc, target_version=config.version, energyplus=config)
-new_doc = report.migrated_model  # fresh IDFDocument at (25, 2, 0)
+new_doc = report.migrated_model  # fresh document at (25, 2, 0), typed AnyIDFDocument
 # --8<-- [end:quickstart]
 
 
@@ -66,19 +67,19 @@ from idfkit.migration import plan_migration_chain
 chain = plan_migration_chain(
     source=(22, 1, 0),
     target=(25, 2, 0),
-)
-for step in chain:
-    print(step.from_version, "->", step.to_version, step.binary)
+)  # tuple of (from_version, to_version) pairs
+for from_version, to_version in chain:
+    print(from_version, "->", to_version)  # one Transition-V<from>-to-V<to> binary each
 # --8<-- [end:chain]
 
 
 # --8<-- [start:report]
 report = migrate(doc, target_version=(25, 2, 0))
 
-report.migrated_model  # IDFDocument
+report.migrated_model  # AnyIDFDocument (a copy of doc when source == target, never None)
 report.source_version  # (22, 1, 0)
 report.target_version  # (25, 2, 0)
-report.steps  # list[MigrationStep]
+report.steps  # tuple[MigrationStep, ...]
 report.diff  # MigrationDiff (structural changes)
 report.summary()  # human-readable rollup
 
@@ -89,6 +90,22 @@ for step in report.steps:
     print(step.audit_text)  # contents of the transition audit file
     print(step.runtime_seconds)
 # --8<-- [end:report]
+
+
+# --8<-- [start:typed-result]
+from idfkit import IDFDocument
+from idfkit.versioned import IDFDocumentV24_1
+
+report_v24 = migrate(doc, IDFDocumentV24_1)  # MigrationReport[IDFDocumentV24_1]
+model_v24 = report_v24.migrated_model  # IDFDocumentV24_1
+for zone in model_v24.zones:  # 24.1's object types and fields
+    print(zone.name)
+
+latest = migrate(doc, IDFDocument).migrated_model  # IDFDocument: the latest release
+
+# A version known only at run time (an installed EnergyPlus) gives AnyIDFDocument, as strict as doc:
+any_release = migrate(doc, target_version=config.version).migrated_model  # AnyIDFDocument
+# --8<-- [end:typed-result]
 
 
 # --8<-- [start:inspect-diff]
@@ -132,6 +149,8 @@ from idfkit.migration import MigrationStepResult
 
 
 class MyMigrator:
+    cache_key = "my-service-v3"  # optional: lets migrate() reuse results; omit for no caching
+
     def migrate_step(
         self,
         idf_text: str,
@@ -151,7 +170,7 @@ migrate(doc, target_version=(25, 2, 0), migrator=MyMigrator())
 # --8<-- [start:document-diff]
 from idfkit.migration import document_diff
 
-diff = document_diff(old_doc, new_doc)
+diff = document_diff(old_doc, edited_doc)  # any two documents, of any releases
 if diff.is_empty:
     print("No structural changes")
 else:
@@ -175,7 +194,27 @@ migrate(doc, target_version=(25, 2, 0), energyplus=config)
 
 # --8<-- [start:mistake-automigrate-good]
 report = migrate(doc, target_version=config.version)
-new_doc = report.migrated_model  # IDFDocument at the target version
+new_doc = report.migrated_model  # AnyIDFDocument at the target version (a copy if already there)
 save_idf(new_doc, "migrated.idf")
 result = simulate(new_doc, "weather.epw")
 # --8<-- [end:mistake-automigrate-good]
+
+
+# --8<-- [start:migrate-once]
+from idfkit import set_wwr
+from idfkit.migration import clear_migration_cache, migrate
+from idfkit.simulation import SimulationJob, find_energyplus, simulate_batch
+
+config = find_energyplus()
+seed = migrate(old_doc, config.version, energyplus=config).migrated_model  # pay the transition chain once
+jobs = []
+for wwr in (0.2, 0.3, 0.4):
+    variant = seed.copy()  # already at the installed version: no auto_migrate needed
+    set_wwr(variant, wwr=wwr)
+    jobs.append(SimulationJob(model=variant, weather="weather.epw", label=f"wwr_{wwr}"))
+batch = simulate_batch(jobs, max_workers=4)
+
+again = migrate(old_doc, config.version, energyplus=config)  # same content: reused, milliseconds
+print(again.from_cache)  # True
+clear_migration_cache()  # or migrate(..., cache=False) to always run the binaries
+# --8<-- [end:migrate-once]

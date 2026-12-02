@@ -14,12 +14,14 @@ Key capabilities: IDF/epJSON parsing and writing, schema-driven validation, 3D g
 
 The core package — including simulation, schedules, thermal, and geometry — has **zero third-party dependencies** (stdlib only). Optional extras (defined in `pyproject.toml`):
 
-- `weather` — openpyxl (for station index refresh; bundled index works without it)
-- `pandas` / `dataframes` — pandas (for DataFrame result conversion)
+- `sim` — empty; simulation needs no extras
+- `pandas` — pandas (for DataFrame result conversion); `dataframes` is an alias
 - `plot` — matplotlib | `plotly` — plotly (plotting backends)
 - `progress` — tqdm (simulation progress bars)
-- `s3` / `async-s3` / `cloud` — boto3 / aiobotocore (cloud storage)
-- `all` — everything above
+- `s3` — boto3 (`cloud` is an alias) | `async-s3` — aiobotocore (cloud storage)
+- `all` — pandas, matplotlib, plotly, boto3, aiobotocore and tqdm
+
+There is no `weather` extra: weather search, download and station-index refresh are stdlib only.
 
 ## Common Commands
 
@@ -30,8 +32,12 @@ uv sync
 # Run all quality checks (lint, format, type check, deptry)
 make check
 
-# Run tests (unit tests only, no EnergyPlus required)
+# Run every test, in parallel (pytest-xdist) with coverage, as CI does (about 3 minutes on 4 cores).
+# Integration tests run too when EnergyPlus is installed, and are skipped otherwise.
 make test
+
+# Edit-and-rerun loop: skip the `slow` and `integration` tests and coverage (under a minute)
+make test-fast
 
 # Run a single test
 uv run pytest tests/test_file.py::test_function -v
@@ -151,6 +157,12 @@ Use pytest fixtures (in `conftest.py`) for shared test setup. Key fixtures:
 
 Tests marked `@pytest.mark.integration` require an EnergyPlus installation.
 
+Tests marked `@pytest.mark.slow` take seconds each (stub generation, the full stub verification);
+`make test-fast` skips them and `make test` and CI run them. Tests run in parallel worker processes
+(`-n auto --dist worksteal`), so a test must write only under its `tmp_path`, never into
+`src/idfkit/`, which other workers are reading. Expensive results a test only reads, such as a stub
+generation, are shared per session: see `generated_stubs()` in `tests/conftest.py`.
+
 Note: Doctest modules for `simulation/`, `weather/`, `schedules/`, `thermal/`, and `visualization/` are excluded from default test runs (they require external dependencies or EnergyPlus).
 
 ## Type Checking
@@ -268,6 +280,41 @@ in the appropriate `### Added / Changed / Deprecated / Removed / Fixed /
 Security` subsection. Surface breaking changes inline with a `**Breaking:**`
 prefix; do not invent new categories. Write entries for humans, in past tense,
 ending with a period — not as commit messages.
+
+**Keep each entry short.** The changelog is read by people scanning for what
+affects them, above all breaking changes; an essay hides them.
+
+- **Length budget:** 1–2 sentences, aiming for 3 wrapped lines and never more
+  than 5 lines or 450 characters, links included.
+- **User impact, not implementation:** say what changed and for whom. A
+  `**Breaking:**` entry states the migration in one clause ("narrow with
+  `as_version` first").
+- **No benchmarks, error-message transcripts or edge-case catalogs**, and no
+  internal mechanics (module counts, stub layout, overload order).
+- **Details go in the PR body**, the docs (idfkit/idfkit-developers) or the
+  bundled agent reference (`agent_references/`). Put them there first, then
+  summarise here.
+- **Group PRs that form one feature** into one entry with several refs.
+
+Good:
+
+```markdown
+- **Breaking:** `ExtensibleList.as_list()` returned the group's `TypedDict` item type instead of
+  `list[dict[str, Any]]`; annotate with the item type and read keys with `.get()`
+  ([#297](https://github.com/idfkit/idfkit/pull/297)).
+```
+
+Bad (timings, run-time trivia and message wording a reader does not need):
+
+```markdown
+- `IDFCollection.add(name, **fields)` became the typed way to create an object ... 300 calls
+  took 1.8 s, against 1.55 s for 300 untyped `doc.add()` calls; typing `doc.add()` itself took
+  24.5 s ... A document pickled by an earlier release still added through its collections, except
+  one emptied before it was pickled, which raised `TypeError` ... (20 more lines)
+```
+
+`scripts/check_changelog_entries.py` enforces the budget on `[Unreleased]`: it
+runs as a pre-commit hook, so `make check` fails on an overlong entry.
 
 **Reference the source.** End each entry with a parenthetical link to the PR
 (`([#152](https://github.com/idfkit/idfkit/pull/152))`) or, when the change

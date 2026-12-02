@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ._models import DIAGNOSTIC_CODES, CompatSeverity, Diagnostic
+from ._models import DIAGNOSTIC_CODES, RULE_SEVERITIES, CompatSeverity, Diagnostic
 
 _SARIF_VERSION = "2.1.0"
 _SARIF_SCHEMA = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
@@ -30,13 +30,13 @@ def _build_rules() -> list[dict[str, Any]]:
         rules.append({
             "id": code,
             "shortDescription": {"text": description},
-            "defaultConfiguration": {"level": "warning"},
+            "defaultConfiguration": {"level": _SEVERITY_MAP[RULE_SEVERITIES[code]]},
         })
     return rules
 
 
 def _diagnostic_to_result(diag: Diagnostic) -> dict[str, Any]:
-    """Convert a single :class:`Diagnostic` to a SARIF ``result`` object."""
+    """Convert a single [Diagnostic][idfkit.compat.Diagnostic] to a SARIF ``result`` object."""
     result: dict[str, Any] = {
         "ruleId": diag.code,
         "level": _SEVERITY_MAP.get(diag.severity, "warning"),
@@ -58,12 +58,12 @@ def _diagnostic_to_result(diag: Diagnostic) -> dict[str, Any]:
             "to_version": diag.to_version,
         },
     }
+    if diag.missing_in:
+        result["properties"]["missing_in"] = list(diag.missing_in)
     if diag.suggested_fix is not None:
-        result["fixes"] = [
-            {
-                "description": {"text": diag.suggested_fix},
-            },
-        ]
+        # Not a SARIF ``fix``: the schema requires every fix to carry ``artifactChanges`` (the
+        # exact text edits), and a suggestion is prose or a replacement expression, not an edit.
+        result["properties"]["suggested_fix"] = diag.suggested_fix
     return result
 
 

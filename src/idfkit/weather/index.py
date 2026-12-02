@@ -14,16 +14,26 @@ import tempfile
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .._atomic import write_bytes_atomically
 from .spatial import haversine_km
-from .station import SearchResult, SpatialResult, WeatherStation
+from .station import SearchResult, SpatialResult, WeatherStation, newest_first
+
+__all__ = [
+    "StationIndex",
+    "default_cache_dir",
+]
 
 logger = logging.getLogger(__name__)
+
+# Datasets of one station whose coordinates lie this close are treated as one location.
+_CO_LOCATED_KM = 5.0
 
 # The main regional TMYx KML index files covering worldwide stations.
 _INDEX_FILES: tuple[str, ...] = (
@@ -171,7 +181,10 @@ def _download_file(url: str, dest: Path) -> str | None:
     req = Request(url, headers={"User-Agent": _USER_AGENT})  # noqa: S310
     with urlopen(req, timeout=60) as resp:  # noqa: S310
         last_modified: str | None = resp.headers.get("Last-Modified")
-        dest.write_bytes(resp.read())
+        payload = resp.read()
+    # Published in one rename: a KML that exists is trusted by ``_ensure_index_file``, so a
+    # truncated one must never appear under its name.
+    write_bytes_atomically(dest, payload)
     return last_modified
 
 
@@ -390,8 +403,10 @@ def _save_compressed_index(
         "stations": [s.to_dict() for s in stations],
     }
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(dest, "wt", encoding="utf-8") as f:
-        json.dump(data, f, separators=(",", ":"))
+    # Compressed in memory and published in one rename, so a concurrent ``StationIndex.load()``
+    # never reads a half-written index (and never quarantines one a refresh is still writing).
+    payload = gzip.compress(json.dumps(data, separators=(",", ":")).encode("utf-8"), mtime=0)
+    write_bytes_atomically(dest, payload)
 
 
 def _head_last_modified(url: str) -> str | None:
@@ -507,28 +522,49 @@ def _score_name_tokens(name_lower: str, name_query: list[str], n_tokens: int) ->
 
     A token of ``_MIN_PREFIX_TOKEN_LEN`` characters or more matches as a
     prefix of a name token; a shorter one must equal a whole name token.
-    All tokens matching scores 0.6-0.9 by coverage of the name; some of
-    them matching scores up to 0.3, as a share of all *n_tokens* query
-    tokens, where each qualifier the caller removed from *name_query*
-    counts as matched.
+    All tokens matching scores 0.75-0.9 by coverage of the name when the
+    first query token matches the name's first token ("London, GBR" on
+    London Heathrow), and 0.6-0.7 when the name only contains the tokens
+    later on (Derry Londonderry).  The leading band sits above every
+    non-leading match, substring ones included (see ``_score_substring``).  Some of them matching scores up to 0.3,
+    as a share of all *n_tokens* query tokens, where each qualifier the
+    caller removed from *name_query* counts as matched.
     """
     if not name_query:
         return 0.0
-    name_tokens = set(name_lower.split())
+    name_token_list = name_lower.split()
+    name_tokens = set(name_token_list)
 
-    def in_name(qt: str) -> bool:
+    def matches(qt: str, tokens: set[str]) -> bool:
         if len(qt) < _MIN_PREFIX_TOKEN_LEN:
-            return qt in name_tokens
-        return any(t.startswith(qt) for t in name_tokens)
+            return qt in tokens
+        return any(t.startswith(qt) for t in tokens)
 
-    matching = sum(1 for qt in name_query if in_name(qt))
+    matching = sum(1 for qt in name_query if matches(qt, name_tokens))
     if matching == len(name_query):
-        coverage = sum(len(qt) for qt in name_query) / max(len(name_lower), 1)
-        return 0.6 + 0.3 * min(coverage, 1.0)
+        coverage = min(sum(len(qt) for qt in name_query) / max(len(name_lower), 1), 1.0)
+        leading = bool(name_token_list) and matches(name_query[0], {name_token_list[0]})
+        return 0.75 + 0.15 * coverage if leading else 0.6 + 0.1 * coverage
     if matching == 0:
         return 0.0
     qualifiers = n_tokens - len(name_query)
     return 0.3 * (matching + qualifiers) / n_tokens
+
+
+def _score_substring(query: str, text: str, coverage_text: str) -> float:
+    """Score *query* found as a substring of *text*, by its coverage of *coverage_text*.
+
+    A match at the start of *text* scores 0.9-0.99, so "london" ranks
+    London City above East London; the ceiling stays below the 1.0 of an
+    exact WMO match.  One further in scores 0.7-0.75: below every leading
+    match, token ones included, so "Auckland, AUK" ranks Auckland Intl AP
+    (leading tokens) above Whenuapai RNZAF Auckland (whose display name
+    contains the whole query later on), yet above a non-leading token match.
+    """
+    coverage = len(query) / max(len(coverage_text), 1)
+    if text.startswith(query):
+        return 0.9 + 0.09 * coverage
+    return 0.7 + 0.05 * coverage
 
 
 def _score_station(station: WeatherStation, query: str, tokens: list[str]) -> tuple[float, str]:
@@ -537,7 +573,8 @@ def _score_station(station: WeatherStation, query: str, tokens: list[str]) -> tu
     *query* is the folded query (see ``_fold``) and *tokens* its
     ``_tokenize_query`` split. A token equal to the station's state or
     country code is read as a location qualifier ("Boulder, CO") and is
-    not required to match the station name.
+    not required to match the station name.  A name that starts with the
+    query outranks one that contains it later on.
 
     Returns ``(score, match_field)`` where score is 0.0-1.0.
     """
@@ -548,15 +585,13 @@ def _score_station(station: WeatherStation, query: str, tokens: list[str]) -> tu
     if query.isdigit() and query == station.wmo:
         return 1.0, "wmo"
 
-    # Signal 2: Full query is a substring of the display name
+    # Signal 2: Full query is a substring of the display name; leading matches rank first
     if query in display_lower:
-        coverage = len(query) / max(len(display_lower), 1)
-        return 0.85 + 0.1 * coverage, "name"
+        return _score_substring(query, display_lower, display_lower), "name"
 
     # Signal 3: Full query is a substring of the city name (dots -> spaces)
     if query in name_lower:
-        coverage = len(query) / max(len(name_lower), 1)
-        return 0.85 + 0.1 * coverage, "name"
+        return _score_substring(query, name_lower, name_lower), "name"
 
     qualifiers = {station.state.lower(), station.country.lower()} - {""}
     name_query = [qt for qt in tokens if qt not in qualifiers]
@@ -666,7 +701,7 @@ def _zone_code_of(label: str) -> str | None:
     """The ASHRAE zone code in a label, or ``None`` when there is none to have.
 
     ``None`` covers two different situations on purpose, and callers that need to tell
-    them apart use :func:`_zone_is_undetermined`: upstream could not determine the zone,
+    them apart use ``_zone_is_undetermined``: upstream could not determine the zone,
     or it determined one this library does not recognise.
 
     **The suffix is ``[ABC]``, not ``[AB]``.** Dropping C loses 3C, 4C and 5C, which is
@@ -737,7 +772,7 @@ class StationIndex:
         if cached_path.is_file():
             try:
                 stations, last_modified, _ = _load_compressed_index(cached_path)
-            except (KeyError, ValueError, TypeError, json.JSONDecodeError, OSError, gzip.BadGzipFile) as exc:
+            except (KeyError, ValueError, TypeError, OSError, EOFError, zlib.error) as exc:
                 quarantine = cached_path.with_suffix(cached_path.suffix + ".stale")
                 logger.warning(
                     "Cached station index at %s could not be loaded (%s: %s). "
@@ -899,15 +934,23 @@ class StationIndex:
         external NLP dependencies).  The query is split on whitespace,
         commas, semicolons, dots and hyphens, and a token equal to a station's state or
         country code qualifies the match rather than having to appear in
-        the name, so "Boulder, CO" ranks Boulder, Colorado first.  Canonical EPW
+        the name, so "Boulder, CO" ranks Boulder, Colorado first.  A station
+        whose name starts with the query ranks above one that only contains it
+        later on, so "London" lists London City and London Gatwick before East
+        London, South Africa; add a qualifier ("London, GBR") or pass *country*
+        to narrow further.  An exact WMO number scores 1.0.  Canonical EPW
         filenames (e.g.
         ``"USA_IL_Chicago.Ohare.Intl.AP.725300_TMYx.2009-2023"``) are
         detected automatically and resolved via
         [get_by_filename][idfkit.weather.index.StationIndex.get_by_filename].
 
+        Each result is one physical station: ``result.station`` is its newest
+        dataset (the latest TMYx year range) and ``result.variants`` lists all
+        of them, newest first.  An exact EPW filename returns that dataset alone.
+
         Args:
             query: Free-text search query or EPW filename.
-            limit: Maximum number of results to return.
+            limit: Maximum number of stations to return.
             country: If given, restrict to stations in this country code.
         """
         raw = query.strip()
@@ -920,7 +963,7 @@ class StationIndex:
             stations = self.get_by_filename(raw)
             if stations:
                 results = [
-                    SearchResult(station=s, score=1.0, match_field="filename")
+                    SearchResult(station=s, score=1.0, match_field="filename", variants=(s,))
                     for s in stations
                     if not country or s.country.upper() == country.upper()
                 ]
@@ -928,14 +971,23 @@ class StationIndex:
 
         tokens = _tokenize_query(q)
 
-        scored: list[SearchResult] = []
+        # One hit per physical station: its best score, and its datasets newest first.
+        best: dict[str, tuple[float, str]] = {}
+        datasets: dict[str, list[WeatherStation]] = {}
         for station in self._stations:
             if country and station.country.upper() != country.upper():
                 continue
             score, match_field = _score_station(station, q, tokens)
             if score > 0:
-                scored.append(SearchResult(station=station, score=score, match_field=match_field))
+                key = station.station_key
+                datasets.setdefault(key, []).append(station)
+                if key not in best or score > best[key][0]:
+                    best[key] = (score, match_field)
 
+        scored: list[SearchResult] = []
+        for key, (score, match_field) in best.items():
+            variants = newest_first(datasets[key])
+            scored.append(SearchResult(station=variants[0], score=score, match_field=match_field, variants=variants))
         scored.sort(key=lambda r: r.score, reverse=True)
         return scored[:limit]
 
@@ -956,10 +1008,17 @@ class StationIndex:
         pre-filter is applied when *max_distance_km* is specified to avoid
         computing distances for stations that are obviously too far.
 
+        Each result is one physical station: ``result.station`` is its newest
+        dataset within *max_distance_km* and ``result.variants`` lists its datasets
+        there, newest first.  Distances and filters use each dataset's own
+        coordinates, and ``distance_km`` is ``result.station``'s.  Datasets of one
+        station whose coordinates lie more than a few kilometres apart are
+        returned as separate results.
+
         Args:
             latitude: Decimal degrees, north positive.
             longitude: Decimal degrees, east positive.
-            limit: Maximum results to return.
+            limit: Maximum number of stations to return.
             max_distance_km: Exclude stations farther than this.
             country: If given, restrict to this country code.
         """
@@ -976,7 +1035,7 @@ class StationIndex:
         else:
             lat_min = lat_max = lon_min = lon_max = 0.0  # unused
 
-        results: list[SpatialResult] = []
+        candidates: list[tuple[float, WeatherStation]] = []
         for station in self._stations:
             if country and station.country.upper() != country.upper():
                 continue
@@ -988,8 +1047,43 @@ class StationIndex:
             dist = haversine_km(latitude, longitude, station.latitude, station.longitude)
             if max_distance_km is not None and dist > max_distance_km:
                 continue
-            results.append(SpatialResult(station=station, distance_km=dist))
+            candidates.append((dist, station))
+        candidates.sort(key=lambda c: c[0])
+        return self._nearest_per_station(candidates, limit)
 
+    def _nearest_per_station(self, candidates: list[tuple[float, WeatherStation]], limit: int) -> list[SpatialResult]:
+        """One result per physical station from distance-sorted *candidates*.
+
+        Every candidate already passed the distance and country filters on its own
+        coordinates. The datasets of one station do not always share coordinates, so a
+        result groups only the datasets of one ``station_key`` that lie within
+        ``_CO_LOCATED_KM`` of the nearest of them; datasets further away (some carry
+        ``0.0, 0.0``) form a result of their own. ``station`` is the group's newest dataset
+        and ``distance_km`` is that dataset's own distance.
+        """
+        passed = {id(s): d for d, s in candidates}
+        used: set[int] = set()
+        results: list[SpatialResult] = []
+        cutoff = math.inf
+        for dist, anchor in candidates:
+            if dist > cutoff:
+                break
+            if id(anchor) in used:
+                continue
+            key = anchor.station_key
+            group: list[WeatherStation] = []
+            for s in self._by_wmo.get(anchor.wmo, [anchor]):
+                if id(s) not in passed or id(s) in used or s.station_key != key:
+                    continue
+                if haversine_km(anchor.latitude, anchor.longitude, s.latitude, s.longitude) <= _CO_LOCATED_KM:
+                    group.append(s)
+                    used.add(id(s))
+            variants = newest_first(group)
+            results.append(SpatialResult(station=variants[0], distance_km=passed[id(variants[0])], variants=variants))
+            if len(results) >= limit:
+                # A later anchor can still report a smaller distance than the farthest kept
+                # result, since a result reports its newest dataset, not its nearest.
+                cutoff = sorted(r.distance_km for r in results)[limit - 1]
         results.sort(key=lambda r: r.distance_km)
         return results[:limit]
 
@@ -1014,8 +1108,8 @@ class StationIndex:
             wmo_region: WMO region number, inferred from the download URL.
             climate_zone: ASHRAE climate zone code, e.g. ``"5A"``. Case-insensitive,
                 and matched against the code parsed out of
-                :attr:`WeatherStation.ashrae_climate_zone` rather than against that
-                label's text. The label is not a code: 2,162 records in the shipped
+                [WeatherStation.ashrae_climate_zone][idfkit.weather.station.WeatherStation.ashrae_climate_zone] rather
+                than against that label's text. The label is not a code: 2,162 records in the shipped
                 index read ``7A - ASHRAE Climate Zone could not be determined`` or
                 ``8A - ...``, and neither 7A nor 8A is an ASHRAE zone, since zones 7
                 and 8 carry no suffix. Matching the first token would invent two zones

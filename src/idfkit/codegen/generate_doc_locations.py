@@ -5,7 +5,7 @@ EnergyPlus object types and produces a mapping of
 ``{object_type: "relative/path/#anchor"}``.
 
 The generated file is committed and shipped with the package so that
-:mod:`idfkit.docs` can generate accurate documentation URLs without any
+[idfkit.docs][idfkit.docs] can generate accurate documentation URLs without any
 runtime dependency on idfkit-docs.
 
 Usage::
@@ -23,6 +23,11 @@ from pathlib import Path
 
 from idfkit.schema import get_schema
 from idfkit.versions import LATEST_VERSION
+
+__all__ = [
+    "generate",
+    "main",
+]
 
 # Regex to extract id="..." attributes from HTML.  We match
 # lowercase-alphanumeric plus hyphens (the docs build convention for

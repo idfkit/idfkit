@@ -15,13 +15,38 @@ accept an *output_type* parameter that mirrors eppy's ``idf.outputtype`` options
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+import math
+import os
+import re
+import warnings
 from dataclasses import dataclass
+from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+from ._finite import non_finite_fields, non_finite_message
+from ._idf_encoding import source_encoding, source_newline
+from .exceptions import FormattingLossWarning
 from .objects import is_blank_slot
+
+__all__ = [
+    "DEFAULT_COMMENT_COLUMN",
+    "DEFAULT_INDENT",
+    "EpJSONWriter",
+    "FieldComments",
+    "IDFWriter",
+    "Ordering",
+    "OutputType",
+    "convert_epjson_to_idf",
+    "convert_idf_to_epjson",
+    "save_epjson",
+    "save_idf",
+    "write_epjson",
+    "write_idf",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +54,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from .cst import CSTNode
-    from .document import IDFDocument
+    from .document import AnyIDFDocument
     from .objects import IDFObject
     from .schema import ChoiceSpellings, ParsingCache
 
@@ -71,7 +96,28 @@ def _field_label(field_name: str) -> str:
     return field_name.replace("_", " ").title()
 
 
-def _resolve_version_identifier(doc: IDFDocument[bool]) -> str:
+#: Object types the EnergyPlus preprocessors read field by field from the IDF text. ExpandObjects
+#: stops with "The number of fields in the IDD do not match the number of fields assumed" on an
+#: HVACTemplate object shorter than its ``\min-fields``; EnergyPlus itself fills a short object
+#: with defaults, so other types keep the writer's trimming.
+_PADDED_TYPE_PREFIXES: Final = ("HVACTEMPLATE:", "GROUNDHEATTRANSFER:")
+
+
+def _min_fixed_fields(obj_type: str, pc: ParsingCache | None) -> int:
+    """The number of positional values an IDF object of *obj_type* must carry, name included.
+
+    The schema's ``min_fields`` (the IDD's ``\\min-fields``) for a type a preprocessor reads, capped
+    at the type's fixed fields, and 0 for every other type.
+    """
+    if pc is None or not obj_type.upper().startswith(_PADDED_TYPE_PREFIXES):
+        return 0
+    min_fields = pc.obj_schema.get("min_fields")
+    if not isinstance(min_fields, (int, float)):
+        return 0
+    return min(int(min_fields), len(pc.all_field_names))
+
+
+def _resolve_version_identifier(doc: AnyIDFDocument[bool]) -> str:
     """Read version_identifier from the Version object, falling back to doc.version."""
     version_coll = doc.collections.get("Version")
     if version_coll:
@@ -84,8 +130,98 @@ def _resolve_version_identifier(doc: IDFDocument[bool]) -> str:
     return f"{v[0]}.{v[1]}"
 
 
+_EPJSON_SUFFIXES: Final = frozenset({".epjson", ".json"})
+_IDF_SUFFIXES: Final = frozenset({".idf", ".imf"})
+
+
+def _check_document(doc: object, func: str) -> None:
+    """Raise TypeError naming the call shape when *func* got something other than a document first."""
+    # Local, because document imports this module.
+    from .document import IDFDocument
+
+    if isinstance(doc, IDFDocument):
+        return
+    msg = f"{func}(doc, ...): first argument must be a document, got {type(doc).__name__} {doc!r}"
+    if isinstance(doc, (str, PathLike)):
+        msg += "; the document comes first and the path second"
+    raise TypeError(msg)
+
+
+_OUTPUT_TYPES: Final = ("standard", "nocomment", "compressed")
+
+
+def _check_output_type(output_type: object, func: str, save_func: str) -> None:
+    """Refuse an output type that is not one of the three forms.
+
+    ``write_idf(doc, "out.idf")``, the 0.x way to write a file, lands the path in this argument. Left
+    unchecked it was taken as the standard form: the call returned text, wrote no file and said nothing.
+    """
+    if isinstance(output_type, str) and output_type in _OUTPUT_TYPES:
+        return
+    if isinstance(output_type, (str, PathLike)):
+        text = f"{output_type}"
+        msg = (
+            f"{func}() got output_type={text!r}, which is not one of {', '.join(map(repr, _OUTPUT_TYPES))}."
+            f" If that is a path: {func}() returns text and writes no file; use {save_func}(doc, {text!r})"
+        )
+        raise (TypeError(msg) if isinstance(output_type, PathLike) else ValueError(msg))
+    msg = f"{func}() output_type must be one of {', '.join(map(repr, _OUTPUT_TYPES))}, got {output_type!r}"
+    raise TypeError(msg)
+
+
+def _check_indent(indent: object, func: str, save_func: str) -> None:
+    """Refuse an indent ``json.dumps`` would not take, as a path given to ``write_epjson(doc, path)`` lands there.
+
+    An int, ``None`` (compact output) and a whitespace string such as ``"\\t"`` are indents. A path, or a string
+    with anything but whitespace in it, is not.
+    """
+    if indent is None or (isinstance(indent, int) and not isinstance(indent, bool)):
+        return
+    if isinstance(indent, str) and not indent.strip():
+        return
+    msg = f"{func}() indent must be an int, None or a whitespace string, got {type(indent).__name__} {indent!r}"
+    if func != save_func and isinstance(indent, (str, PathLike)):
+        text = f"{indent}"
+        msg += f"; {func}() returns text and writes no file, to write a file use {save_func}(doc, {text!r})"
+    raise TypeError(msg)
+
+
+def _check_save_path(path: Path, func: str, wrong_suffixes: frozenset[str], other_func: str) -> None:
+    """Refuse a path whose suffix names the other format: EnergyPlus picks its reader by the suffix."""
+    if path.suffix.lower() in wrong_suffixes:
+        written = "IDF" if func == "save_idf" else "epJSON"
+        msg = (
+            f"{func}() writes {written} text, but {path.name} has a {path.suffix} suffix, which EnergyPlus reads"
+            f" as the other format; use {other_func}(doc, {str(path)!r}), or give a path with the right suffix"
+        )
+        raise ValueError(msg)
+
+
+def _writes_lossless(
+    doc: AnyIDFDocument[bool],
+    output_type: OutputType,
+    preserve_formatting: bool | None,
+    *,
+    formatting_requested: bool,
+) -> bool:
+    """Whether [write_idf][idfkit.writers.write_idf] reproduces the source text of *doc*."""
+    if doc.cst is None or formatting_requested or output_type != "standard":
+        return False
+    return preserve_formatting is not False
+
+
+def _formatting_requested(indent: int, comment_column: int, ordering: Ordering, version_first: bool) -> bool:
+    """Whether a layout control is away from its default."""
+    return (
+        indent != DEFAULT_INDENT
+        or comment_column != DEFAULT_COMMENT_COLUMN
+        or ordering != "sorted"
+        or version_first is not True
+    )
+
+
 def write_idf(
-    doc: IDFDocument[bool],
+    doc: AnyIDFDocument[bool],
     output_type: OutputType = "standard",
     *,
     preserve_formatting: bool | None = None,
@@ -146,11 +282,16 @@ def write_idf(
         The IDF text.
 
     Raises:
+        TypeError: If *doc* is not a document, or *output_type* is a path object.
+        ValueError: If *output_type* is not one of the three forms, as when a path is
+            passed where [save_idf][idfkit.writers.save_idf] takes one.
         ValueError: If *preserve_formatting* is explicitly ``True`` on a
             document that carries a CST while *indent*, *comment_column*,
             *ordering* or *version_first* is away from its default.
             Reproducing the original text and reformatting it are
-            contradictory requests.
+            contradictory requests. Also when a name or value holds ``,``,
+            ``;`` or ``!``, or a number is NaN or infinity, none of which
+            IDF can express; the message names the object and field.
 
     Examples:
         Serialize the model to an IDF string for inspection:
@@ -169,6 +310,8 @@ def write_idf(
         >>> "\\n" not in compressed.split("Zone")[1].split(";")[0]
         True
     """
+    _check_document(doc, "write_idf")
+    _check_output_type(output_type, "write_idf", "save_idf")
     # An explicitly requested output FORM wins over preservation, including over an explicit
     # `preserve_formatting=True`. A form is a different artifact, which the original text was never
     # going to express, so producing it is honest; granting preservation instead drops the request
@@ -197,12 +340,7 @@ def write_idf(
     # The conflict is only real when the lossless path would actually be taken. `preserve_formatting=True`
     # on a document that carries no CST has always fallen back to this writer, and asking for a control at
     # the same time must not turn that quiet fallback into an error.
-    formatting_requested = (
-        indent != DEFAULT_INDENT
-        or comment_column != DEFAULT_COMMENT_COLUMN
-        or ordering != "sorted"
-        or version_first is not True
-    )
+    formatting_requested = _formatting_requested(indent, comment_column, ordering, version_first)
     if formatting_requested and use_preserve and preserve_formatting and doc.cst is not None:
         msg = (
             "preserve_formatting reproduces the original text, so it cannot also apply indent, "
@@ -210,7 +348,7 @@ def write_idf(
         )
         raise ValueError(msg)
 
-    if use_preserve and doc.cst is not None and not formatting_requested:
+    if _writes_lossless(doc, output_type, preserve_formatting, formatting_requested=formatting_requested):
         content = _write_idf_lossless(doc, field_comments)
     else:
         writer = IDFWriter(
@@ -228,9 +366,9 @@ def write_idf(
 
 
 def save_idf(
-    doc: IDFDocument[bool],
+    doc: AnyIDFDocument[bool],
     path: Path | str,
-    encoding: str = "latin-1",
+    encoding: str | None = None,
     output_type: OutputType = "standard",
     *,
     preserve_formatting: bool | None = None,
@@ -238,6 +376,7 @@ def save_idf(
     comment_column: int = DEFAULT_COMMENT_COLUMN,
     ordering: Ordering = "sorted",
     version_first: bool = True,
+    newline: Literal["\n", "\r\n"] | None = None,
 ) -> None:
     """
     Serialize a document to IDF text and write it to *path*.
@@ -247,7 +386,9 @@ def save_idf(
     Args:
         doc: The document to save.
         path: Output path.
-        encoding: Output encoding.
+        encoding: Output encoding. ``None`` (the default) writes the encoding the document's IDF
+            file was read in (UTF-8 or latin-1), and latin-1 for a document not read from an IDF
+            file. A byte-order mark the file had is written back only by a lossless rewrite.
         output_type: Output formatting mode, as for
             [write_idf][idfkit.writers.write_idf].
         preserve_formatting: Lossless output control, as for
@@ -258,6 +399,22 @@ def save_idf(
             [write_idf][idfkit.writers.write_idf].
         ordering: Object ordering, as for
             [write_idf][idfkit.writers.write_idf].
+        version_first: Version placement, as for
+            [write_idf][idfkit.writers.write_idf].
+        newline: Line ending, ``"\n"`` or ``"\r\n"``. ``None`` (the default) writes the line
+            ending of the IDF file the document was read from, so a Windows file stays CRLF, and the
+            platform's own for a document not read from an IDF file.
+
+    Warns:
+        FormattingLossWarning: *path* is the IDF file the document was read from, it has ``!``
+            comments, and the document was loaded without ``preserve_formatting=True``: the
+            write drops them and re-sorts the objects. Not warned when *preserve_formatting* is
+            given, which says the caller chose.
+
+    Raises:
+        TypeError: If *doc* is not a document, as when the arguments are swapped.
+        ValueError: If *path* ends in ``.epJSON`` or ``.json``, which EnergyPlus reads as epJSON:
+            use [save_epjson][idfkit.writers.save_epjson] for those.
 
     Examples:
         Write to disk for EnergyPlus simulation:
@@ -274,6 +431,13 @@ def save_idf(
             save_idf(model, "building_copy.idf")  # byte-identical
             ```
     """
+    _check_document(doc, "save_idf")
+    _check_output_type(output_type, "save_idf", "save_idf")
+    path = Path(path)
+    _check_save_path(path, "save_idf", _EPJSON_SUFFIXES, "save_epjson")
+    if newline not in (None, "\n", "\r\n"):
+        msg = f"newline must be '\\n', '\\r\\n' or None, not {newline!r}"
+        raise ValueError(msg)
     content = write_idf(
         doc,
         output_type,
@@ -283,15 +447,74 @@ def save_idf(
         ordering=ordering,
         version_first=version_first,
     )
-    path = Path(path)
-    with open(path, "w", encoding=encoding) as f:
+    lossless = _writes_lossless(
+        doc,
+        output_type,
+        preserve_formatting,
+        formatting_requested=_formatting_requested(indent, comment_column, ordering, version_first),
+    )
+    # A document holding its source text (preserve_formatting=True) and written in another layout
+    # was reformatted on request (output_type or a layout control), so only a document loaded
+    # without its source text warns.
+    if not lossless and preserve_formatting is None and doc.cst is None:
+        _warn_on_overwriting_comments(doc, path)
+    if encoding is None:
+        # A byte-order mark the source had is part of its text, so only a lossless rewrite keeps it.
+        encoding = source_encoding(doc, bom=lossless)
+    # A lossless rewrite is already in the source's line endings, and is written exactly as it is.
+    if newline is not None or not lossless:
+        content = _with_newline(content.replace("\r\n", "\n"), newline or source_newline(doc) or os.linesep)
+    # newline="" writes the text as it is: Python's own translation would turn a CRLF into CR CR LF.
+    with open(path, "w", encoding=encoding, newline="") as f:
         f.write(content)
     logger.info("Wrote IDF (%d objects) to %s", len(doc), path)
 
 
+#: A line holding a comment someone wrote: a ``!`` not followed by ``-``. ``!-`` field labels are
+#: what the writer generates itself, so losing those loses nothing.
+_AUTHOR_COMMENT_LINE = re.compile(rb"^[^\n!]*!(?!-)", re.MULTILINE)
+
+
+def _warn_on_overwriting_comments(doc: AnyIDFDocument[bool], path: Path) -> None:
+    """Warn when *path* is the file *doc* was read from and it holds comments a write would drop.
+
+    Only the document's own source counts: writing over another file is a choice the caller made
+    by naming it. The file is read here, at save time, so a document read with
+    ``preserve_formatting=False`` pays nothing at load for a check most never need.
+    """
+    source = doc.filepath
+    if source is None or source.suffix.lower() != ".idf" or not path.is_file():
+        return
+    try:
+        if not path.samefile(source):
+            return
+        data = path.read_bytes()
+    except OSError:
+        return
+    count = len(_AUTHOR_COMMENT_LINE.findall(data))
+    if count:
+        warnings.warn(FormattingLossWarning(str(path), count), stacklevel=_first_caller_outside_idfkit())
+
+
+def _first_caller_outside_idfkit() -> int:
+    """The ``stacklevel`` of the first frame outside the idfkit package, for a warning's location.
+
+    ``model.save()`` reaches ``save_idf()`` through the compatibility layer, so a fixed level would
+    point the warning into idfkit for one route or the other.
+    """
+    package = str(Path(__file__).resolve().parent)
+    frame = inspect.currentframe()
+    level = 0
+    while frame is not None and str(Path(frame.f_code.co_filename).resolve()).startswith(package):
+        frame = frame.f_back
+        level += 1
+    # Counting this helper's own frame makes up for the caller of warnings.warn being level 1.
+    return max(level, 1)
+
+
 def write_epjson(
-    doc: IDFDocument[bool],
-    indent: int = 2,
+    doc: AnyIDFDocument[bool],
+    indent: int | str | None = 2,
     *,
     preserve_formatting: bool | None = None,
 ) -> str:
@@ -303,7 +526,8 @@ def write_epjson(
 
     Args:
         doc: The document to serialize.
-        indent: JSON indentation.
+        indent: JSON indentation, as ``json.dumps`` takes it: a number of spaces, a
+            whitespace string such as ``"\\t"``, or ``None`` for compact output.
         preserve_formatting: If ``True``, return the original JSON text
             verbatim when no objects have been modified. When ``None``
             (the default), automatically uses lossless output if raw text
@@ -311,6 +535,12 @@ def write_epjson(
 
     Returns:
         The epJSON text.
+
+    Raises:
+        TypeError: If *doc* is not a document, or *indent* is not an indent, as when
+            a path is passed where [save_epjson][idfkit.writers.save_epjson] takes one.
+        ValueError: A number is NaN or infinity, which JSON cannot express; the
+            message names the object and field.
 
     Examples:
         Serialize the model to epJSON for use with EnergyPlus v9.3+:
@@ -323,6 +553,8 @@ def write_epjson(
         >>> '"Zone"' in json_str
         True
     """
+    _check_document(doc, "write_epjson")
+    _check_indent(indent, "write_epjson", "save_epjson")
     # Note: epJSON preservation is all-or-nothing (any mutation or addition
     # falls back to the standard JSON writer), unlike IDF which has per-object
     # granularity via CST nodes.
@@ -339,10 +571,7 @@ def write_epjson(
     # the other side, since a new object carries no sentinel and fails
     # `all_clean` anyway.
     if use_preserve and doc.raw_text is not None:
-        # `# pyright: ignore` for the same reason `epjson_parser` needs one when it sets this:
-        # the generated stub answers every name it does not declare with a collection, and it
-        # declares no internal attribute, so reading one types as `IDFCollection` here.
-        count_at_read = cast("int | None", doc._count_at_read)
+        count_at_read = doc._count_at_read
         unchanged = count_at_read == len(doc) and all(obj.source_text is not None for obj in doc.all_objects)
         if unchanged:
             logger.debug("Serialized epJSON (%d objects, lossless) to string", len(doc))
@@ -350,16 +579,16 @@ def write_epjson(
 
     # Fall back to standard writer.
     writer = EpJSONWriter(doc)
-    data = writer.to_dict()
+    text = writer.to_json(indent)
 
     logger.debug("Serialized epJSON (%d objects) to string", len(doc))
-    return json.dumps(data, indent=indent)
+    return text
 
 
 def save_epjson(
-    doc: IDFDocument[bool],
+    doc: AnyIDFDocument[bool],
     path: Path | str,
-    indent: int = 2,
+    indent: int | str | None = 2,
     *,
     preserve_formatting: bool | None = None,
 ) -> None:
@@ -372,9 +601,15 @@ def save_epjson(
     Args:
         doc: The document to save.
         path: Output path.
-        indent: JSON indentation.
+        indent: JSON indentation, as for [write_epjson][idfkit.writers.write_epjson].
         preserve_formatting: Lossless output control, as for
             [write_epjson][idfkit.writers.write_epjson].
+
+    Raises:
+        TypeError: If *doc* is not a document, as when the arguments are swapped, or
+            *indent* is not an indent.
+        ValueError: If *path* ends in ``.idf`` or ``.imf``, which EnergyPlus reads as IDF:
+            use [save_idf][idfkit.writers.save_idf] for those.
 
     Examples:
         Write to disk:
@@ -383,15 +618,18 @@ def save_epjson(
             save_epjson(model, "in.epJSON")
             ```
     """
-    content = write_epjson(doc, indent, preserve_formatting=preserve_formatting)
+    _check_document(doc, "save_epjson")
+    _check_indent(indent, "save_epjson", "save_epjson")
     path = Path(path)
+    _check_save_path(path, "save_epjson", _IDF_SUFFIXES, "save_idf")
+    content = write_epjson(doc, indent, preserve_formatting=preserve_formatting)
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
     logger.info("Wrote epJSON (%d objects) to %s", len(doc), path)
 
 
 def render_cst_node(
-    doc: IDFDocument[bool],
+    doc: AnyIDFDocument[bool],
     node: CSTNode,
     *,
     field_comments: FieldComments = "preserve",
@@ -402,15 +640,22 @@ def render_cst_node(
     generating new ones, which is the whole reason a rewritten object keeps the author's units and
     notes.
 
-    Shared with :meth:`IDFDocument.render_object` so a consumer splicing one object into the range
-    it came from gets the bytes a whole write would have put there. Two constructions of the
+    Shared with [IDFDocument.render_object][idfkit.document.IDFDocument.render_object] so a consumer splicing one object
+    into the range it came from gets the bytes a whole write would have put there. Two constructions of the
     formatter would be two answers to that question, and `field_comments` already had to be threaded
     through this path by hand once.
 
     No trailing separator: what ran between this object and the next is the caller's to keep.
     """
+    if node.obj is None:
+        return node.text
     formatter = IDFWriter(doc, output_type="standard", field_comments=field_comments)
-    return formatter.format_object(node.obj, node.text) if node.obj is not None else node.text
+    return _with_newline(formatter.format_object(node.obj, node.text), source_newline(doc) or "\n")
+
+
+def _with_newline(text: str, newline: str) -> str:
+    """*text*, which the formatter writes with ``\n``, in the line ending *newline*."""
+    return text if newline == "\n" else text.replace("\n", newline)
 
 
 def _emit_cst_node(
@@ -419,6 +664,7 @@ def _emit_cst_node(
     parts: list[str],
     emitted: set[int],
     live_ids: set[int],
+    newline: str = "\n",
 ) -> None:
     """Emit a single CST node — verbatim for clean objects, reformatted for dirty ones."""
     if node.obj is None:
@@ -437,12 +683,13 @@ def _emit_cst_node(
         # The node keeps the text this object was READ from even after the object was changed, which
         # is what lets the reformatted output carry the author's own comments rather than rebuilt
         # ones. Only the values are re-rendered.
-        parts.append(formatter.format_object(obj, node.text))
+        # In the source's own line ending, or a CRLF file comes back with LF in every edited object.
+        parts.append(_with_newline(formatter.format_object(obj, node.text), newline))
         # And the object's own trailing blank lines, rather than a fixed two. A node's text runs to
         # the end of whatever separated it from the next object, so an object the author left one
         # newline after, which is any object at the end of a file, gained a blank line every time it
         # was reformatted.
-        parts.append(node.separator or "\n\n")
+        parts.append(node.separator or newline * 2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,7 +727,7 @@ def _annotations(source_text: str) -> list[FieldAnnotation]:
 
     Delimiters are what advance the position. The first closes the type name, the second closes
     field 0, and the *d*-th closes field *d - 2*, which is the same positional order
-    :meth:`IDFWriter._get_field_values_and_comments` emits.
+    ``IDFWriter._get_field_values_and_comments`` emits.
     """
     annotations: list[FieldAnnotation] = []
     pending: list[str] = []
@@ -521,11 +768,50 @@ def _annotations(source_text: str) -> list[FieldAnnotation]:
     return annotations
 
 
-def _write_idf_lossless(doc: IDFDocument[bool], field_comments: FieldComments = "preserve") -> str:
+def _idf_text(obj: IDFObject, field_name: str, text: str) -> str:
+    """*text*, or a ``ValueError`` naming the object and field when IDF cannot express it.
+
+    IDF has no quoting, so ``,`` and ``;`` end the value and ``!`` starts a comment. Written as is,
+    ``Office, North`` becomes two fields and the file no longer reads back. epJSON names can hold
+    these characters, so this is also what stops an epJSON-to-IDF conversion losing data in silence.
+    """
+    found = [ch for ch in ",;!" if ch in text]
+    if found:
+        chars = " ".join(repr(ch) for ch in found)
+        where = f"{obj.obj_type} name" if field_name == "name" else f"{obj.obj_type} {obj.name!r} field {field_name!r}"
+        msg = (
+            f"{where} value {text!r} contains {chars}, which IDF cannot express (it has no quoting). "
+            "Change the value, or save the document as epJSON."
+        )
+        raise ValueError(msg)
+    return text
+
+
+def _check_finite(obj: IDFObject, field_name: str, value: Any) -> None:
+    """Raise a ``ValueError`` naming the object and field when *value* is NaN or infinity.
+
+    The value would be written as ``nan`` or ``inf``, which EnergyPlus does not read as a number:
+    the run then fails far from the cause, as ``Illegal construction definition`` for a NaN
+    thickness. A list (a legacy vertex list) is checked item by item.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(non_finite_message(_where(obj), field_name, value))
+    elif isinstance(value, list):
+        for item in cast("list[Any]", value):
+            _check_finite(obj, field_name, item)
+
+
+def _where(obj: IDFObject) -> str:
+    """``Material 'Brick'``: the object a writer error is about, for its message."""
+    return f"{obj.obj_type} {obj.name!r}" if obj.name else obj.obj_type
+
+
+def _write_idf_lossless(doc: AnyIDFDocument[bool], field_comments: FieldComments = "preserve") -> str:
     """Produce IDF output that preserves original formatting via the CST.
 
     Unmodified objects are emitted verbatim.  Mutated or new objects use
-    the standard :class:`IDFWriter` formatter.  Removed objects are dropped.
+    the standard [IDFWriter][idfkit.writers.IDFWriter] formatter.  Removed objects are dropped.
     """
     cst = doc.cst
     if cst is None:
@@ -537,18 +823,24 @@ def _write_idf_lossless(doc: IDFDocument[bool], field_comments: FieldComments = 
     emitted: set[int] = set()
     live_ids = {id(o) for o in doc.all_objects}
 
+    newline = source_newline(doc) or "\n"
+
     for node in cst.nodes:
-        _emit_cst_node(node, formatter, parts, emitted, live_ids)
+        _emit_cst_node(node, formatter, parts, emitted, live_ids, newline)
 
     # Append objects added after parsing (not in any CST node).
     new_objs = [formatter.format_object(o) for o in doc.all_objects if id(o) not in emitted]
     if new_objs:
-        tail = parts[-1] if parts else ""
-        if tail and not tail.endswith("\n"):
-            parts.append("\n")
+        # A blank line before the first, as between any two objects. A file ending in one line
+        # break used to run the added object straight on after the last one.
+        text = "".join(parts)
+        body = text.rstrip("\r\n")
+        if body:
+            breaks = text.count("\n", len(body))
+            parts.append(newline * max(0, 2 - breaks))
         for obj_str in new_objs:
-            parts.append(obj_str)
-            parts.append("\n\n")
+            parts.append(_with_newline(obj_str, newline))
+            parts.append(newline * 2)
 
     return "".join(parts)
 
@@ -575,7 +867,7 @@ class IDFWriter:
 
     def __init__(
         self,
-        doc: IDFDocument,
+        doc: AnyIDFDocument,
         output_type: OutputType = "standard",
         *,
         indent: int = DEFAULT_INDENT,
@@ -718,15 +1010,28 @@ class IDFWriter:
 
         for field_name in field_names:
             if field_name == "name":
-                values.append(obj.name or "")
+                values.append(_idf_text(obj, "name", obj.name or ""))
                 comments.append("Name")
             elif field_name == wrapper_key:
                 # Skip — handled below as positional extensible expansion.
                 continue
             else:
                 value = obj.data.get(field_name)
-                values.append(self._format_value(value))
+                _check_finite(obj, field_name, value)
+                text = self._format_value(value)
+                # A list is joined with commas on purpose; only a single value must not hold one.
+                values.append(text if isinstance(value, list) else _idf_text(obj, field_name, text))
                 comments.append(_field_label(field_name))
+
+        # Pad an HVACTemplate object's fixed fields to the schema's ``min_fields`` with blanks, as
+        # IDF Editor does. EnergyPlus fills a short object with defaults, but ExpandObjects reads the
+        # IDF text and stops with a fatal "number of fields in the IDD do not match" when a template
+        # is shorter, so a template built in code never expanded. Padding stops the trimming below
+        # too, on the preserving path as on the plain one: a short template fails either way.
+        min_fields = _min_fixed_fields(obj_type, pc)
+        while len(values) < min_fields:
+            values.append("")
+            comments.append(_field_label(pc.all_field_names[len(comments)]) if pc else "")
 
         # Append extensible groups as positional tokens (legacy IDF layout).
         if wrapper_key and pc and pc.ext_field_names:
@@ -737,8 +1042,16 @@ class IDFWriter:
                 for group_idx, item in enumerate(ext_items, start=1):
                     suffix = "" if group_idx == 1 else f" {group_idx}"
                     for inner in inner_names:
-                        values.append(self._format_value(item.get(inner)))
-                        comments.append(f"{_field_label(inner)}{suffix}")
+                        slot = item.get(inner)
+                        _check_finite(obj, inner, slot)
+                        values.append(_idf_text(obj, inner, self._format_value(slot)))
+                        if inner.endswith("_1"):
+                            # A key the schema numbered after the IDD's first group (``x_value_1``,
+                            # from ``X Value #1``): the group's number replaces it, or every group
+                            # after the first would read ``X Value 1 2``.
+                            comments.append(f"{_field_label(inner[:-2])} {group_idx}")
+                        else:
+                            comments.append(f"{_field_label(inner)}{suffix}")
 
         # Trim trailing empty fields, but never below what the author actually wrote.
         #
@@ -755,7 +1068,7 @@ class IDFWriter:
         # fixed fields with the name subtracted out. Both are right against their own annotations
         # and neither would notice if the other's convention moved, so a change to either belongs
         # in both.
-        while len(values) > max(1, keep_at_least) and values[-1] == "":
+        while len(values) > max(1, keep_at_least, min_fields) and values[-1] == "":
             values.pop()
             comments.pop()
 
@@ -771,7 +1084,8 @@ class IDFWriter:
         # as one BLANK GROUP. That is a warning for Output:Diagnostics and a Severe for
         # Output:Table:SummaryReports, and EnergyPlus refuses the input for OutdoorAir:NodeList and
         # EnergyManagementSystem:GlobalVariable, whose group has a required field. Only epJSON can
-        # carry these objects empty.
+        # carry these objects empty. An empty one does nothing in EnergyPlus, so the writer keeps
+        # what the document holds and validate_document reports it (W004).
         if not values:
             values.append("")
             comments.append(_field_label(pc.ext_field_names[0]) if pc and pc.ext_field_names else "")
@@ -878,19 +1192,21 @@ class IDFWriter:
             # Handle vertex lists etc.
             items = cast(list[Any], value)
             return ", ".join(str(v) for v in items)
-        text = str(value)
-        if any(ch in text for ch in (",", ";", "!")):
-            logger.warning(
-                "Field value %r contains IDF delimiter characters (comma, semicolon, or exclamation mark) "
-                "that will produce invalid IDF output",
-                text,
-            )
-        return text
+        return str(value)
 
-    def write_to_file(self, filepath: Path | str, encoding: str = "latin-1") -> None:
-        """Write to file."""
-        content = self.to_string()
-        with open(filepath, "w", encoding=encoding) as f:
+    def write_to_file(self, filepath: Path | str, encoding: str | None = None) -> None:
+        """Write to file.
+
+        Args:
+            filepath: Output path.
+            encoding: Output encoding. ``None`` (the default) writes the encoding the document's
+                IDF file was read in, without a byte-order mark, and latin-1 for a document not
+                read from an IDF file.
+        """
+        content = _with_newline(self.to_string(), source_newline(self._doc) or os.linesep)
+        if encoding is None:
+            encoding = source_encoding(self._doc, bom=False)
+        with open(filepath, "w", encoding=encoding, newline="") as f:
             f.write(content)
 
 
@@ -920,7 +1236,7 @@ class EpJSONWriter:
     ```
     """
 
-    def __init__(self, doc: IDFDocument):
+    def __init__(self, doc: AnyIDFDocument):
         self._doc = doc
         self._group_needs_format: dict[str, bool] = {}
 
@@ -979,9 +1295,10 @@ class EpJSONWriter:
         """Convert object to epJSON dict (excluding name).
 
         Drops blank values, writes each choice in the spelling its schema declares and each sizing
-        sentinel as the one its field declares (idfkit#180, idfkit#181). This happens here rather
-        than at parse because only the epJSON reader is strict about it: the IDF writer keeps the
-        author's text, which EnergyPlus reads either way, as in idfkit-js#60.
+        sentinel as the one its field declares (idfkit#180, idfkit#181). A document read or built
+        with ``normalize_choices=True``, the default, already holds that spelling; this also covers
+        one that opted out, since only the epJSON reader is strict about it. The IDF writer writes
+        what the document holds, which EnergyPlus reads in any case, as in idfkit-js#60.
         """
         wrapper_key = pc.ext_wrapper_key if pc is not None else None
         choice_spellings: Mapping[str, ChoiceSpellings] = pc.choice_spellings if pc is not None else {}
@@ -1057,11 +1374,29 @@ class EpJSONWriter:
             return int(value)
         return value
 
-    def write_to_file(self, filepath: Path | str, indent: int = 2) -> None:
-        """Write to file."""
+    def to_json(self, indent: int | str | None = 2) -> str:
+        """The document as epJSON text.
+
+        Raises:
+            ValueError: A field holds NaN or infinity, which JSON cannot express (``json`` would
+                write ``NaN``, which EnergyPlus's epJSON reader refuses). The message names the
+                object and field.
+        """
         data = self.to_dict()
+        try:
+            return json.dumps(data, indent=indent, allow_nan=False)
+        except ValueError:
+            # Found only on failure, so a clean document pays nothing for the search.
+            for obj in self._doc.all_objects:
+                for field_name, value in non_finite_fields(obj.data):
+                    raise ValueError(non_finite_message(_where(obj), field_name, value)) from None
+            raise
+
+    def write_to_file(self, filepath: Path | str, indent: int | str | None = 2) -> None:
+        """Write to file."""
+        text = self.to_json(indent)
         with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=indent)
+            f.write(text)
 
 
 def convert_idf_to_epjson(

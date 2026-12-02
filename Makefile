@@ -8,11 +8,18 @@ install: ## Install the virtual environment and install the pre-commit hooks
 	@uv sync
 	@uv run pre-commit install
 
+# Everything idfkit.codegen.generate_stubs writes. Listed once, so the stale check and the new-file
+# check below cannot disagree about what is generated.
+GENERATED_STUBS := src/idfkit/_generated_types.pyi src/idfkit/document.pyi src/idfkit/versioned.pyi \
+	src/idfkit/versioned.py src/idfkit/_loaders.pyi src/idfkit/_read_required.py src/idfkit/_object_types.py \
+	src/idfkit/_versioned src/idfkit/_creation
+
 .PHONY: check-stubs
 check-stubs: ## Verify generated type stubs are up-to-date
 	@echo "🚀 Checking type stub consistency"
 	@uv run python -m idfkit.codegen.generate_stubs
-	@git diff --exit-code src/idfkit/_generated_types.pyi src/idfkit/document.pyi || \
+	@git diff --exit-code $(GENERATED_STUBS) && \
+		test -z "$$(git ls-files --others --exclude-standard $(GENERATED_STUBS))" || \
 		(echo "❌ Generated stubs are out of date. Run: uv run python -m idfkit.codegen.generate_stubs" && exit 1)
 
 .PHONY: check-conformance-level
@@ -100,10 +107,23 @@ check: check-stubs check-conformance-level check-epw-sentinels check-doc-locatio
 	@echo "🚀 Checking for obsolete dependencies: Running deptry"
 	@uv run deptry src
 
+# Both run in parallel, one pytest-xdist worker per core. worksteal rather than the default load
+# scheduling because a few tests take seconds (stub generation, the full stub verification): idle
+# workers take queued tests from busy ones instead of waiting behind them. Measured on 4 cores, that
+# cut the run from 120 s to 77 s without coverage and from 212 s to 170 s with it.
+# `make test` runs every test, as CI does: the `slow` ones and, where EnergyPlus is installed, the
+# `integration` ones. `make test-fast` leaves both out, for the edit-and-rerun loop.
+PYTEST_PARALLEL = -n auto --dist worksteal
+
 .PHONY: test
-test: ## Test the code with pytest
+test: ## Test the code with pytest: every test, in parallel, with coverage
 	@echo "🚀 Testing code: Running pytest"
-	@uv run python -m pytest --cov --cov-config=pyproject.toml --cov-report=xml
+	@uv run python -m pytest $(PYTEST_PARALLEL) --cov --cov-config=pyproject.toml --cov-report=xml
+
+.PHONY: test-fast
+test-fast: ## Test the code with pytest, without the slow and integration tests or coverage
+	@echo "🚀 Testing code: Running pytest without the slow and integration tests"
+	@uv run python -m pytest $(PYTEST_PARALLEL) -m "not slow and not integration"
 
 .PHONY: weather-index
 weather-index: ## Rebuild the bundled weather station index (requires network; standard library only)

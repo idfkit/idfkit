@@ -76,7 +76,7 @@ Nothing wires two nodes for you, but `idfkit.hvac` checks them: `HVACTopology` r
 --8<-- "agent_references/snippets/hvac-loops.py:link-node-names"
 ```
 
-If the strings don't match, the loop is broken, and schema validation will not tell you. **Run `validate_document` and `check_topology` before simulating.**
+EnergyPlus matches node names case-insensitively, but any other difference in spelling breaks the loop, and schema validation will not tell you. **Run `validate_document` and `check_topology` before simulating.**
 
 ## Verify where a component landed
 

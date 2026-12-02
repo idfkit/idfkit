@@ -126,8 +126,21 @@ if bb is not None:
 # Scale all surfaces uniformly (e.g. for unit conversion or sensitivity studies)
 scale_building(doc, factor=1.1)  # 10% larger
 
-# Quickly assign a default construction to surfaces that lack one
-set_default_constructions(doc, construction_name="Default Construction")
+# Quickly assign placeholder constructions to surfaces that lack one. Roofs, floors and ceilings
+# take their own construction when named and construction_name otherwise. Windows need a window
+# construction (EnergyPlus stops on an opaque one), so they are left unset unless one is named.
+# Surface types match every storey: on this 3-storey block "Floor" covers the ground floor and the
+# interzone floors, and each interzone floor faces a "Ceiling", so give the two constructions the
+# same layers in reverse order. No construction is created: add each one, or validate_document()
+# reports E009.
+set_default_constructions(
+    doc,
+    construction_name="Default Wall",
+    roof_construction="Default Roof",
+    floor_construction="Default Floor",
+    ceiling_construction="Default Floor Reversed",
+    window_construction="Default Glazing",
+)
 # --8<-- [end:building-edits]
 
 
@@ -168,14 +181,17 @@ region_surfaces, remaining_surfaces = split_horizontal_surface_by_regions(
 
 
 # --8<-- [start:mistake-ccw-good]
+from idfkit import counter_clockwise_footprint
+
 ccw_rect = footprint_rectangle(50, 30)  # CCW by construction
+ccw_drawn = counter_clockwise_footprint([(0, 0), (0, 30), (50, 30), (50, 0)])  # reversed: [(0, 0), (50, 0), ...]
 # --8<-- [end:mistake-ccw-good]
 
 
 # --8<-- [start:mistake-hvac-good]
 create_block(doc, "Office", footprint_rectangle(50, 30), floor_to_floor=3.5, num_stories=3)
 for zone in doc["Zone"]:
-    doc.add("HVACTemplate:Zone:IdealLoadsAirSystem", zone_name=zone.name, template_thermostat_name="OfficeThermostat")
+    doc.hvac_template_zone_ideal_loads_air_systems.add(zone_name=zone.name, template_thermostat_name="OfficeThermostat")
 # --8<-- [end:mistake-hvac-good]
 
 

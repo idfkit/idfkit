@@ -9,15 +9,25 @@ from __future__ import annotations
 
 import re
 import warnings
-from collections.abc import Callable, Container, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, overload
 
-from ._compat_object import EppyObjectMixin
+from ._compat_object import EPPY_SURFACE_ATTRIBUTES, EppyObjectMixin
 from ._derived import bump_revision
-from .exceptions import InvalidFieldError, RefusedEntry, format_refused
-from .schema import trailing_underscore_aliases
+from ._eppy_names import eppy_field_aliases, resolve_eppy_key
+from ._finite import NON_FINITE_DETAIL, is_non_finite, non_finite_fields, non_finite_message
+from ._read_required import GROUP_READ_REQUIRED, READ_REQUIRED
+from .exceptions import (
+    InvalidFieldError,
+    MissingRequiredFieldError,
+    ObjectNotFoundError,
+    RefusedEntry,
+    ValidationFailedError,
+    format_refused,
+)
+from .schema import NO_CHOICE_SPELLINGS, canonical_choice, trailing_underscore_aliases
 
 __all__ = [
     "ExtensibleGroup",
@@ -28,9 +38,71 @@ __all__ = [
     "to_python_name",
 ]
 
+
+@lru_cache(maxsize=2)
+def _folded_required_reads(group: bool) -> dict[str, tuple[str, ...]]:
+    """``READ_REQUIRED`` (or the group table) keyed by upper-cased object type."""
+    table = GROUP_READ_REQUIRED if group else READ_REQUIRED
+    return {obj_type.upper(): names for obj_type, names in table.items()}
+
+
+def _required_reads(obj_type: str, *, group: bool) -> tuple[str, ...] | None:
+    """The names *obj_type* reads as required, matching the type name case-insensitively.
+
+    An object added with ``addidfobject`` keeps its type as spelled (``material``); it is filed and
+    normalized case-insensitively, so its required reads are found the same way.
+    """
+    table = GROUP_READ_REQUIRED if group else READ_REQUIRED
+    found = table.get(obj_type)
+    if found is None:
+        found = _folded_required_reads(group).get(obj_type.upper())
+    return found
+
+
 if TYPE_CHECKING:
-    from .document import IDFDocument
-    from .schema import ParsingCache
+    from typing import ParamSpec
+
+    from .document import AnyIDFDocument
+    from .schema import ChoiceSpellings, ParsingCache
+    from .validation import ValidationError
+
+    _P = ParamSpec("_P")
+
+    class _Creatable(Protocol[_P]):
+        """An object class with a creation signature, as every generated class has.
+
+        ``IDFCollection.add`` takes its parameters from this signature, so a collection typed
+        ``IDFCollection[Material]`` takes the name (or none, for a type without a Name field),
+        requires the fields the schema requires, and accepts the other fields with their value
+        types and defaults. The signature is read from the class the collection is already typed
+        with: no overload is resolved, so a call costs a type checker the same whatever the object
+        type. ``IDFObject``'s own accepts any name and fields, for untyped collections.
+        """
+
+        def _creation_signature(self, /, *args: _P.args, **kwargs: _P.kwargs) -> None: ...
+
+    class _ObjectFactory(Protocol):
+        """The document a collection creates its objects through (``IDFDocument``)."""
+
+        def _create_in(
+            self, collection: IDFCollection[Any], name: str, fields: dict[str, Any], validate: bool
+        ) -> IDFObject: ...
+
+        def _holds(self, collection: IDFCollection[Any]) -> bool: ...
+
+        def _remove_from(self, collection: IDFCollection[Any], obj: IDFObject) -> None: ...
+
+
+_ItemT = TypeVar("_ItemT")
+_Item_co = TypeVar("_Item_co", covariant=True)
+
+
+# Defined at run time, as ExtensibleList.as_list names it: typing.get_type_hints resolves it.
+class _Snapshot(Protocol[_Item_co]):
+    """A group class whose ``as_dict()`` is typed, as every generated group class's is."""
+
+    def as_dict(self) -> _Item_co: ...
+
 
 # Field name conversion patterns
 _FIELD_NAME_PATTERN = re.compile(r"[^a-zA-Z0-9]+")
@@ -123,7 +195,7 @@ def drop_blank_group_slots(fields: dict[str, Any], wrapper_key: str) -> dict[str
 class ExtensibleGroup:
     """One row of an extensible array (e.g. a single vertex inside ``vertices``).
 
-    Holds a back-reference to the owning :class:`IDFObject` and the group's
+    Holds a back-reference to the owning [IDFObject][idfkit.objects.IDFObject] and the group's
     1-based index so attribute reads/writes route into
     ``obj.data[wrapper_key][group_index - 1]``. Equality compares against
     plain dicts; ``as_dict()`` snapshots the underlying values.
@@ -155,8 +227,32 @@ class ExtensibleGroup:
         return cast("dict[str, Any]", items[self._group_index - 1])
 
     def __getattr__(self, name: str) -> Any:
+        """Read one key of the group; unset, ``None``.
+
+        A key every supported release requires (``vertex_x_coordinate``) is typed as always set, so
+        reading it unset raises [MissingRequiredFieldError][idfkit.exceptions.MissingRequiredFieldError], an
+        ``AttributeError``; ``group.get(name)`` gives ``None`` for it instead.
+        """
         if name.startswith("_"):
             raise AttributeError(name)
+        # Inlined _stored(): every typed group read passes through here.
+        if name not in self._inner_names:
+            raise AttributeError(  # noqa: TRY003
+                f"{name!r} is not an extensible field of {self._owner.obj_type}.{self._wrapper_key}"
+            )
+        items = self._owner.data.get(self._wrapper_key)
+        if items and self._group_index <= len(items):
+            value = cast("dict[str, Any]", items[self._group_index - 1]).get(name)
+            if value is not None:
+                return value
+        # Only the miss path pays for the required-key lookup.
+        required = _required_reads(self._owner.obj_type, group=True)
+        if required is not None and name in required:
+            raise self._missing(name)
+        return None
+
+    def _stored(self, name: str) -> Any:
+        """The value stored under *name*, a known inner field, or ``None``; never raises for a missing one."""
         if name not in self._inner_names:
             raise AttributeError(  # noqa: TRY003
                 f"{name!r} is not an extensible field of {self._owner.obj_type}.{self._wrapper_key}"
@@ -166,6 +262,21 @@ class ExtensibleGroup:
             return None
         return cast("dict[str, Any]", items[self._group_index - 1]).get(name)
 
+    def _missing(self, name: str) -> MissingRequiredFieldError:
+        """The error for *name*, a key every release requires, which the group does not hold."""
+        owner = self._owner
+        return MissingRequiredFieldError(owner.obj_type, owner.name, name, group=(self._wrapper_key, self._group_index))
+
+    def get(self, name: str, default: Any = None) -> Any:
+        """The value of *name*, or *default* when it is unset.
+
+        Unlike attribute access, this never raises for an unset required key, so it is the way to
+        ask whether one is set. A name that is not a key of the group still raises
+        ``AttributeError``.
+        """
+        value = self._stored(name)
+        return default if value is None else value
+
     def __setattr__(self, name: str, value: Any) -> None:
         if name.startswith("_"):
             object.__setattr__(self, name, value)
@@ -174,7 +285,7 @@ class ExtensibleGroup:
             raise AttributeError(  # noqa: TRY003
                 f"{name!r} is not an extensible field of {self._owner.obj_type}.{self._wrapper_key}"
             )
-        assign_slot(self._slot(), name, value)
+        assign_slot(self._slot(), name, self._owner._canonical_slot_value(name, value))  # pyright: ignore[reportPrivateUsage]
         self._owner._bump_version()  # pyright: ignore[reportPrivateUsage]
 
     def __getitem__(self, key: str) -> Any:
@@ -194,19 +305,33 @@ class ExtensibleGroup:
         return self._inner_names
 
     def values(self) -> list[Any]:
-        """Return the values for each inner field, in schema order."""
-        return [self.__getattr__(n) for n in self._inner_names]
+        """Return the values for each inner field, in schema order (``None`` for an unset one)."""
+        return [self._stored(n) for n in self._inner_names]
 
     def items(self) -> list[tuple[str, Any]]:
-        """Return ``(field_name, value)`` pairs for the inner fields."""
-        return [(n, self.__getattr__(n)) for n in self._inner_names]
+        """Return ``(field_name, value)`` pairs for the inner fields (``None`` for an unset one)."""
+        return [(n, self._stored(n)) for n in self._inner_names]
 
-    def as_dict(self) -> dict[str, Any]:
-        """Snapshot the group as a plain dict (does not track future mutations)."""
+    def _snapshot(self) -> dict[str, Any]:
+        """The keys the group holds, as a new dict, whether or not it lacks a required one."""
         items = self._owner.data.get(self._wrapper_key)
         if not items or self._group_index > len(items):
             return {}
         return dict(cast("dict[str, Any]", items[self._group_index - 1]))
+
+    def as_dict(self) -> dict[str, Any]:
+        """Snapshot the group as a plain dict (does not track future mutations).
+
+        The dict holds the keys that are set. A typed group gives its item ``TypedDict``, whose
+        required keys (those every supported release requires) are always present: a group that
+        lacks one raises [MissingRequiredFieldError][idfkit.exceptions.MissingRequiredFieldError] rather than give a
+        dict that contradicts its type.
+        """
+        snapshot = self._snapshot()
+        for name in _required_reads(self._owner.obj_type, group=True) or ():
+            if name not in snapshot and name in self._inner_names:
+                raise self._missing(name)
+        return snapshot
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         """Update one or more inner fields atomically (matches dict.update)."""
@@ -226,26 +351,27 @@ class ExtensibleGroup:
                 raise AttributeError(  # noqa: TRY003
                     f"{k!r} is not an extensible field of {self._owner.obj_type}.{self._wrapper_key}"
                 )
+        for k, v in merged.items():
+            if is_non_finite(v):
+                raise self._owner._non_finite_error(f"{self._wrapper_key}[{self._group_index - 1}].{k}", v)  # pyright: ignore[reportPrivateUsage]
         slot = self._slot()
-        for name, value in merged.items():
+        for name, value in self._owner._canonical_slots(merged).items():  # pyright: ignore[reportPrivateUsage]
             assign_slot(slot, name, value)
         self._owner._bump_version()  # pyright: ignore[reportPrivateUsage]
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, ExtensibleGroup):
-            return self.as_dict() == other.as_dict()
+            return self._snapshot() == other._snapshot()
         if isinstance(other, dict):
             other_dict = cast("dict[str, Any]", other)
-            return self.as_dict() == other_dict
+            return self._snapshot() == other_dict
         return NotImplemented
 
     def __hash__(self) -> int:
         return id(self)
 
     def __repr__(self) -> str:
-        return (
-            f"ExtensibleGroup({self._owner.obj_type}.{self._wrapper_key}[{self._group_index - 1}], {self.as_dict()!r})"
-        )
+        return f"ExtensibleGroup({self._owner.obj_type}.{self._wrapper_key}[{self._group_index - 1}], {self._snapshot()!r})"
 
 
 GroupT_co = TypeVar("GroupT_co", bound=ExtensibleGroup, covariant=True)
@@ -254,10 +380,10 @@ GroupT_co = TypeVar("GroupT_co", bound=ExtensibleGroup, covariant=True)
 class ExtensibleList(Generic[GroupT_co]):
     """List-like view over the canonical wrapper array ``obj.data[wrapper_key]``.
 
-    Holds a reference to the owning :class:`IDFObject` and the wrapper key;
+    Holds a reference to the owning [IDFObject][idfkit.objects.IDFObject] and the wrapper key;
     indexing, iteration, append, insert, delete, pop, clear, extend, equality,
     and bulk replace all operate on the canonical list of dicts. Items are
-    yielded as :class:`ExtensibleGroup` instances bound to the underlying dicts.
+    yielded as [ExtensibleGroup][idfkit.objects.ExtensibleGroup] instances bound to the underlying dicts.
 
     The ``Generic[GroupT_co]`` parameter lets generated stubs narrow the item
     type per object — e.g. ``surface.vertices`` is typed as
@@ -318,16 +444,37 @@ class ExtensibleList(Generic[GroupT_co]):
             self._owner.data.pop(self._wrapper_key, None)
         self._owner._bump_version()  # pyright: ignore[reportPrivateUsage]
 
-    def _coerce_item(self, item: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _coerce_item(
+        self,
+        item: Any,
+        kwargs: dict[str, Any],
+        tables: Mapping[str, ChoiceSpellings] | None = None,
+        *,
+        position: int,
+    ) -> dict[str, Any]:
+        """A new dict for one group: blank slots dropped, choices in their schema's spelling.
+
+        *tables* are the owner's extensible choice tables, when the caller resolved them once for
+        several groups. *position* is the index the group will have, which names a refused slot
+        as ``wrapper[i].slot``.
+
+        Raises:
+            InvalidFieldError: A slot holds NaN or infinity.
+        """
         if item is not None and kwargs:
             raise TypeError("pass either a dict/group OR keyword arguments, not both")  # noqa: TRY003
         if isinstance(item, ExtensibleGroup):
-            return without_blank_slots(item.as_dict())
-        if isinstance(item, dict):
-            return without_blank_slots(cast("dict[str, Any]", item))
-        if item is None:
-            return without_blank_slots(kwargs)
-        raise TypeError(f"expected dict, ExtensibleGroup, or kwargs; got {type(item).__name__}")  # noqa: TRY003
+            group = without_blank_slots(item._snapshot())  # pyright: ignore[reportPrivateUsage]
+        elif isinstance(item, dict):
+            group = without_blank_slots(cast("dict[str, Any]", item))
+        elif item is None:
+            group = without_blank_slots(kwargs)
+        else:
+            raise TypeError(f"expected dict, ExtensibleGroup, or kwargs; got {type(item).__name__}")  # noqa: TRY003
+        for slot, value in group.items():
+            if is_non_finite(value):
+                raise self._owner._non_finite_error(f"{self._wrapper_key}[{position}].{slot}", value)  # pyright: ignore[reportPrivateUsage]
+        return self._owner._canonical_slots(group, tables, fresh=True)  # pyright: ignore[reportPrivateUsage]
 
     def _validate_inner(self, item: dict[str, Any]) -> None:
         unknown = [k for k in item if k not in self._inner_names]
@@ -338,8 +485,8 @@ class ExtensibleList(Generic[GroupT_co]):
             )
 
     def append(self, item: Any = None, /, **kwargs: Any) -> GroupT_co:
-        """Append a new group. Accepts a dict, another :class:`ExtensibleGroup`, or kwargs."""
-        merged = self._coerce_item(item, kwargs)
+        """Append a new group. Accepts a dict, another [ExtensibleGroup][idfkit.objects.ExtensibleGroup], or kwargs."""
+        merged = self._coerce_item(item, kwargs, position=len(self))
         self._validate_inner(merged)
         items = self._items_for_write()
         items.append(merged)
@@ -348,13 +495,13 @@ class ExtensibleList(Generic[GroupT_co]):
 
     def insert(self, index: int, item: Any = None, /, **kwargs: Any) -> GroupT_co:
         """Insert a new group at *index*. Existing groups at and after *index* shift up."""
-        merged = self._coerce_item(item, kwargs)
-        self._validate_inner(merged)
-        items = self._items_for_write()
-        n = len(items)
+        n = len(self)
         if index < 0:
             index = max(0, n + index)
         index = min(index, n)
+        merged = self._coerce_item(item, kwargs, position=index)
+        self._validate_inner(merged)
+        items = self._items_for_write()
         items.insert(index, merged)
         self._owner._bump_version()  # pyright: ignore[reportPrivateUsage]
         return cast(
@@ -387,10 +534,12 @@ class ExtensibleList(Generic[GroupT_co]):
     def _coerce_all(self, items: list[Any]) -> list[dict[str, Any]]:
         """Coerce and validate every group of a whole-list replacement, writing nothing.
 
-        Raises ``TypeError`` for an item that is not a dict or group and ``ValueError`` for an
-        unknown inner field, so a caller can reject the list before any write.
+        Raises ``TypeError`` for an item that is not a dict or group, ``ValueError`` for an
+        unknown inner field and ``InvalidFieldError`` for a NaN or infinite slot, so a caller can
+        reject the list before any write.
         """
-        coerced = [self._coerce_item(it, {}) for it in items]
+        tables = self._owner._choice_tables(extensible=True)  # pyright: ignore[reportPrivateUsage]
+        coerced = [self._coerce_item(it, {}, tables, position=i) for i, it in enumerate(items)]
         for it in coerced:
             self._validate_inner(it)
         return coerced
@@ -402,16 +551,30 @@ class ExtensibleList(Generic[GroupT_co]):
         for it in coerced:
             self.append(it)
 
-    def as_list(self) -> list[dict[str, Any]]:
-        """Snapshot the wrapper as a plain list of plain dicts."""
+    # Typed through the group class's as_dict(): a generated group gives its item TypedDict
+    # (BuildingSurfaceDetailedVerticesItem), so the list passes back to add() and update() checked;
+    # an untyped ExtensibleGroup gives dict[str, Any]. Python has no way to also say the element is
+    # an ExtensibleGroup, as every list's element already is.
+    def as_list(self: ExtensibleList[_Snapshot[_ItemT]]) -> list[_ItemT]:  # pyright: ignore[reportInvalidTypeArguments]
+        """Snapshot the wrapper as a plain list of plain dicts.
+
+        Each dict is the group's ``as_dict()``, so a group that lacks a key every supported release
+        requires raises [MissingRequiredFieldError][idfkit.exceptions.MissingRequiredFieldError]. ``obj.data`` holds
+        the stored groups as they are.
+        """
         return [g.as_dict() for g in self]
+
+    def _snapshots(self) -> list[dict[str, Any]]:
+        """Each group as a new dict of the keys it holds, whether or not one lacks a required key."""
+        return [dict(item) for item in self._items_or_empty()]
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, ExtensibleList):
-            return self.as_list() == other.as_list()
+            return self._snapshots() == cast("ExtensibleList[ExtensibleGroup]", other)._snapshots()
         if isinstance(other, list):
-            return self.as_list() == [
-                (g.as_dict() if isinstance(g, ExtensibleGroup) else g) for g in cast("list[Any]", other)
+            return self._snapshots() == [
+                (g._snapshot() if isinstance(g, ExtensibleGroup) else g)  # pyright: ignore[reportPrivateUsage]
+                for g in cast("list[Any]", other)
             ]
         return NotImplemented
 
@@ -419,7 +582,7 @@ class ExtensibleList(Generic[GroupT_co]):
         return id(self)
 
     def __repr__(self) -> str:
-        return f"ExtensibleList({self._owner.obj_type}.{self._wrapper_key}, {self.as_list()!r})"
+        return f"ExtensibleList({self._owner.obj_type}.{self._wrapper_key}, {self._snapshots()!r})"
 
 
 @lru_cache(maxsize=2048)
@@ -512,7 +675,7 @@ class IDFObject(EppyObjectMixin):
     _name: str
     _data: dict[str, Any]
     _schema: dict[str, Any] | None
-    _document: IDFDocument[bool] | None
+    _document: AnyIDFDocument[bool] | None
     _field_order: list[str] | None
     _ref_fields: frozenset[str] | None
     _source_text: str | None
@@ -528,7 +691,7 @@ class IDFObject(EppyObjectMixin):
         name: str,
         data: dict[str, Any] | None = None,
         schema: dict[str, Any] | None = None,
-        document: IDFDocument[bool] | None = None,
+        document: AnyIDFDocument[bool] | None = None,
         field_order: list[str] | None = None,
         ref_fields: frozenset[str] | None = None,
         source_text: str | None = None,
@@ -631,14 +794,14 @@ class IDFObject(EppyObjectMixin):
         return cast("list[dict[str, Any]]", items)
 
     def _field_key(self, key: str) -> str:
-        """Resolve an attribute or :meth:`update` key to the data key it names.
+        """Resolve an attribute or [update][idfkit.objects.IDFObject.update] key to the data key it names.
 
-        Normally this is :func:`to_python_name`. A field whose epJSON key ends in ``_``
+        Normally this is [to_python_name][idfkit.objects.to_python_name]. A field whose epJSON key ends in ``_``
         (``cond_flag_is_the_basement_conditioned_``) is reached by that key and by the spelling
-        without the underscore, which is what :func:`to_python_name` makes of either; both
+        without the underscore, which is what [to_python_name][idfkit.objects.to_python_name] makes of either; both
         resolve to the key, so the value is stored and written under the name EnergyPlus reads.
         The lookup is in a per-type map that is empty for nearly every type
-        (:func:`~idfkit.schema.trailing_underscore_aliases`).
+        ([trailing_underscore_aliases][idfkit.schema.trailing_underscore_aliases]).
         """
         aliases = self._aliases
         if not aliases:
@@ -659,6 +822,43 @@ class IDFObject(EppyObjectMixin):
             fixed = cast("list[str]", (self._schema or {}).get("legacy_idd", {}).get("fields", ()))
         return parse_extensible_index(python_key, self._extensibles, fixed)
 
+    def _eppy_aliases(self) -> Mapping[str, str]:
+        """eppy's spellings of this type's fields to their keys (``ParsingCache.eppy_aliases``)."""
+        doc = self._document
+        schema = doc.schema if doc is not None else None
+        pc = schema.get_parsing_cache(self._type) if schema is not None else None
+        if pc is not None:
+            return pc.eppy_aliases
+        return eppy_field_aliases(self._schema)
+
+    def _eppy_key(self, python_key: str) -> str | None:
+        """The key eppy's spelling *python_key* (``vertex_1_xcoordinate``) names, or ``None``.
+
+        See ``resolve_eppy_key``; a numbered extensible field resolves to its
+        flat spelling, which the legacy flat-extensible path then routes to its group.
+        """
+        return resolve_eppy_key(python_key, self._eppy_aliases(), self._extensibles)
+
+    def _resolve_key(self, key: str) -> str:
+        """``_field_key``, then eppy's punctuation-free spelling of a field (``Vertex_1_Xcoordinate``)."""
+        python_key = self._field_key(key)
+        if python_key in self._data:
+            return python_key
+        return self._eppy_key(python_key) or python_key
+
+    def _unknown_field_hint(self, key: str) -> str | None:
+        """The pointer an unknown-field error carries: the idfkit way to an eppy-only attribute, else the groups."""
+        eppy_hint = self._eppy_attribute_hint(key)
+        if eppy_hint is not None:
+            return eppy_hint
+        wrapper_key = self._wrapper_key
+        if wrapper_key is None or not self._ext_inner_names:
+            return None
+        # A wrapper key that is also an attribute of every object (Schedule:Compact's ``data``) is
+        # reached by item access only.
+        view = f"obj[{wrapper_key!r}]" if hasattr(IDFObject, wrapper_key) else f"obj.{wrapper_key}"
+        return f"Reach a group's fields as {view}[0].{self._ext_inner_names[0]}"
+
     def _is_known_field(self, python_key: str, field_order: list[str]) -> bool:
         """Check whether *python_key* is a valid field name for this object.
 
@@ -675,6 +875,20 @@ class IDFObject(EppyObjectMixin):
         base, _ = parse_extensible_index(python_key, extensibles)
         return base is not None
 
+    def _is_own_field(self, python_key: str) -> bool:
+        """Whether *python_key* is a fixed field of this object's release.
+
+        An object built by hand and added with ``addidfobject`` has no field order of its own; its
+        document's schema says which fields its type has.
+        """
+        field_order = self._field_order
+        if field_order is not None:
+            return python_key in field_order
+        doc = self._document
+        schema = doc.schema if doc is not None else None
+        pc = schema.get_parsing_cache(self._type) if schema is not None else None
+        return pc is not None and python_key in pc.field_names
+
     @property
     def name(self) -> str:
         """The object's name."""
@@ -687,6 +901,12 @@ class IDFObject(EppyObjectMixin):
 
     def __getattr__(self, key: str) -> Any:  # noqa: C901
         """Get field value by attribute name.
+
+        An unset field reads ``None``, except a field that every supported release
+        requires with no default (``Material.thickness``): its type says it always has
+        a value, so reading it unset raises
+        [MissingRequiredFieldError][idfkit.exceptions.MissingRequiredFieldError], an ``AttributeError``.
+        ``obj.get(field)`` and ``getattr(obj, field, None)`` give ``None`` for it instead.
 
         When the parent document has ``strict=True``, accessing a field
         name that is neither present in the data dict nor recognised by
@@ -719,8 +939,8 @@ class IDFObject(EppyObjectMixin):
         if key_lower in data:
             return data[key_lower]
 
-        # Try python name conversion
-        python_key = self._field_key(key)
+        # Try python name conversion, then eppy's punctuation-free spelling (Vertex_1_Xcoordinate)
+        python_key = self._resolve_key(key)
         if python_key in data:
             return data[python_key]
 
@@ -744,6 +964,12 @@ class IDFObject(EppyObjectMixin):
                         )
                         return items_typed[group_idx - 1].get(base)
 
+        # Eppy-compat: a surface's geometry (surf.area, surf.coords, ...), never a field of its type.
+        if key in EPPY_SURFACE_ATTRIBUTES and python_key not in (self._field_order or ()):
+            found, value = self._eppy_surface_attr(key)
+            if found:
+                return value
+
         # Field not found — check strict mode
         doc = self._document
         if doc is not None and getattr(doc, "_strict", False):
@@ -757,7 +983,16 @@ class IDFObject(EppyObjectMixin):
                     available_fields=list(field_order),
                     version=ver,
                     extensible_fields=extensibles,
+                    hint=self._unknown_field_hint(key),
                 )
+
+        # A field every release requires reads as its value type: absent, it is an error rather
+        # than a None its type says cannot occur. Only the miss path pays for the lookup. The table
+        # spans every release, so the field must also be one of this object's own: a lax document
+        # reads a field its release lacks (a name from another release) as None, as any unknown name.
+        required = _required_reads(self._type, group=False)
+        if required is not None and python_key in required and self._is_own_field(python_key):
+            raise MissingRequiredFieldError(self._type, self._name, python_key)
 
         # Default: return None (eppy behaviour)
         return None
@@ -765,10 +1000,14 @@ class IDFObject(EppyObjectMixin):
     def __setattr__(self, key: str, value: Any) -> None:
         """Set field value by attribute name.
 
+        In a strict document, a value the schema refuses (wrong type, unlisted
+        choice, out of range) raises [ValidationFailedError][idfkit.exceptions.ValidationFailedError]
+        and the field keeps its value, as ``add()`` refuses it.
+
         Assigning the schema's wrapper key (e.g. ``surface.vertices = [...]``)
         replaces the canonical extensible array. Legacy eppy-style flat
         extensible writes (``surface.vertex_3_x_coordinate = 5.0``) are
-        routed to the canonical slot with a :class:`DeprecationWarning`.
+        routed to the canonical slot with a ``DeprecationWarning``.
         """
         if key[:1] == "_":
             object.__setattr__(self, key, value)
@@ -786,8 +1025,8 @@ class IDFObject(EppyObjectMixin):
             view = ExtensibleList[ExtensibleGroup](self, wrapper_key, self._ext_inner_names)
             view.replace(cast("list[Any]", value))
             return
-        # Normalize key to python style
-        python_key = self._field_key(key)
+        # Normalize key to python style, eppy's punctuation-free spelling included
+        python_key = self._resolve_key(key)
 
         # Eppy-compat: legacy flat extensible field write
         # (surface.vertex_3_x_coordinate = 5.0). Routes to the canonical
@@ -804,7 +1043,9 @@ class IDFObject(EppyObjectMixin):
                 items = self._data.setdefault(self._wrapper_key, [])
                 while len(items) < group_idx:
                     items.append({})
-                assign_slot(cast("list[dict[str, Any]]", items)[group_idx - 1], base, value)
+                assign_slot(
+                    cast("list[dict[str, Any]]", items)[group_idx - 1], base, self._canonical_slot_value(base, value)
+                )
                 self._bump_version()
                 return
 
@@ -820,14 +1061,47 @@ class IDFObject(EppyObjectMixin):
                     available_fields=list(field_order),
                     version=ver,
                     extensible_fields=self._extensibles,
+                    hint=self._unknown_field_hint(key),
                 )
+            self._refuse_invalid_values([(python_key, value)])
         self._set_field(python_key, value)
+
+    def _value_errors(self, entries: Iterable[tuple[str, Any]]) -> list[ValidationError]:
+        """The findings ``add()`` would raise for these ``(field, value)`` writes, in a strict document.
+
+        A lax document (``strict=False``), a detached object and a document without a schema check
+        nothing, so a value can still be written there for ``validate_document()`` to report.
+        """
+        doc = self._document
+        if doc is None or not doc.strict:
+            return []
+        schema = doc.schema
+        if schema is None:
+            return []
+        from .validation import field_value_error
+
+        return [error for key, value in entries if (error := field_value_error(self, key, value, schema)) is not None]
+
+    def _refuse_invalid_values(self, entries: Iterable[tuple[str, Any]]) -> None:
+        """Raise [ValidationFailedError][idfkit.exceptions.ValidationFailedError] if a strict document's schema refuses
+        any of *entries*.
+
+        NaN and infinity are refused first, with the [InvalidFieldError][idfkit.exceptions.InvalidFieldError] every
+        document raises for them, so a range check never reports one as merely out of range.
+        """
+        entries = list(entries)
+        for key, value in entries:
+            if is_non_finite(value):
+                raise self._non_finite_error(key, value)
+        errors = self._value_errors(entries)
+        if errors:
+            raise ValidationFailedError(errors)
 
     def __getitem__(self, key: str | int) -> Any:
         """Get field value by name or index.
 
         For the schema's extensible wrapper key (``"vertices"``, ``"data"``,
-        ``"branches"``, …), returns an :class:`ExtensibleList` view of the
+        ``"branches"``, …), returns an [ExtensibleList][idfkit.objects.ExtensibleList] view of the
         wrapper. This is the only access path for types whose wrapper key
         collides with the ``data`` property (Schedule:Day:Interval,
         Schedule:Compact); for other types it is equivalent to attribute
@@ -848,7 +1122,7 @@ class IDFObject(EppyObjectMixin):
         """Set field value by name or index.
 
         For the schema's extensible wrapper key, *value* must be a list of
-        dicts (or :class:`ExtensibleGroup` instances) and replaces the entire
+        dicts (or [ExtensibleGroup][idfkit.objects.ExtensibleGroup] instances) and replaces the entire
         wrapper contents.
         """
         if isinstance(key, int):
@@ -856,6 +1130,7 @@ class IDFObject(EppyObjectMixin):
                 self._set_name(value)
             elif self._field_order and 0 < key <= len(self._field_order):
                 field_name = self._field_order[key - 1]
+                self._refuse_invalid_values([(field_name, value)])
                 self._set_field(field_name, value)
             else:
                 raise IndexError(f"Field index {key} out of range")  # noqa: TRY003
@@ -871,11 +1146,34 @@ class IDFObject(EppyObjectMixin):
             return
         setattr(self, key, value)
 
+    def _identifying_fields(self) -> str:
+        """``zone_name='B'``: the first set field of an object whose type has no Name field.
+
+        A first value of ``"*"`` (``Output:Variable``'s every-key wildcard) names nothing, so the
+        next set field follows it. ``""`` for an object that has a name, whose type has a Name
+        field, or whose type is unknown: those read by their name, even an empty one.
+        """
+        if self._name or self._schema is None or "name" in self._schema:
+            return ""
+        parts: list[str] = []
+        keys = self._field_order if self._field_order is not None else list(self._data)
+        for key in keys:
+            value = self._data.get(key)
+            if value is None or value == "" or isinstance(value, (list, dict)):
+                continue
+            parts.append(f"{key}={value!r}")
+            if value != "*" or len(parts) == 2:
+                break
+        return ", ".join(parts)
+
     def __repr__(self) -> str:
+        fields = self._identifying_fields()
+        if fields:
+            return f"{self._type}({fields})"
         return f"{self._type}('{self._name}')"
 
     def __str__(self) -> str:
-        return f"{self._type}: {self._name}"
+        return f"{self._type}: {self._identifying_fields() or self._name}"
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, IDFObject):
@@ -891,11 +1189,14 @@ class IDFObject(EppyObjectMixin):
         Raises:
             InvalidFieldError: If *value* is not empty and the object's type has no Name field
                 (``Output:Meter``, ``Timestep``, ...): the name would be dropped on write.
+            ValidationFailedError: If, in a strict document, *value* is blank and the object's
+                type requires a name, as ``add()`` refuses it.
         """
         old = self._name
         if old == value:
             return
         refuse_name_for_nameless_type(self._type, value, self._schema)
+        self._refuse_blank_name(value)
         object.__setattr__(self, "_name", value)
         object.__setattr__(self, "_version", self._version + 1)
         object.__setattr__(self, "_source_text", None)
@@ -903,14 +1204,31 @@ class IDFObject(EppyObjectMixin):
         if doc is not None:
             doc.notify_name_change(self, old, value)
 
+    def _refuse_blank_name(self, value: str) -> None:
+        """Raise [ValidationFailedError][idfkit.exceptions.ValidationFailedError] if a strict document's schema requires
+        a name and *value* is blank."""
+        if value.strip():
+            return
+        doc = self._document
+        if doc is None or not doc.strict:
+            return
+        schema = doc.schema
+        if schema is None:
+            return
+        from .validation import name_error
+
+        error = name_error(self, value, schema)
+        if error is not None:
+            raise ValidationFailedError([error])
+
     def _bump_version(self) -> None:
         """Mark the object as mutated.
 
-        Bumps :attr:`mutation_version` and invalidates the cached IDF source
+        Bumps [mutation_version][idfkit.objects.IDFObject.mutation_version] and invalidates the cached IDF source
         text so the writer regenerates output for this object. Used by
-        :class:`ExtensibleList`/:class:`ExtensibleGroup` after mutating the
-        canonical wrapper array directly (without going through
-        :meth:`_set_field`).
+        [ExtensibleList][idfkit.objects.ExtensibleList]/[ExtensibleGroup][idfkit.objects.ExtensibleGroup] after mutating
+        the canonical wrapper array directly (without going through
+        ``_set_field``).
         """
         object.__setattr__(self, "_version", self._version + 1)
         object.__setattr__(self, "_source_text", None)
@@ -923,7 +1241,7 @@ class IDFObject(EppyObjectMixin):
         """Refresh the reference graph after an extensible group was mutated.
 
         ``ExtensibleGroup``/``ExtensibleList`` write into ``data[wrapper_key]`` directly
-        instead of going through :meth:`_set_field`, so the per-field hook that keeps
+        instead of going through ``_set_field``, so the per-field hook that keeps
         top-level reference edges current never fires for them. Re-indexing the wrapper is
         the equivalent for group edits; it is a no-op for the overwhelming majority of
         extensible types, whose inner fields (vertices, coefficients, ...) reference nothing.
@@ -940,6 +1258,57 @@ class IDFObject(EppyObjectMixin):
             return
         doc.references.reindex_extensible(self, wrapper_key, ext_ref_fields)
 
+    def _choice_tables(self, *, extensible: bool) -> Mapping[str, ChoiceSpellings]:
+        """The choice spelling tables writes to this object are normalized with, keyed by field.
+
+        Empty unless the object belongs to a document that normalizes choices and has a schema for
+        its type: a detached object has no document to say which spelling is canonical.
+        """
+        doc = self._document
+        if doc is None or not doc.normalize_choices:
+            return NO_CHOICE_SPELLINGS
+        schema = doc.schema
+        pc = schema.get_parsing_cache(self._type) if schema is not None else None
+        if pc is None:
+            return NO_CHOICE_SPELLINGS
+        return pc.ext_choice_spellings if extensible else pc.choice_spellings
+
+    def _canonical_slot_value(self, name: str, value: Any) -> Any:
+        """*value* for the extensible slot *name*, in its schema's spelling when it is a choice.
+
+        Raises:
+            InvalidFieldError: *value* is NaN or infinity, which no field takes.
+        """
+        if not isinstance(value, str):
+            if is_non_finite(value):
+                raise self._non_finite_error(name, value)
+            return value
+        return canonical_choice(self._choice_tables(extensible=True).get(name), value)
+
+    def _canonical_slots(
+        self,
+        slots: Mapping[str, Any],
+        tables: Mapping[str, ChoiceSpellings] | None = None,
+        *,
+        fresh: bool = False,
+    ) -> dict[str, Any]:
+        """A copy of one extensible group's *slots*, each choice in its schema's spelling.
+
+        The tables are resolved once for the whole group rather than once per slot, or passed in as
+        *tables* by a caller coercing several groups. With *fresh*, *slots* is a dict the caller
+        just built, returned as it is when no choice needs rewriting.
+        """
+        if tables is None:
+            tables = self._choice_tables(extensible=True)
+        if not tables:
+            return cast("dict[str, Any]", slots) if fresh else dict(slots)
+        return {name: canonical_choice(tables.get(name), value) for name, value in slots.items()}
+
+    def _non_finite_error(self, field_name: str, value: float) -> InvalidFieldError:
+        """The error for writing NaN or infinity into *field_name*, before anything is stored."""
+        where = f"{self._type} {self._name!r}" if self._name else self._type
+        return InvalidFieldError(self._type, field_name, message=non_finite_message(where, field_name, value))
+
     def _set_field(self, python_key: str, value: Any) -> None:
         """Centralized data-field write with reference graph notification.
 
@@ -955,10 +1324,14 @@ class IDFObject(EppyObjectMixin):
 
         A blank value (``None`` or ``""``) clears the field rather than storing a
         placeholder, as the parser leaves a blank field absent (idfkit#183) and as
-        :func:`assign_slot` clears an extensible slot (idfkit#182). Writing a blank
+        [assign_slot][idfkit.objects.assign_slot] clears an extensible slot (idfkit#182). Writing a blank
         over a field that is already unset is therefore not a change either, so
         ``obj.f = obj.f`` on a blank field leaves the object untouched.
         """
+        if isinstance(value, str):
+            value = canonical_choice(self._choice_tables(extensible=False).get(python_key), value)
+        elif is_non_finite(value):
+            raise self._non_finite_error(python_key, value)
         data = self._data
         blank = is_blank_slot(value)
         if python_key in data:
@@ -1008,6 +1381,9 @@ class IDFObject(EppyObjectMixin):
     def get(self, key: str, default: Any = None) -> Any:
         """Get field value with default.
 
+        *default* when the field is unset or holds ``None``. Unlike attribute access, this never
+        raises for an unset required field, so it is the way to ask whether one is set.
+
         Examples:
             >>> from idfkit import new_document
             >>> model = new_document()
@@ -1019,7 +1395,11 @@ class IDFObject(EppyObjectMixin):
             >>> mat.get("thermal_absorptance", 0.9)
             0.9
         """
-        value = getattr(self, key)
+        try:
+            value = getattr(self, key)
+        except MissingRequiredFieldError:
+            # The untyped read: an absent required field is a missing value here, not an error.
+            return default
         return value if value is not None else default
 
     def update(self, values: Mapping[str, Any] | None = None, /, **kwargs: Any) -> None:
@@ -1032,7 +1412,7 @@ class IDFObject(EppyObjectMixin):
         Every entry is examined before any is applied. If one is refused, no field changes and
         the error lists every refused entry, not only the first. An entry is refused when its
         name is not a field of the type, when it is ``name`` (use
-        :meth:`IDFDocument.rename <idfkit.document.IDFDocument.rename>`, which also updates the
+        [IDFDocument.rename][idfkit.document.IDFDocument.rename], which also updates the
         objects that refer to this one), when it is a legacy flat extensible name such as
         ``vertex_3_x_coordinate``, or when it gives the extensible wrapper key (such as
         ``vertices``) a value that single assignment would reject: something other than a list,
@@ -1049,6 +1429,9 @@ class IDFObject(EppyObjectMixin):
                 extensible name. ``field_name`` is the first entry refused for its name, and
                 ``refused`` holds every refused entry, including any refused for its value.
             TypeError: Every refused entry gives the wrapper key a value it rejects.
+            ValidationFailedError: In a strict document, the schema refuses a value as ``add()``
+                would (wrong type, unlisted choice, out of range); ``errors`` lists every one.
+                Names are examined first, so this is raised only when every name is accepted.
 
         Examples:
             >>> from idfkit import new_document
@@ -1071,30 +1454,41 @@ class IDFObject(EppyObjectMixin):
         group: dict[str, tuple[str, Any]] = {}
         for source in (values if values is not None else {}, kwargs):
             for key, value in source.items():
-                group[key if key[:1] == "_" else self._field_key(key)] = (key, value)
+                group[key if key[:1] == "_" else self._resolve_key(key)] = (key, value)
         refused = [entry for key, value in group.values() if (entry := self._examine(key, value)) is not None]
         if refused:
             self._refuse(refused)
+        # Every value is checked before any is written, so a refused value leaves the object as it was.
+        self._refuse_invalid_values(
+            (python_key, value) for python_key, (_, value) in group.items() if python_key != self._wrapper_key
+        )
         for key, value in group.values():
             setattr(self, key, value)
 
+    if TYPE_CHECKING:
+        # What IDFCollection.add takes to create an object of this class (stub-only): here any name
+        # and fields, which the run-time validator checks, for the collections a type checker cannot
+        # narrow. Each generated class declares its own, from the schema: the name only for a type
+        # with a Name field, the required fields without a default, the others with their schema
+        # default. Editors show the docstring of the one a call takes its parameters from.
+        def _creation_signature(self, name: str = "", /, **fields: Any) -> None:
+            """Create an object of this collection's type and add it to the document.
+
+            The object type is not known to the type checker here (``doc.get_collection(obj_type)``),
+            so any name and fields are accepted, and validated at run time. ``doc["Zone"]`` and
+            ``doc.zones`` type the fields of their object type.
+            """
+
     def _examine(self, key: str, value: Any) -> RefusedEntry | None:
-        """Classify one :meth:`update` entry with the tests ``__setattr__`` applies to it."""
+        """Classify one [update][idfkit.objects.IDFObject.update] entry with the tests ``__setattr__`` applies to it."""
         if key[:1] == "_":
             return RefusedEntry(key, "unknown", "private attribute, not a field")
-        python_key = self._field_key(key)
+        python_key = self._resolve_key(key)
         if key.lower() == "name" or python_key == "name":
             return RefusedEntry(key, "name", "use rename() to change an object's name")
         wrapper_key = self._wrapper_key
         if wrapper_key is not None and (key == wrapper_key or python_key == wrapper_key):
-            if not isinstance(value, list):
-                return RefusedEntry(key, "wrapper-value", f"expected a list, got {type(value).__name__}")
-            view = ExtensibleList[ExtensibleGroup](self, wrapper_key, self._ext_inner_names)
-            try:
-                view._coerce_all(cast("list[Any]", value))  # pyright: ignore[reportPrivateUsage]
-            except (TypeError, ValueError) as exc:
-                return RefusedEntry(key, "wrapper-value", str(exc))
-            return None
+            return self._examine_wrapper(key, wrapper_key, value)
         if self._extensibles and wrapper_key is not None:
             base, group_idx = self._flat_extensible(python_key)
             if base is not None:
@@ -1102,10 +1496,28 @@ class IDFObject(EppyObjectMixin):
         field_order = self._field_order
         if field_order is not None and not self._is_known_field(python_key, field_order):
             return RefusedEntry(key, "unknown", f"not a field of {self._type}")
+        # Last, so a key that is not a field is refused as that, whatever its value.
+        if is_non_finite(value):
+            return RefusedEntry(key, "non-finite", NON_FINITE_DETAIL)
+        return None
+
+    def _examine_wrapper(self, key: str, wrapper_key: str, value: Any) -> RefusedEntry | None:
+        """Classify an [update][idfkit.objects.IDFObject.update] entry for the extensible wrapper: its whole list of
+        groups."""
+        if not isinstance(value, list):
+            return RefusedEntry(key, "wrapper-value", f"expected a list, got {type(value).__name__}")
+        view = ExtensibleList[ExtensibleGroup](self, wrapper_key, self._ext_inner_names)
+        try:
+            view._coerce_all(cast("list[Any]", value))  # pyright: ignore[reportPrivateUsage]
+        except InvalidFieldError as exc:
+            return RefusedEntry(exc.field_name, "non-finite", NON_FINITE_DETAIL)
+        except (TypeError, ValueError) as exc:
+            return RefusedEntry(key, "wrapper-value", str(exc))
         return None
 
     def _refuse(self, refused: list[RefusedEntry], operation: Literal["update", "add"] = "update") -> None:
-        """Raise the error for a refused :meth:`update` group or ``add()`` call, before anything is written."""
+        """Raise the error for a refused [update][idfkit.objects.IDFObject.update] group or ``add()`` call, before
+        anything is written."""
         named = [entry for entry in refused if entry.reason != "wrapper-value"]
         if not named:
             raise TypeError(format_refused(self._type, refused, operation))
@@ -1202,11 +1614,21 @@ class IDFObject(EppyObjectMixin):
             return None
 
 
-_T = TypeVar("_T", bound=IDFObject)
+# Covariant: an IDFCollection[Zone] is an IDFCollection[IDFObject]. That is what lets a document of
+# any EnergyPlus version be passed where AnyIDFDocument is expected (see document.pyi), and what lets
+# a typed collection be passed to code that takes IDFCollection[IDFObject].
+#
+# Covariance is sound here because no public method takes an object of the element type: add()
+# takes a name and fields and creates the object itself, of the collection's own type. (Its former,
+# deprecated form took an object, through which a Material could be filed in doc["Zone"]; that is _append now.)
+_T_co = TypeVar("_T_co", bound=IDFObject, covariant=True)
+_ObjT = TypeVar("_ObjT", bound=IDFObject)
+_D = TypeVar("_D")
 
 
 def refuse_name_for_nameless_type(obj_type: str, name: object, obj_schema: Mapping[str, Any] | None) -> None:
-    """Raise :class:`InvalidFieldError` when *name* is given to a type without a Name field.
+    """Raise [InvalidFieldError][idfkit.exceptions.InvalidFieldError] when *name* is given to a type without a Name
+    field.
 
     165 of the 880 types in the 26.2 schema (``Output:Meter``, ``Output:SQLite``, ``Timestep``,
     ``SimulationControl``, ...) have no Name field: their first IDF field is an ordinary field.
@@ -1229,17 +1651,15 @@ def refuse_name_for_nameless_type(obj_type: str, name: object, obj_schema: Mappi
     raise InvalidFieldError(obj_type, "name", message=msg)
 
 
-def refuse_unknown_fields_for_add(obj: IDFObject, pc: ParsingCache, *, check_names: bool) -> None:
-    """Refuse what ``IDFDocument.add`` must not store, as :meth:`IDFObject.update` refuses it.
+def refuse_unknown_fields_for_add(obj: IDFObject, pc: ParsingCache) -> None:
+    """Refuse what ``IDFDocument.add`` must not store, as [IDFObject.update][idfkit.objects.IDFObject.update] refuses
+    it.
 
     Runs on the new object before it joins the document, so a refusal leaves nothing behind.
 
     Args:
         obj: The object ``add()`` built, not yet in any collection.
         pc: Its type's parsing cache.
-        check_names: Whether to refuse keys the type does not name. ``add(validate=True)`` reports
-            those as ``W003`` instead; the extensible wrapper value is checked either way, since
-            validation does not look inside its groups.
 
     Raises:
         InvalidFieldError: A key is not a field of the type, is ``name`` (which belongs in the
@@ -1252,14 +1672,14 @@ def refuse_unknown_fields_for_add(obj: IDFObject, pc: ParsingCache, *, check_nam
     refused: list[RefusedEntry] = []
     known = pc.known_keys
     # Fast path: every key known. The refusal tests below run only when one is not.
-    if check_names and not data.keys() <= known:
+    if not data.keys() <= known:
         for key, value in data.items():
             if key == wrapper_key or key in known:
                 continue
             python_key = to_python_name(key)
             if key.lower() == "name" or python_key == "name":
                 refused.append(RefusedEntry(key, "name", "pass the object's name as add()'s name argument"))
-            elif (entry := obj._examine(key, value)) is not None:  # pyright: ignore[reportPrivateUsage]
+            elif (entry := obj._examine(key, value)) is not None and entry.reason != "non-finite":  # pyright: ignore[reportPrivateUsage]
                 refused.append(entry)
             elif python_key != key:
                 # update() resolves display spellings such as "X Origin"; add() stores keys as given.
@@ -1272,11 +1692,29 @@ def refuse_unknown_fields_for_add(obj: IDFObject, pc: ParsingCache, *, check_nam
         )
         if not plain and (entry := obj._examine(wrapper_key, groups)) is not None:  # pyright: ignore[reportPrivateUsage]
             refused.append(entry)
+    # A key refused above is refused once, for the problem to fix first.
+    seen = {entry.name for entry in refused}
+    refused.extend(
+        RefusedEntry(key, "non-finite", NON_FINITE_DETAIL) for key, _ in non_finite_fields(data) if key not in seen
+    )
     if refused:
         obj._refuse(refused, "add")  # pyright: ignore[reportPrivateUsage]
 
 
-class IDFCollection(Generic[_T]):
+class _FromOlderPickle:
+    """The document of a collection unpickled from a release before collections held one.
+
+    Such a collection's objects know their document, so ``add()`` takes it from them when first
+    called. A collection built by hand has no document (``None``) and refuses ``add()``.
+    """
+
+    __slots__ = ()
+
+
+_FROM_OLDER_PICKLE = _FromOlderPickle()
+
+
+class IDFCollection(Generic[_T_co]):
     """
     Indexed collection of IDFObjects with O(1) lookup by name.
 
@@ -1306,21 +1744,60 @@ class IDFCollection(Generic[_T]):
         _items: Ordered list of objects
     """
 
-    __slots__ = ("_by_name", "_items", "_owner", "_type")
+    __slots__ = ("_by_name", "_document", "_items", "_type")
 
     _type: str
-    _by_name: dict[str, _T]
-    _items: list[_T]
-    _owner: IDFDocument[Any] | None
+    _by_name: dict[str, _T_co]
+    _items: list[_T_co]
+    _document: _ObjectFactory | _FromOlderPickle | None
 
-    def __init__(self, obj_type: str, owner: IDFDocument[Any] | None = None) -> None:
+    def __init__(self, obj_type: str, document: AnyIDFDocument | _ObjectFactory | None = None) -> None:
         self._type = obj_type
-        self._by_name: dict[str, _T] = {}
-        self._items: list[_T] = []
-        # The document whose collection this is. Its add and remove go through the document, so
-        # the reference graph, the source tree and ``revision`` see them (derived views such as
-        # the HVAC topology are cached per revision and would otherwise go stale).
-        self._owner = owner
+        self._by_name: dict[str, _T_co] = {}
+        self._items: list[_T_co] = []
+        # The stub of IDFDocument does not declare the private hooks collections call.
+        self._document = cast("_ObjectFactory | None", document)
+
+    def __getstate__(self) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """The state pickle and ``copy`` save: the slots, and a subclass's ``__dict__`` if it has one.
+
+        The empty collection read for a type with no objects is not stored in its document, so it
+        is saved without the document: copying or pickling it on its own then copies one empty
+        collection rather than the whole model. Restored, it has no document, as one built by
+        hand has none.
+        """
+        slots: dict[str, Any] = {}
+        for cls in type(self).__mro__:
+            for name in cast("tuple[str, ...]", getattr(cls, "__slots__", ())):
+                if name not in ("__dict__", "__weakref__") and hasattr(self, name):
+                    slots[name] = getattr(self, name)
+        document = slots.get("_document")
+        if document is not None and not isinstance(document, _FromOlderPickle) and not document._holds(self):  # pyright: ignore[reportPrivateUsage]
+            slots["_document"] = None
+        return (getattr(self, "__dict__", None) or None, slots)
+
+    def __setstate__(self, state: Any) -> None:
+        """Restore a pickled or deep-copied collection.
+
+        A collection pickled before ``_document`` existed has no such slot in its state. It is
+        marked as such, and ``add()`` takes the document of the objects it holds when it is
+        called. The objects are not read here, as one may not be restored yet: when an object is
+        pickled before its document (``pickle.dumps(zone)``), pickle restores the object's
+        collection while it is still reading that object's own state. A subclass's ``__dict__``
+        is restored as well.
+        """
+        attrs: dict[str, Any] | None = None
+        if isinstance(state, tuple):
+            pair = cast("tuple[Any, Any]", state)
+            attrs, slots = cast("dict[str, Any] | None", pair[0]), cast("dict[str, Any] | None", pair[1])
+        else:
+            slots = cast("dict[str, Any] | None", state)
+        for key, value in (attrs or {}).items():
+            object.__setattr__(self, key, value)
+        for key, value in (slots or {}).items():
+            object.__setattr__(self, key, value)
+        if "_document" not in (slots or {}):
+            object.__setattr__(self, "_document", _FROM_OLDER_PICKLE)
 
     @property
     def obj_type(self) -> str:
@@ -1328,33 +1805,22 @@ class IDFCollection(Generic[_T]):
         return self._type
 
     @property
-    def by_name(self) -> dict[str, _T]:
+    def by_name(self) -> dict[str, _T_co]:
         """Dict mapping uppercase names to objects."""
         return self._by_name
 
-    def add(self, obj: _T) -> _T:
-        """
-        Add an object to the collection.
+    def _append(self: IDFCollection[_ObjT], obj: _ObjT) -> _ObjT:
+        """Append an existing object to the end of this collection, indexed by name, and nowhere else.
 
-        In a document's collection this is ``doc.addidfobject(obj)``: the object's references
-        are indexed and ``doc.revision`` moves.
-
-        Args:
-            obj: The IDFObject to add
-
-        Returns:
-            The added object
+        The document's own filing step, after it has built, validated and indexed the object
+        (``IDFDocument.add``, ``addidfobject``). It does not validate, link the object to a
+        document, index its references, or check that the object is of this collection's type,
+        and an object filed in the empty collection read for an absent type is not in the
+        document; hence private. It is what the deprecated ``add(obj)`` does.
 
         Raises:
             DuplicateObjectError: If an object with the same name exists
         """
-        if self._owner is not None:
-            self._owner.addidfobject(cast("IDFObject", obj))
-            return obj
-        return self._insert(obj)
-
-    def _insert(self, obj: _T) -> _T:
-        """File *obj* in this collection only. The document's own add path calls this."""
         from .exceptions import DuplicateObjectError
 
         key = obj.name.upper() if obj.name else ""
@@ -1366,19 +1832,204 @@ class IDFCollection(Generic[_T]):
         self._items.append(obj)
         return obj
 
-    def remove(self, obj: _T) -> None:
-        """Remove an object from the collection.
+    # The self type names only what add() reads from the element class, its creation signature;
+    # Python has no intersection type to also say the element is an IDFObject, which every
+    # collection's element already is. The bound is checked where it matters, on IDFCollection[X].
+    #
+    # Type checkers read the declaration without a docstring, and run time, help() and doc tools
+    # (griffe takes the last definition) the one under ``else``. pyright gives a call the docstring of
+    # the creation signature it takes the parameters from only when the method has none of its own
+    # (FunctionType.applyParamSpecValue), so an editor's hover and signature help show the object
+    # type's, generated from the schema ("Create a new ``Schedule:Constant``...", its memo and its
+    # docs page), rather than this generic one. Type checkers skip the body under ``else``, so it only
+    # delegates to _add, which they check. Editors built on jedi (pylsp, IPython) read the declaration
+    # under TYPE_CHECKING whatever the order, so they show no docstring for add(): the price of
+    # pyright's per-type one.
+    if TYPE_CHECKING:
 
-        In a document's collection this is ``doc.removeidfobject(obj)``: the object leaves the
-        reference graph and ``doc.revision`` moves.
+        def add(
+            self: IDFCollection[_Creatable[_P]],  # pyright: ignore[reportInvalidTypeArguments]
+            /,
+            *args: _P.args,
+            **fields: _P.kwargs,
+        ) -> _T_co: ...
+
+    else:
+
+        def add(
+            self: IDFCollection[_Creatable[_P]],  # pyright: ignore[reportInvalidTypeArguments]
+            /,
+            *args: _P.args,
+            **fields: _P.kwargs,
+        ) -> _T_co:
+            """Create an object of this collection's type and add it to the document.
+
+            The typed form of [IDFDocument.add][idfkit.document.IDFDocument.add]: the same object,
+            validated and indexed the same way, but the keywords are the object type's own fields,
+            checked by the type checker, and the result is the collection's object class.
+            ``doc["Zone"].add("Office", ceiling_height=3.0)`` returns a ``Zone``, and a misspelled
+            field (``ceiling_hieght=``) or a value the field does not accept
+            (``zone_inside_convection_algorithm="Bogus"``) is a type error, as it is on assignment.
+            Through a document narrowed to a release (``IDFDocumentV9_4``) the fields are that
+            release's, and through ``AnyIDFDocument`` only those every release accepts.
+
+            The parameters are those of the object class's creation signature, generated from the
+            schema, so an editor's signature help lists them: the name first, for a type with a Name
+            field; then the fields the schema requires, with no default; then the others with their
+            schema default (``thermal_absorptance: float | None = 0.9``), or ``...`` where the schema
+            gives none (or one that is not a plain number or string). A shown default is the value EnergyPlus applies to a field left
+            empty: ``add()`` stores only the fields passed. Leaving out a required field
+            (``doc.materials.add("XPS")``) is a type error, as it is a ``ValidationFailedError`` at run
+            time, and so is a name for a type without a Name field (``doc["Output:SQLite"].add("x")``),
+            an ``InvalidFieldError``. Through ``AnyIDFDocument`` a field is required where any release
+            requires it, so no release refuses a call that type-checks; where no call suits every
+            release (a required field renamed between releases), the signature requires
+            ``narrow_with_as_version_first``, which nothing satisfies: narrow the document with
+            ``as_version`` first. A field whose key is not a Python name (``100_outdoor_air_in_cooling``)
+            is not a keyword here; set it with ``IDFDocument.add`` or after creation.
+
+            The object is validated unless ``validate=False`` is passed, as with ``IDFDocument.add``:
+            then its values, required fields and ranges are not checked, which suits bulk loading of
+            data already known good, but a key the schema does not name still raises
+            ``InvalidFieldError``. This form is meant to replace the string-keyed
+            ``doc.add(obj_type, ...)``, so it takes the same switch; it used to validate always.
+            ``validate=False`` relaxes no required field for the type checker: a call that leaves
+            one out is still a type error, as it is without the switch. (Type-checking a call does
+            not stand in for validation: a value out of range, ``multiplier=-3``, type-checks.)
+            Fields are passed by keyword only; extensible groups go under their wrapper
+            key (``vertices=[{...}, ...]``), as with ``IDFDocument.add``.
+
+            This method used to take an existing object and file it in the collection without
+            validating it or linking it to the document. That form still runs, with a
+            ``DeprecationWarning`` (and a ``TypeError`` for fields passed beside the object, which it
+            would drop), and will be removed; file an existing object with
+            ``IDFDocument.addidfobject``, which puts it in the document. Type checkers accept only the
+            form above.
+
+            A type with no objects yet is read as an empty collection that is not stored in the
+            document (reading never adds to it). Adding through such a collection stores it, so it
+            holds the new object: ``zones = doc["Zone"]; zones.add("A")`` leaves ``"A"`` in
+            ``zones``. If the type was stored meanwhile through another path, the object goes to the
+            document's collection.
+
+            Args:
+                *args: The object's name, the only positional argument; none for a type without a
+                    Name field (``doc["Output:SQLite"].add(option_type="SimpleAndTabular")``).
+                **fields: Field values, by their Python field names, and ``validate``: ``False`` to
+                    skip validation as ``IDFDocument.add(..., validate=False)`` does (default
+                    ``True``).
+
+            Returns:
+                The new object, typed as this collection's objects.
+
+            Raises:
+                TypeError: If the collection belongs to no document (one constructed directly), a
+                    field is passed positionally, the name is passed as ``name=``, or ``validate`` is
+                    not a bool.
+                UnknownObjectTypeError: If the collection's type is in no schema
+                    (``doc.get_collection("Zoen")``).
+                ValidationFailedError: If validation fails (missing required fields, invalid values).
+                InvalidFieldError: If a name is passed for a type without a Name field, or a field
+                    is not one of the type's (naming the closest field), in either mode.
+                DuplicateObjectError: If an object of the type already has the name, or the type is
+                    a singleton that already has one.
+
+            Examples:
+                >>> from idfkit import new_document
+                >>> model = new_document()
+                >>> office = model["Zone"].add("Office", ceiling_height=3.0)
+                >>> office.ceiling_height
+                3.0
+                >>> model.zones.add("Lab").name
+                'Lab'
+                >>> [zone.name for zone in model["Zone"]]
+                ['Office', 'Lab']
+            """
+            return self._add(args, fields)
+
+    def _add(self, args: tuple[object, ...], fields: dict[str, Any]) -> Any:
+        """The run-time body of [add][idfkit.objects.IDFCollection.add], here so that type checkers check it (see the
+        note there)."""
+        first = args[0] if args else None
+        if isinstance(first, IDFObject):
+            if len(args) > 1 or fields:
+                # It files the object as it is: fields beside it would be dropped without a word.
+                msg = "add(obj) takes the object alone; set its fields on the object, or create one with add(name, **fields)"
+                raise TypeError(msg)
+            return self._append_deprecated(first)
+        legacy = fields.get("obj") if not args and len(fields) == 1 else None
+        if isinstance(legacy, IDFObject):
+            # add(obj=...), the keyword spelling of the deprecated form.
+            return self._append_deprecated(legacy)
+        validate = fields.pop("validate", True)
+        if not isinstance(validate, bool):
+            msg = f"add() takes validate=True or validate=False, not {validate!r}"
+            raise TypeError(msg)
+        if "name" in fields:
+            msg = f"add() takes the object's name positionally: add({fields['name']!r}, ...), not add(name=...)"
+            raise TypeError(msg)
+        document = self._owner()
+        if document is None:
+            msg = (
+                f"IDFCollection({self._type}) belongs to no document (constructed directly, or an empty "
+                "collection unpickled from an idfkit release before 1.3); use IDFDocument.add"
+            )
+            raise TypeError(msg)
+        if len(args) > 1:
+            msg = f"add() takes 1 positional argument (the name) but {len(args)} were given; pass fields by keyword"
+            raise TypeError(msg)
+        name = cast("str", first) if args else ""
+        return document._create_in(self, name, fields, validate)  # pyright: ignore[reportPrivateUsage]
+
+    def _append_deprecated(self, obj: IDFObject) -> Any:
+        """The deprecated ``add(obj)``: file an existing object as ``add`` used to, with a warning."""
+        warnings.warn(
+            "IDFCollection.add(obj) is deprecated: it files the object in the collection without validating "
+            "it or adding it to the document. Use doc.addidfobject(obj) to add an existing object, or "
+            "collection.add(name, **fields) to create one.",
+            DeprecationWarning,
+            stacklevel=4,  # _append_deprecated <- _add <- add <- the caller
+        )
+        return cast("IDFCollection[IDFObject]", self)._append(obj)
+
+    def _owner(self) -> _ObjectFactory | None:
+        """The document this collection belongs to, or ``None`` for one built by hand."""
+        document = self._document
+        if isinstance(document, _FromOlderPickle):
+            # Unpickled from a release before collections held their document; its objects do.
+            items = cast("list[IDFObject]", self._items)
+            document = cast("_ObjectFactory | None", items[0]._document) if items else None  # pyright: ignore[reportPrivateUsage]
+            self._document = document
+        return document
+
+    def remove(self, obj: IDFObject) -> None:
+        """Remove an object from the collection and from the document that holds it.
+
+        In a document this is [removeidfobject][idfkit.document.IDFDocument.removeidfobject]:
+        the object also leaves the reference graph, so ``get_referencing()`` no longer reports
+        it and renaming an object it pointed at no longer edits it. An object not in the
+        collection is ignored.
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> zone = model.add("Zone", "Core_ZN")
+            >>> people = model.add("People", "Core People", zone_or_zonelist_or_space_or_spacelist_name="Core_ZN",
+            ...                    validate=False)
+            >>> model["People"].remove(people)
+            >>> model.get_referencing("Core_ZN")
+            set()
         """
-        if self._owner is not None:
-            self._owner.removeidfobject(cast("IDFObject", obj))
+        if not any(item is obj for item in self._items):
             return
-        self._discard(obj)
+        document = self._owner()
+        if document is not None and document._holds(self):  # pyright: ignore[reportPrivateUsage]
+            document._remove_from(self, obj)  # pyright: ignore[reportPrivateUsage]
+        else:
+            self._discard(obj)
 
-    def _discard(self, obj: _T) -> None:
-        """Take *obj* out of this collection only. The document's own remove path calls this."""
+    def _discard(self, obj: IDFObject) -> None:
+        """Drop *obj* from this collection's list and name index, and nowhere else."""
         # By identity, not equality: two objects of a type with no Name field
         # compare equal when their fields match, and list.remove would take
         # whichever comes first.
@@ -1390,7 +2041,7 @@ class IDFCollection(Generic[_T]):
                 del self._items[i]
                 break
 
-    def __getitem__(self, key: str | int) -> _T:
+    def __getitem__(self, key: str | int) -> _T_co:
         """Get object by name or index."""
         # String lookup is the overwhelmingly common case; route it first so
         # callers don't pay the negative isinstance check on every name lookup
@@ -1402,19 +2053,19 @@ class IDFCollection(Generic[_T]):
             # fall back to the first item in the ordered list.
             if self._items:
                 return self._items[0]
-            raise KeyError(f"No {self._type} with name '{key}'")  # noqa: TRY003
+            raise object_not_found(self, key)
         result = self._by_name.get(key.upper())
         if result is None:
-            raise KeyError(f"No {self._type} with name '{key}'")  # noqa: TRY003
+            raise object_not_found(self, key)
         return result
 
-    def __iter__(self) -> Iterator[_T]:
+    def __iter__(self) -> Iterator[_T_co]:
         return iter(self._items)
 
     def __len__(self) -> int:
         return len(self._items)
 
-    def __contains__(self, key: str | _T) -> bool:
+    def __contains__(self, key: str | _T_co) -> bool:
         if isinstance(key, IDFObject):
             return key in self._items
         if not key:
@@ -1429,15 +2080,12 @@ class IDFCollection(Generic[_T]):
         return f"IDFCollection({self._type}, count={len(self._items)})"
 
     @overload
-    def get(self, name: str) -> _T | None: ...
+    def get(self, name: str) -> _T_co | None: ...
 
     @overload
-    def get(self, name: str, default: _T) -> _T: ...
+    def get(self, name: str, default: _D) -> _T_co | _D: ...
 
-    @overload
-    def get(self, name: str, default: None) -> _T | None: ...
-
-    def get(self, name: str, default: _T | None = None) -> _T | None:
+    def get(self, name: str, default: _D | None = None) -> _T_co | _D | None:
         """Get object by name with default.
 
         For unnamed/singleton object types (e.g. SimulationControl), pass an
@@ -1459,7 +2107,93 @@ class IDFCollection(Generic[_T]):
             return self._items[0] if self._items else default
         return self._by_name.get(name.upper(), default)
 
-    def first(self) -> _T | None:
+    def referencing(self, target: str | IDFObject) -> list[_T_co]:
+        """The objects of this collection's type that reference *target*.
+
+        The typed form of [IDFDocument.get_referencing][idfkit.document.IDFDocument.get_referencing]:
+        the same reference-graph lookup, kept to this collection's type, and typed as its objects.
+        Read through ``model["BuildingSurface:Detailed"]`` the result is a list of
+        ``BuildingSurfaceDetailed`` for the latest release, and of that release's class through a
+        versioned document such as ``IDFDocumentV9_4``. Through ``AnyIDFDocument`` it is a list of
+        ``AnyBuildingSurfaceDetailed`` or of ``BuildingSurfaceDetailed``, whose items read as
+        ``AnyBuildingSurfaceDetailed``. Either way ``surface.zone_name`` is checked without a
+        second lookup.
+
+        It costs what ``get_referencing`` costs: the objects referencing the name are found in the
+        graph and each is kept or dropped on its type, so neither this collection nor the model is
+        scanned.
+
+        Args:
+            target: The referenced name (matched case-insensitively, as EnergyPlus does) or the
+                referenced object, whose name is used. References are by name only, so two
+                objects sharing a name in different object lists are not told apart.
+
+        Returns:
+            The referencing objects held by this collection, each once however many of its fields
+            name *target*, in no particular order (as ``get_referencing``'s set has none). Empty
+            when the collection's objects belong to no document, as nothing tracks their
+            references.
+
+        A name is matched in any reference field, so ``referencing("Office")`` on surfaces also
+        returns another zone's interzone wall whose ``outside_boundary_condition_object`` is
+        ``"Office"``. For the surfaces that belong to a zone use
+        [get_zone_surfaces][idfkit.document.IDFDocument.get_zone_surfaces], which keeps only those
+        whose ``zone_name`` names it.
+
+        Examples:
+            Find the surfaces that name a zone, then each surface's windows:
+
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> zone = model.add("Zone", "Perimeter_ZN_1")
+            >>> wall = model.add("BuildingSurface:Detailed", "South_Wall",
+            ...     surface_type="Wall", construction_name="",
+            ...     zone_name="Perimeter_ZN_1",
+            ...     outside_boundary_condition="Outdoors",
+            ...     sun_exposure="SunExposed", wind_exposure="WindExposed",
+            ...     validate=False)
+            >>> model.add("Lights", "Perimeter_ZN_1_Lights",
+            ...     zone_or_zonelist_or_space_or_spacelist_name="Perimeter_ZN_1",
+            ...     validate=False)  # doctest: +ELLIPSIS
+            Lights('Perimeter_ZN_1_Lights')
+            >>> [s.name for s in model["BuildingSurface:Detailed"].referencing(zone)]
+            ['South_Wall']
+            >>> model["FenestrationSurface:Detailed"].referencing(wall)
+            []
+        """
+        name = target if isinstance(target, str) else target.name
+        if not name or not self._items:
+            return []
+        # Every object of a collection belongs to the same document, which owns the graph. Nothing
+        # is stored for it here, so a collection unpickled from any idfkit version can answer.
+        doc = self._items[0].theidf
+        if doc is None:
+            return []
+        obj_type = self._type
+        type_upper = obj_type.upper()
+        # The document files each object under its own type, so when this is the document's own
+        # collection a referrer of exactly its type is a member. Any other collection (a subset
+        # built by hand) is asked by identity.
+        owned = doc.collections.get(obj_type) is self
+        found: list[IDFObject] = []
+        for obj in doc.references.get_referencing(name):
+            other_type = obj.obj_type
+            if other_type == obj_type and owned:
+                found.append(obj)
+            elif other_type.upper() == type_upper and self._holds(obj):
+                # Also an object added under another spelling (addidfobject keeps it as given).
+                found.append(obj)
+        return cast("list[_T_co]", found)
+
+    def _holds(self, obj: IDFObject) -> bool:
+        """Whether *obj* itself is filed in this collection, by identity."""
+        obj_name = obj.name
+        if obj_name:
+            return self._by_name.get(obj_name.upper()) is obj
+        # Unnamed objects are not indexed by name.
+        return any(item is obj for item in self._items)
+
+    def first(self) -> _T_co | None:
         """Get the first object or None.
 
         Examples:
@@ -1476,7 +2210,7 @@ class IDFCollection(Generic[_T]):
         """
         return self._items[0] if self._items else None
 
-    def to_list(self) -> list[_T]:
+    def to_list(self) -> list[_T_co]:
         """Convert to list.
 
         Examples:
@@ -1508,7 +2242,7 @@ class IDFCollection(Generic[_T]):
         """
         return [obj.to_dict() for obj in self._items]
 
-    def filter(self, predicate: Callable[[_T], bool]) -> list[_T]:
+    def filter(self, predicate: Callable[[_T_co], bool]) -> list[_T_co]:
         """Filter objects by predicate function.
 
         Examples:
@@ -1525,3 +2259,19 @@ class IDFCollection(Generic[_T]):
             ['Floor2_Office']
         """
         return [obj for obj in self._items if predicate(obj)]
+
+
+def object_not_found(collection: IDFCollection[IDFObject], name: str) -> ObjectNotFoundError:
+    """The error for a lookup of *name* in *collection*, suggesting the closest existing names.
+
+    Shared by ``collection[name]``, ``doc.rename()`` and the dotted ``doc.update()``, so a
+    misspelt object name gets the same "did you mean" wherever it is looked up.
+    """
+    # The names are listed lazily, when the message is read: a miss caught as ``KeyError`` (the
+    # try/except membership idiom) must stay O(1) however large the collection is.
+    return ObjectNotFoundError(
+        collection.obj_type,
+        name,
+        lambda: [obj.name for obj in collection if obj.name],
+        object_count=len(collection),
+    )

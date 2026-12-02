@@ -66,14 +66,14 @@ The branch/branch-list graph is what most loop authoring boils down to. Use the 
 
 ```python
 # All branches in the model
-for branch in doc.get_collection("Branch"):
+for branch in doc["Branch"]:
     print(branch.name)
     # Each Branch has an extensible list of components
     for comp in branch.components:
         print("  ", comp.component_object_type, comp.component_name)
 
 # All BranchLists, and which branches they reference
-for bl in doc.get_collection("BranchList"):
+for bl in doc["BranchList"]:
     print(bl.name)
     for branch_name in doc.get_references(bl):
         print("  branch:", branch_name)
@@ -86,13 +86,11 @@ A loop with a missing branch-list entry simulates and produces silently wrong re
 Splitter/mixer pairs define the parallel paths in an air or water loop. Each names branches via extensible fields:
 
 ```python
-splitter = doc.add("Connector:Splitter", "CHW Loop Splitter")
-splitter.inlet_branch_name = "CHW Loop Supply Inlet Branch"
+splitter = doc.connector_splitters.add("CHW Loop Splitter", inlet_branch_name="CHW Loop Supply Inlet Branch")
 splitter.branches.append(outlet_branch_name="Chiller 1 Branch")
 splitter.branches.append(outlet_branch_name="Chiller 2 Branch")
 
-mixer = doc.add("Connector:Mixer", "CHW Loop Mixer")
-mixer.outlet_branch_name = "CHW Loop Supply Outlet Branch"
+mixer = doc.connector_mixers.add("CHW Loop Mixer", outlet_branch_name="CHW Loop Supply Outlet Branch")
 mixer.branches.append(inlet_branch_name="Chiller 1 Branch")
 mixer.branches.append(inlet_branch_name="Chiller 2 Branch")
 ```
@@ -107,8 +105,7 @@ Nothing wires two nodes for you, but `idfkit.hvac` checks them: `HVACTopology` r
 
 ```python
 # Coil names node A and node B
-coil = doc.add(
-    "Coil:Cooling:Water",
+coil = doc.coil_cooling_waters.add(
     "AHU-1 Cooling Coil",
     availability_schedule_name="Always On",
     water_inlet_node_name="CHW Inlet Node",
@@ -118,16 +115,16 @@ coil = doc.add(
     # ...
 )
 # Adjacent component must declare the same air outlet name as its inlet
-fan = doc.add(
-    "Fan:VariableVolume",
+fan = doc.fan_variable_volumes.add(
     "AHU-1 Fan",
+    pressure_rise=600.0,
     air_inlet_node_name="AHU-1 Cooling Coil Outlet Node",  # MATCHES coil.air_outlet_node_name
     air_outlet_node_name="AHU-1 Supply Outlet Node",
     # ...
 )
 ```
 
-If the strings don't match, the loop is broken, and schema validation will not tell you. **Run `validate_document` and `check_topology` before simulating.**
+EnergyPlus matches node names case-insensitively, but any other difference in spelling breaks the loop, and schema validation will not tell you. **Run `validate_document` and `check_topology` before simulating.**
 
 ## Verify where a component landed
 

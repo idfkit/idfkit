@@ -6,7 +6,6 @@ import http.client
 import json
 import math
 import re
-import threading
 import time
 import urllib.parse
 import urllib.request
@@ -15,8 +14,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.error import HTTPError
 
+from .._atomic import write_bytes_atomically
+from .._forksafe import ForkSafeLock
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+__all__ = [
+    "GeocodingError",
+    "GeocodingErrorKind",
+    "detect_location",
+    "geocode",
+]
 
 _NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 _USER_AGENT = "idfkit (https://github.com/idfkit/idfkit)"
@@ -38,7 +47,7 @@ _IPAPI_URL = "https://ipapi.co/json/"
 _IPGEO_CACHE_FILENAME = "ipgeo.json"
 
 
-_GeocodingErrorKind = Literal["not-found", "unreachable", "http", "invalid-response"]
+GeocodingErrorKind = Literal["not-found", "unreachable", "http", "invalid-response"]
 """Why a geocoding call failed.
 
 - ``"not-found"``: the service answered and has no location for the query.
@@ -70,9 +79,9 @@ class GeocodingError(Exception):
         status: The HTTP status when ``kind`` is ``"http"``, otherwise ``None``.
     """
 
-    def __init__(self, message: str, *, kind: _GeocodingErrorKind = "unreachable", status: int | None = None) -> None:
+    def __init__(self, message: str, *, kind: GeocodingErrorKind = "unreachable", status: int | None = None) -> None:
         super().__init__(message)
-        self.kind: _GeocodingErrorKind = kind
+        self.kind: GeocodingErrorKind = kind
         self.status: int | None = status
 
 
@@ -108,7 +117,9 @@ class RateLimiter:
     __slots__ = ("_last_request_time", "_lock", "_min_interval")
 
     def __init__(self, min_interval: float = 1.0) -> None:
-        self._lock = threading.Lock()
+        # Fork-safe: it is held across a sleep of up to a second, and a child forked meanwhile
+        # would otherwise inherit it held by a thread the child does not have, and hang.
+        self._lock = ForkSafeLock()
         self._last_request_time: float = 0.0
         self._min_interval = min_interval
 
@@ -117,7 +128,7 @@ class RateLimiter:
 
         This method is thread-safe. Concurrent calls will be serialized.
         """
-        with self._lock:
+        with self._lock.lock:
             elapsed = time.monotonic() - self._last_request_time
             if elapsed < self._min_interval:
                 time.sleep(self._min_interval - elapsed)
@@ -126,7 +137,7 @@ class RateLimiter:
 
     def reset(self) -> None:
         """Reset the rate limiter state (useful for testing)."""
-        with self._lock:
+        with self._lock.lock:
             self._last_request_time = 0.0
 
 
@@ -251,7 +262,8 @@ def _write_ipgeo_cache(path: Path, lat: float, lon: float) -> None:
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        # Published in one rename, so a concurrent reader never mistakes a half-written entry for a miss.
+        write_bytes_atomically(path, json.dumps(payload).encode("utf-8"))
     except OSError:
         # A cache write failure should never break the caller.
         pass
@@ -304,7 +316,7 @@ def detect_location(
 
     Args:
         cache_dir: Directory for the cache file. Defaults to the platform
-            weather cache directory (same as :class:`WeatherDownloader`).
+            weather cache directory (same as [WeatherDownloader][idfkit.weather.download.WeatherDownloader]).
         max_age: Maximum cache age before re-fetching. ``timedelta`` or
             seconds; ``None`` means cache forever; ``0`` means always
             re-fetch.

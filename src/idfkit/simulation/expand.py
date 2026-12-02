@@ -69,7 +69,9 @@ order:
     ```
 
 ExpandObjects (C++) does not use the exit-code or empty-file checks because
-its error semantics differ from the Fortran preprocessors.
+its error semantics differ from the Fortran preprocessors. ``expand_objects``
+gives its ``expanded.idf`` the Fatal-message check; on the ``simulate()`` path
+the message is left for EnergyPlus to report as a failed run.
 
 **Automatic integration with ``simulate()``**
 
@@ -100,15 +102,28 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..exceptions import ExpandObjectsError
+from ._cancel import run_process
 from .config import EnergyPlusConfig, find_energyplus
+
+__all__ = [
+    "expand_objects",
+    "needs_ground_heat_preprocessing",
+    "run_basement_preprocessor",
+    "run_preprocessing",
+    "run_slab_preprocessor",
+]
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from ..document import IDFDocument
+    from ..document import AnyIDFDocument
+
+# The preprocessors return a new document of the model's own version, so of the model's own type:
+# a document typed for 9.4 (idfkit.versioned) comes back typed for 9.4, and IDFDocument as IDFDocument.
+_DocT = TypeVar("_DocT", bound="AnyIDFDocument[Any]")
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +143,7 @@ _BASEMENT_PREFIX = "GroundHeatTransfer:Basement:"
 # ---------------------------------------------------------------------------
 
 
-def _has_objects_in_group(model: IDFDocument, group: str, prefix: str) -> bool:
+def _has_objects_in_group(model: AnyIDFDocument, group: str, prefix: str) -> bool:
     """Return ``True`` if *model* contains objects belonging to *group*.
 
     Uses the schema ``group`` field when available, falling back to a name
@@ -140,13 +155,13 @@ def _has_objects_in_group(model: IDFDocument, group: str, prefix: str) -> bool:
     return any(obj_type.startswith(prefix) for obj_type in model)
 
 
-def _needs_expansion(model: IDFDocument) -> bool:
+def _needs_expansion(model: AnyIDFDocument) -> bool:
     """Return ``True`` if *model* contains ``HVACTemplate:*`` objects."""
     return _has_objects_in_group(model, _HVAC_TEMPLATE_GROUP, _HVAC_TEMPLATE_PREFIX)
 
 
 def ground_heat_object_types(
-    model: IDFDocument,
+    model: AnyIDFDocument,
     prefixes: tuple[str, ...] = (_SLAB_PREFIX, _BASEMENT_PREFIX),
 ) -> list[str]:
     """Return the sorted ground heat-transfer types in *model* that hold at least one object.
@@ -163,20 +178,17 @@ def ground_heat_object_types(
     return sorted(present)
 
 
-def _control_enables(model: IDFDocument, field: str) -> bool:
+def _control_enables(model: AnyIDFDocument, field: str) -> bool:
     """Return ``True`` if a ``GroundHeatTransfer:Control`` object sets *field* to ``Yes``.
 
     Both control fields default to ``No``, and ExpandObjects writes no
     preprocessor input when the control object is absent, so only an
     explicit ``Yes`` enables a preprocessor.
     """
-    return any(
-        str(getattr(obj, field, None) or "").casefold() == "yes"
-        for obj in model.get_collection("GroundHeatTransfer:Control")
-    )
+    return any(str(getattr(obj, field, None) or "").casefold() == "yes" for obj in model["GroundHeatTransfer:Control"])
 
 
-def enabled_ground_heat_object_types(model: IDFDocument) -> list[str]:
+def enabled_ground_heat_object_types(model: AnyIDFDocument) -> list[str]:
     """Return the sorted ground heat-transfer types in *model* whose preprocessor is enabled.
 
     A Slab type counts only when ``GroundHeatTransfer:Control`` sets
@@ -194,12 +206,12 @@ def enabled_ground_heat_object_types(model: IDFDocument) -> list[str]:
     return ground_heat_object_types(model, tuple(prefixes))
 
 
-def _has_slab_objects(model: IDFDocument) -> bool:
+def _has_slab_objects(model: AnyIDFDocument) -> bool:
     """Return ``True`` if *model* contains ``GroundHeatTransfer:Slab:*`` objects."""
     return bool(ground_heat_object_types(model, (_SLAB_PREFIX,)))
 
 
-def _has_basement_objects(model: IDFDocument) -> bool:
+def _has_basement_objects(model: AnyIDFDocument) -> bool:
     """Return ``True`` if *model* contains ``GroundHeatTransfer:Basement:*`` objects."""
     return bool(ground_heat_object_types(model, (_BASEMENT_PREFIX,)))
 
@@ -221,14 +233,7 @@ def _run_subprocess(
     Raises [ExpandObjectsError][idfkit.exceptions.ExpandObjectsError] on timeout or OS errors.
     """
     try:
-        return subprocess.run(  # noqa: S603
-            [str(exe)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=str(cwd),
-        )
+        return run_process([str(exe)], cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         msg = f"{label} timed out after {timeout} seconds"
         raise ExpandObjectsError(
@@ -307,10 +312,26 @@ def _check_output_not_empty(
 
 _FATAL_PREPROC_RE = re.compile(
     r"Output:PreprocessorMessage\s*,"  # object type
-    r"\s*([^,]+)\s*,"  # preprocessor name
+    r"\s*([^,;]+?)\s*,"  # preprocessor name
     r"\s*Fatal\s*,"  # severity
-    r"\s*\n?\s*([^;]+);",  # message (may start on the next line)
+    r"([^;]*);",  # message lines, comma-separated, possibly over several lines
+    re.IGNORECASE,
 )
+_IDF_COMMENT_RE = re.compile(r"!.*$", re.MULTILINE)
+
+
+def _fatal_preprocessor_messages(text: str) -> list[tuple[str, str]]:
+    """The ``(preprocessor, message)`` of each *Fatal* ``Output:PreprocessorMessage`` in IDF *text*.
+
+    A message's lines are joined with spaces. Comments are dropped first: ExpandObjects writes a
+    ``!- Preprocessor Name`` comment after every field, which sits between the fields.
+    """
+    stripped = _IDF_COMMENT_RE.sub("", text)
+    found: list[tuple[str, str]] = []
+    for match in _FATAL_PREPROC_RE.finditer(stripped):
+        lines = (line.strip() for line in match.group(2).split(","))
+        found.append((match.group(1).strip(), " ".join(line for line in lines if line)))
+    return found
 
 
 def _check_for_fatal_preprocessor_message(
@@ -321,28 +342,34 @@ def _check_for_fatal_preprocessor_message(
 ) -> None:
     """Raise if a preprocessor output file contains a *Fatal* message.
 
-    EnergyPlus preprocessors (Slab, Basement) report errors via
+    EnergyPlus preprocessors (ExpandObjects, Slab, Basement) report errors via
     ``Output:PreprocessorMessage`` objects written to their output files.
     The process may still exit with code 0, so a non-zero exit code alone
     is not a reliable indicator of failure.  A *Fatal* severity means the
-    preprocessor could not produce valid results.
+    preprocessor could not produce valid results, and EnergyPlus stops on it.
     """
-    text = output_path.read_text(encoding="latin-1")
-    match = _FATAL_PREPROC_RE.search(text)
-    if match:
-        source = match.group(1).strip()
-        message = match.group(2).strip()
+    fatal = _fatal_preprocessor_messages(output_path.read_text(encoding="latin-1"))
+    if fatal:
+        message = "; ".join(text for _, text in fatal)
         msg = f"{label} reported a fatal error: {message}"
         raise ExpandObjectsError(
             msg,
             preprocessor=label,
             exit_code=proc.returncode,
-            stderr=f"{source}: {message}",
+            stderr="\n".join(f"{source}: {text}" for source, text in fatal),
         )
 
 
-def _run_expand_objects(config: EnergyPlusConfig, run_dir: Path, *, timeout: float) -> None:
-    """Run ExpandObjects in *run_dir* (which must already contain ``in.idf``)."""
+def _run_expand_objects(
+    config: EnergyPlusConfig, run_dir: Path, *, timeout: float, raise_on_fatal: bool = False
+) -> None:
+    """Run ExpandObjects in *run_dir* (which must already contain ``in.idf``).
+
+    With *raise_on_fatal*, a *Fatal* ``Output:PreprocessorMessage`` in ``expanded.idf`` raises
+    [ExpandObjectsError][idfkit.exceptions.ExpandObjectsError]. Without it the message is left in
+    the output, where EnergyPlus reports it as a fatal error of the run: ``simulate()`` reports a
+    failed run in its result rather than raising.
+    """
     exe = config.expand_objects_exe
     if exe is None:
         msg = (
@@ -357,19 +384,24 @@ def _run_expand_objects(config: EnergyPlusConfig, run_dir: Path, *, timeout: flo
     logger.info("Running ExpandObjects in %s", run_dir)
     proc = _run_subprocess(exe, cwd=run_dir, timeout=timeout, label="ExpandObjects")
     _require_file(run_dir / "expanded.idf", label="ExpandObjects", proc=proc)
+    # ExpandObjects exits 0 and writes expanded.idf even when it stops on a template it cannot
+    # expand; the only record is a Fatal Output:PreprocessorMessage in the output.
+    if raise_on_fatal:
+        _check_for_fatal_preprocessor_message(run_dir / "expanded.idf", label="ExpandObjects", proc=proc)
     logger.info("ExpandObjects completed (exit code %d)", proc.returncode)
 
 
-def _prepare_run_dir(model: IDFDocument, *, weather: str | Path | None = None) -> Path:
+def _prepare_run_dir(model: AnyIDFDocument, *, weather: str | Path | None = None) -> Path:
     """Write *model* to a temporary directory and return its path.
 
     If *weather* is provided it is copied into the directory as ``in.epw``
     (the filename the EnergyPlus preprocessors expect).
     """
+    from .._idf_encoding import source_encoding
     from ..writers import save_idf
 
     run_dir = Path(tempfile.mkdtemp(prefix="idfkit_expand_"))
-    save_idf(model, run_dir / "in.idf")
+    save_idf(model, run_dir / "in.idf", encoding=source_encoding(model, bom=False))
     if weather is not None:
         weather = Path(weather)
         if not weather.is_file():
@@ -379,11 +411,29 @@ def _prepare_run_dir(model: IDFDocument, *, weather: str | Path | None = None) -
     return run_dir
 
 
-def _parse_expanded(run_dir: Path) -> IDFDocument:
-    """Parse the ``expanded.idf`` in *run_dir*."""
+def _parse_expanded(run_dir: Path, model: _DocT) -> _DocT:
+    """Parse the ``expanded.idf`` in *run_dir*, which the preprocessors wrote from *model*."""
     from ..idf_parser import parse_idf
 
-    return parse_idf(run_dir / "expanded.idf")
+    # The file carries the model's version line, so the result has the model's version. Strictness
+    # is not in the file, so it is carried over, as model.copy() does when there is nothing to expand.
+    doc = parse_idf(run_dir / "expanded.idf", strict=model.strict, normalize_choices=model.normalize_choices)
+    # parse_idf records the scratch file as the document's filepath, and *run_dir* is deleted as
+    # soon as the caller returns. See _detached_copy for why the result has no filepath at all.
+    doc.filepath = None
+    return cast("_DocT", doc)
+
+
+def _detached_copy(model: _DocT) -> _DocT:
+    """Copy *model* for a preprocessor that had nothing to do, with no ``filepath``.
+
+    A preprocessed document is a different model from its source, so it gets no path: a bare
+    ``save()`` would otherwise replace the user's file with the expanded model. The no-op result
+    follows the same rule, so ``filepath`` does not depend on whether there was anything to expand.
+    """
+    doc = model.copy()
+    doc.filepath = None
+    return doc
 
 
 def _append_file(target: Path, source: Path) -> None:
@@ -464,7 +514,7 @@ def _run_basement_in_dir(config: EnergyPlusConfig, run_dir: Path, *, timeout: fl
 # ---------------------------------------------------------------------------
 
 
-def needs_ground_heat_preprocessing(model: IDFDocument) -> bool:
+def needs_ground_heat_preprocessing(model: AnyIDFDocument) -> bool:
     """Return ``True`` if *model* contains ground heat-transfer objects.
 
     Checks for ``GroundHeatTransfer:Slab:*`` and
@@ -478,12 +528,12 @@ def needs_ground_heat_preprocessing(model: IDFDocument) -> bool:
 
 
 def run_preprocessing(
-    model: IDFDocument,
+    model: _DocT,
     *,
     energyplus: EnergyPlusConfig | None = None,
     weather: str | Path | None = None,
     timeout: float = 120.0,
-) -> IDFDocument:
+) -> _DocT:
     """Run ExpandObjects and any required ground heat-transfer preprocessors.
 
     This is a convenience function that runs all needed preprocessors in
@@ -507,7 +557,8 @@ def run_preprocessing(
 
     Returns:
         A new [IDFDocument][idfkit.document.IDFDocument] with all
-        preprocessing applied.
+        preprocessing applied. Its ``filepath`` is ``None``: save it
+        to an explicit path, e.g. ``save_idf(doc, path)`` or ``doc.save(path)``.
 
     Raises:
         EnergyPlusNotFoundError: If no EnergyPlus installation is found.
@@ -524,17 +575,17 @@ def run_preprocessing(
         if (run_dir / "BasementGHTIn.idf").is_file():
             _run_basement_in_dir(config, run_dir, timeout=timeout)
 
-        return _parse_expanded(run_dir)
+        return _parse_expanded(run_dir, model)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def expand_objects(
-    model: IDFDocument[bool],
+    model: _DocT,
     *,
     energyplus: EnergyPlusConfig | None = None,
     timeout: float = 120.0,
-) -> IDFDocument[bool]:
+) -> _DocT:
     """Run the EnergyPlus *ExpandObjects* preprocessor and return the expanded document.
 
     ``ExpandObjects`` replaces ``HVACTemplate:*`` objects with their fully
@@ -542,8 +593,9 @@ def expand_objects(
     mutated.
 
     If the document contains no ``HVACTemplate:*`` objects a
-    [copy][idfkit.document.IDFDocument.copy] is returned immediately without
-    invoking the preprocessor (no EnergyPlus installation required).
+    [copy][idfkit.document.IDFDocument.copy] with no ``filepath`` is returned
+    immediately without invoking the preprocessor (no EnergyPlus installation
+    required).
 
     Args:
         model: The EnergyPlus model to expand.
@@ -555,33 +607,36 @@ def expand_objects(
 
     Returns:
         A new [IDFDocument][idfkit.document.IDFDocument] containing the expanded
-        objects.
+        objects. Its ``filepath`` is ``None``: save it
+        to an explicit path, e.g. ``save_idf(doc, path)`` or ``doc.save(path)``.
 
     Raises:
         EnergyPlusNotFoundError: If no EnergyPlus installation (and therefore
             no ``ExpandObjects`` executable) can be found.
         ExpandObjectsError: If the ``ExpandObjects`` executable is missing
-            from the installation or the preprocessor exits with an error.
+            from the installation, the preprocessor exits with an error, or
+            it reports a *Fatal* ``Output:PreprocessorMessage`` (a template it
+            could not expand), whose text the error quotes.
     """
     if not _needs_expansion(model):
-        return model.copy()
+        return _detached_copy(model)
 
     config = energyplus if energyplus is not None else find_energyplus()
     run_dir = _prepare_run_dir(model)
     try:
-        _run_expand_objects(config, run_dir, timeout=timeout)
-        return _parse_expanded(run_dir)
+        _run_expand_objects(config, run_dir, timeout=timeout, raise_on_fatal=True)
+        return _parse_expanded(run_dir, model)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def run_slab_preprocessor(
-    model: IDFDocument,
+    model: _DocT,
     *,
     energyplus: EnergyPlusConfig | None = None,
     weather: str | Path | None = None,
     timeout: float = 120.0,
-) -> IDFDocument:
+) -> _DocT:
     """Run the *Slab* ground heat-transfer preprocessor and return the expanded document.
 
     The workflow is:
@@ -595,7 +650,8 @@ def run_slab_preprocessor(
     The original *model* is **not** mutated.
 
     If the document contains no ``GroundHeatTransfer:Slab:*`` objects a
-    [copy][idfkit.document.IDFDocument.copy] is returned immediately.
+    [copy][idfkit.document.IDFDocument.copy] with no ``filepath`` is returned
+    immediately.
 
     Args:
         model: The EnergyPlus model containing ``GroundHeatTransfer:Slab:*``
@@ -609,19 +665,22 @@ def run_slab_preprocessor(
 
     Returns:
         A new [IDFDocument][idfkit.document.IDFDocument] with slab ground
-        temperatures appended.
+        temperatures appended. Its ``filepath`` is ``None``: save it
+        to an explicit path, e.g. ``save_idf(doc, path)`` or ``doc.save(path)``.
 
     Raises:
         EnergyPlusNotFoundError: If no EnergyPlus installation is found.
-        ExpandObjectsError: If any preprocessor step fails.
+        ExpandObjectsError: If any preprocessor step fails, including a *Fatal*
+            ``Output:PreprocessorMessage`` from ``ExpandObjects`` (a template it could not
+            expand), whose text the error quotes.
     """
     if not _has_slab_objects(model):
-        return model.copy()
+        return _detached_copy(model)
 
     config = energyplus if energyplus is not None else find_energyplus()
     run_dir = _prepare_run_dir(model, weather=weather)
     try:
-        _run_expand_objects(config, run_dir, timeout=timeout)
+        _run_expand_objects(config, run_dir, timeout=timeout, raise_on_fatal=True)
 
         ght_input = run_dir / "GHTIn.idf"
         if not ght_input.is_file():
@@ -633,18 +692,18 @@ def run_slab_preprocessor(
             raise ExpandObjectsError(msg, preprocessor="ExpandObjects")
 
         _run_slab_in_dir(config, run_dir, timeout=timeout)
-        return _parse_expanded(run_dir)
+        return _parse_expanded(run_dir, model)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def run_basement_preprocessor(
-    model: IDFDocument,
+    model: _DocT,
     *,
     energyplus: EnergyPlusConfig | None = None,
     weather: str | Path | None = None,
     timeout: float = 120.0,
-) -> IDFDocument:
+) -> _DocT:
     """Run the *Basement* ground heat-transfer preprocessor and return the expanded document.
 
     The workflow is:
@@ -658,7 +717,8 @@ def run_basement_preprocessor(
     The original *model* is **not** mutated.
 
     If the document contains no ``GroundHeatTransfer:Basement:*`` objects a
-    [copy][idfkit.document.IDFDocument.copy] is returned immediately.
+    [copy][idfkit.document.IDFDocument.copy] with no ``filepath`` is returned
+    immediately.
 
     Args:
         model: The EnergyPlus model containing
@@ -672,19 +732,22 @@ def run_basement_preprocessor(
 
     Returns:
         A new [IDFDocument][idfkit.document.IDFDocument] with basement ground
-        temperatures appended.
+        temperatures appended. Its ``filepath`` is ``None``: save it
+        to an explicit path, e.g. ``save_idf(doc, path)`` or ``doc.save(path)``.
 
     Raises:
         EnergyPlusNotFoundError: If no EnergyPlus installation is found.
-        ExpandObjectsError: If any preprocessor step fails.
+        ExpandObjectsError: If any preprocessor step fails, including a *Fatal*
+            ``Output:PreprocessorMessage`` from ``ExpandObjects`` (a template it could not
+            expand), whose text the error quotes.
     """
     if not _has_basement_objects(model):
-        return model.copy()
+        return _detached_copy(model)
 
     config = energyplus if energyplus is not None else find_energyplus()
     run_dir = _prepare_run_dir(model, weather=weather)
     try:
-        _run_expand_objects(config, run_dir, timeout=timeout)
+        _run_expand_objects(config, run_dir, timeout=timeout, raise_on_fatal=True)
 
         ght_input = run_dir / "BasementGHTIn.idf"
         if not ght_input.is_file():
@@ -696,6 +759,6 @@ def run_basement_preprocessor(
             raise ExpandObjectsError(msg, preprocessor="ExpandObjects")
 
         _run_basement_in_dir(config, run_dir, timeout=timeout)
-        return _parse_expanded(run_dir)
+        return _parse_expanded(run_dir, model)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)

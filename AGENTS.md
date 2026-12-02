@@ -45,14 +45,18 @@ Every commit must pass:
 
 ```bash
 make check    # lock validation, pre-commit (ruff format + lint), pyright strict, deptry
-make test     # pytest with coverage (unit tests, doctests)
+make test     # every test, in parallel (pytest-xdist), with coverage
 ```
 
 ### Running Tests
 
 ```bash
-# All unit tests (no EnergyPlus needed)
+# Every test, as CI runs them, in parallel with coverage (about 3 minutes on 4 cores).
+# Includes the integration tests when EnergyPlus is installed; they are skipped otherwise.
 make test
+
+# Edit-and-rerun loop: leaves out the `slow` and `integration` tests and coverage (under a minute)
+make test-fast
 
 # Single test file
 uv run pytest tests/test_document.py -v
@@ -63,6 +67,12 @@ uv run pytest tests/test_document.py::test_add_object -v
 # Integration tests (requires EnergyPlus)
 ENERGYPLUS_DIR=/usr/local/EnergyPlus-24-2-0 uv run pytest -m integration -v
 ```
+
+Tests that take seconds each (stub generation, the full stub verification) are marked
+`@pytest.mark.slow`. Mark a new test `slow` when it takes seconds; `make test-fast` then skips it,
+and `make test` and CI still run it. Tests run in
+parallel worker processes, so a test must not write outside its `tmp_path`: in particular not into
+`src/idfkit/`, which other workers read at the same time.
 
 Default `pytest` runs doctests from `src/idfkit/` but excludes `simulation/`, `weather/`, `schedules/`, `thermal/`, and `visualization/` modules (they need external dependencies or EnergyPlus).
 
@@ -104,6 +114,31 @@ appropriate `### Added / Changed / Deprecated / Removed / Fixed / Security`
 subsection. Surface breaking changes inline with a `**Breaking:**` prefix; do
 not invent new categories. Write entries for humans, in past tense, ending with
 a period — not as commit messages.
+
+Keep each entry short — readers scan the changelog for what affects them:
+
+- **Length budget:** 1–2 sentences, aiming for 3 wrapped lines, never more than
+  5 lines or 450 characters including links.
+- **User impact, not implementation.** A `**Breaking:**` entry states the
+  migration in one clause ("narrow with `as_version` first").
+- **No benchmarks, error-message transcripts or edge-case catalogs**, and no
+  internal mechanics.
+- **Details go in the PR body**, the docs (idfkit/idfkit-developers) or
+  `agent_references/`. Group PRs that form one feature into one entry.
+
+Good:
+
+```markdown
+- **Breaking:** `ExtensibleList.as_list()` returned the group's `TypedDict` item type instead of
+  `list[dict[str, Any]]`; annotate with the item type and read keys with `.get()`
+  ([#297](https://github.com/idfkit/idfkit/pull/297)).
+```
+
+Bad: a 20-line entry listing type-checker timings ("300 calls took 1.8 s"),
+pickling edge cases and the exact wording of mypy messages.
+
+`scripts/check_changelog_entries.py` (a pre-commit hook, so part of
+`make check`) fails on an `[Unreleased]` entry over budget.
 
 End each entry with a parenthetical link to the PR
 (`([#152](https://github.com/idfkit/idfkit/pull/152))`) or, when the change

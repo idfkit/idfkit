@@ -16,35 +16,74 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from ..exceptions import EnergyPlusNotFoundError, MigrationError
+from . import cache as migration_cache
+from ._reparse import parse_migrated_idf, unmigrated_copy
+from ._typing import StrictT
 from .async_subprocess_backend import AsyncSubprocessMigrator
-from .chain import normalize_target, plan_migration_chain
+from .chain import check_chain_binaries, normalize_target, plan_migration_chain, resolve_source_version
 from .diff import document_diff, verify_migration_output
 from .progress import MigrationProgress
 from .report import MigrationDiff, MigrationReport, MigrationStep
 
 if TYPE_CHECKING:
-    from ..document import IDFDocument
+    from typing import TypedDict
+
+    from typing_extensions import Unpack
+
+    from ..document import AnyIDFDocument
     from ..simulation.config import EnergyPlusConfig
+    from ..versioned import ReleaseDocumentT
     from .protocol import AsyncMigrator
+
+__all__ = [
+    "OnMigrationProgress",
+    "async_migrate",
+]
 
 logger = logging.getLogger(__name__)
 
 OnMigrationProgress = Callable[[MigrationProgress], Any] | Callable[[MigrationProgress], Awaitable[Any]]
 
 
+if TYPE_CHECKING:
+
+    class _MigrateOptions(TypedDict, total=False):
+        """The keyword options of [async_migrate()][idfkit.migration.async_migrate], declared once for its overloads."""
+
+        energyplus: EnergyPlusConfig | None
+        migrator: AsyncMigrator | None
+        on_progress: OnMigrationProgress | None
+        work_dir: str | Path | None
+        keep_work_dir: bool
+        cache: bool
+
+
+@overload
 async def async_migrate(
-    model: IDFDocument,
+    model: AnyIDFDocument,
+    target_version: type[ReleaseDocumentT],
+    **options: Unpack[_MigrateOptions],
+) -> MigrationReport[ReleaseDocumentT]: ...
+@overload
+async def async_migrate(
+    model: AnyIDFDocument[StrictT],
     target_version: tuple[int, int, int] | str,
+    **options: Unpack[_MigrateOptions],
+) -> MigrationReport[AnyIDFDocument[StrictT]]: ...
+async def async_migrate(
+    model: AnyIDFDocument,
+    target_version: tuple[int, int, int] | str | type[AnyIDFDocument[Any]],
     *,
     energyplus: EnergyPlusConfig | None = None,
     migrator: AsyncMigrator | None = None,
     on_progress: OnMigrationProgress | None = None,
     work_dir: str | Path | None = None,
     keep_work_dir: bool = False,
-) -> MigrationReport:
+    cache: bool = True,
+) -> MigrationReport[AnyIDFDocument[Any]]:
     """Async counterpart to [migrate()][idfkit.migration.runner.migrate].
 
     Same semantics as the sync version; the only difference is that each
@@ -54,7 +93,9 @@ async def async_migrate(
 
     Args:
         model: The document to migrate.
-        target_version: Target version (tuple or dotted string).
+        target_version: Target version: a tuple, a dotted string, or the
+            target release's document type, which also types the report, as
+            for [migrate()][idfkit.migration.runner.migrate].
         energyplus: EnergyPlus installation. Ignored when *migrator* is set.
         migrator: Optional [AsyncMigrator][idfkit.migration.protocol.AsyncMigrator].
             When ``None``, defaults to an
@@ -67,20 +108,29 @@ async def async_migrate(
             Defaults to a newly-created temporary directory that is removed
             after the migration unless *keep_work_dir* is ``True``.
         keep_work_dir: Preserve intermediate files for inspection.
+        cache: Reuse an earlier migration of the same content, shared with
+            [migrate()][idfkit.migration.runner.migrate]; ``False`` always
+            runs the transition binaries. Ignored when *work_dir* or
+            *keep_work_dir* is given, which ask for the per-step files.
 
     Returns:
-        A [MigrationReport][idfkit.migration.report.MigrationReport].
+        A [MigrationReport][idfkit.migration.report.MigrationReport]. As with
+        [migrate][idfkit.migration.migrate], the migrated document has no
+        ``filepath``; save it to an explicit path.
 
     Raises:
-        idfkit.exceptions.UnsupportedVersionError: For an unsupported version.
+        idfkit.exceptions.UnsupportedVersionError: For an unsupported target, or a
+            model whose version names no supported release.
+        TypeError: If *target_version* is a type that names no single release.
         ValueError: If the target is older than ``model.version``.
         idfkit.exceptions.MigrationError: On any transition-step failure; the
-            exception's ``completed_steps`` records the prefix that succeeded.
+            exception's ``completed_steps`` records the prefix that succeeded. A
+            step with no transition binary is reported before any step runs.
         idfkit.exceptions.EnergyPlusNotFoundError: If *migrator* is ``None``
             and no EnergyPlus installation can be discovered.
     """
     target = normalize_target(target_version)
-    source = model.version
+    source = resolve_source_version(model.version)
 
     await _emit(on_progress, MigrationProgress(phase="planning", message="Planning migration chain"))
     chain = plan_migration_chain(source, target)
@@ -91,7 +141,7 @@ async def async_migrate(
             MigrationProgress(phase="complete", message="Source equals target; nothing to do", percent=100.0),
         )
         return MigrationReport(
-            migrated_model=None,
+            migrated_model=unmigrated_copy(model, target),
             source_version=source,
             target_version=target,
             requested_target=target,
@@ -100,6 +150,7 @@ async def async_migrate(
         )
 
     resolved_migrator = await asyncio.to_thread(_resolve_async_migrator, migrator, energyplus)
+    check_chain_binaries(resolved_migrator, chain)
     total_steps = len(chain)
     await _emit(
         on_progress,
@@ -124,6 +175,9 @@ async def async_migrate(
             on_progress=on_progress,
             source=source,
             target=target,
+            # Asking for the work directory means asking to inspect the per-step files,
+            # which a cache hit would not write.
+            use_cache=cache and work_dir is None and not keep_work_dir,
         )
     finally:
         if owned_work_dir and not keep_work_dir:
@@ -134,22 +188,87 @@ async def async_migrate(
 
 async def _run_chain_async(
     *,
-    model: IDFDocument,
+    model: AnyIDFDocument,
     chain: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...],
     migrator: AsyncMigrator,
     work_root: Path,
     on_progress: OnMigrationProgress | None,
     source: tuple[int, int, int],
     target: tuple[int, int, int],
-) -> MigrationReport:
+    use_cache: bool = True,
+) -> MigrationReport[AnyIDFDocument[bool]]:
     """Drive every step in *chain* through an async migrator."""
-    from ..idf_parser import parse_idf
     from ..writers import save_idf
 
     initial_idf = work_root / "step_0_input.idf"
     await asyncio.to_thread(save_idf, model, initial_idf)
-    current_text = await asyncio.to_thread(initial_idf.read_text, "latin-1")
+    input_text = await asyncio.to_thread(initial_idf.read_text, "latin-1")
 
+    key = migration_cache.cache_key(input_text, chain, migrator) if use_cache else None
+    if key is None:
+        steps, final_text = await _run_steps_async(input_text, chain, migrator, work_root, on_progress)
+        from_cache = False
+    else:
+        async with migration_cache.in_flight_async(key):
+            cached = migration_cache.get(key)
+            if cached is None:
+                steps, final_text = await _run_steps_async(input_text, chain, migrator, work_root, on_progress)
+                migration_cache.put(key, migration_cache.CachedMigration(final_text, steps))
+                from_cache = False
+            else:
+                await _emit(on_progress, migration_cache.cached_progress_event(chain))
+                steps, final_text = cached.steps, cached.idf_text
+                from_cache = True
+
+    await _emit(
+        on_progress,
+        MigrationProgress(
+            phase="reparsing",
+            message="Re-parsing migrated IDF",
+            total_steps=len(chain),
+            percent=100.0,
+        ),
+    )
+    final_idf = work_root / "migrated.idf"
+    await asyncio.to_thread(final_idf.write_text, final_text, "latin-1")
+    migrated = await asyncio.to_thread(
+        parse_migrated_idf,
+        final_idf,
+        version=target,
+        strict=model.strict,
+        normalize_choices=model.normalize_choices,
+    )
+    verify_migration_output(
+        model,
+        migrated,
+        target_version=target,
+        completed_steps=chain,
+    )
+
+    await _emit(on_progress, MigrationProgress(phase="diffing", message="Computing structural diff"))
+    diff = await asyncio.to_thread(document_diff, model, migrated)
+
+    await _emit(on_progress, MigrationProgress(phase="complete", message="Migration complete", percent=100.0))
+
+    return MigrationReport(
+        migrated_model=migrated,
+        source_version=source,
+        target_version=target,
+        requested_target=target,
+        steps=steps,
+        diff=diff,
+        from_cache=from_cache,
+    )
+
+
+async def _run_steps_async(
+    current_text: str,
+    chain: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...],
+    migrator: AsyncMigrator,
+    work_root: Path,
+    on_progress: OnMigrationProgress | None,
+) -> tuple[tuple[MigrationStep, ...], str]:
+    """Run the transition steps of *chain* on *current_text*: the step records and the final text."""
     steps: list[MigrationStep] = []
     completed_pairs: list[tuple[tuple[int, int, int], tuple[int, int, int]]] = []
 
@@ -185,7 +304,7 @@ async def _run_chain_async(
                 )
             )
             raise MigrationError(
-                str(exc),
+                exc.reason,
                 from_version=a,
                 to_version=b,
                 exit_code=exc.exit_code,
@@ -209,38 +328,7 @@ async def _run_chain_async(
         completed_pairs.append((a, b))
         current_text = step_result.idf_text
 
-    await _emit(
-        on_progress,
-        MigrationProgress(
-            phase="reparsing",
-            message="Re-parsing migrated IDF",
-            total_steps=len(chain),
-            percent=100.0,
-        ),
-    )
-    final_idf = work_root / "migrated.idf"
-    await asyncio.to_thread(final_idf.write_text, current_text, "latin-1")
-    migrated = await asyncio.to_thread(parse_idf, final_idf, version=target)
-    verify_migration_output(
-        model,
-        migrated,
-        target_version=target,
-        completed_steps=tuple(completed_pairs),
-    )
-
-    await _emit(on_progress, MigrationProgress(phase="diffing", message="Computing structural diff"))
-    diff = await asyncio.to_thread(document_diff, model, migrated)
-
-    await _emit(on_progress, MigrationProgress(phase="complete", message="Migration complete", percent=100.0))
-
-    return MigrationReport(
-        migrated_model=migrated,
-        source_version=source,
-        target_version=target,
-        requested_target=target,
-        steps=tuple(steps),
-        diff=diff,
-    )
+    return tuple(steps), current_text
 
 
 def _resolve_async_migrator(

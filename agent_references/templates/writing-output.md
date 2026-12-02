@@ -20,7 +20,7 @@ idfkit serializes `IDFDocument` to both EnergyPlus formats. Each format has a pa
 | Symbol | Purpose |
 |---|---|
 | `write_idf(doc, output_type="standard", *, preserve_formatting=None)` | Serialize to IDF and return the text. Never touches the disk. |
-| `save_idf(doc, path, encoding="latin-1", output_type="standard", *, preserve_formatting=None)` | Serialize to IDF and write it to `path`. |
+| `save_idf(doc, path, encoding=None, output_type="standard", *, preserve_formatting=None, newline=None)` | Serialize to IDF and write it to `path`. |
 | `write_epjson(doc, indent=2, *, preserve_formatting=None)` | Serialize to epJSON and return the text. Never touches the disk. |
 | `save_epjson(doc, path, indent=2, *, preserve_formatting=None)` | Serialize to epJSON and write it to `path`. |
 | `idfkit.writers.convert_idf_to_epjson(src, dst)` | Convenience converter. |
@@ -40,11 +40,25 @@ idfkit serializes `IDFDocument` to both EnergyPlus formats. Each format has a pa
 --8<-- "agent_references/snippets/writing-output.py:output-type"
 ```
 
-epJSON formatting is controlled by `indent` (default 2; pass `indent=0` for the most compact form).
+epJSON formatting is controlled by `indent`, as `json.dumps` takes it (default 2; a whitespace string such as `"\t"`; `indent=None` for single-line output).
+
+## File suffixes and argument order
+
+`save_idf()` refuses a `.epJSON` or `.json` path and `save_epjson()` a `.idf` or `.imf` one with `ValueError`, since EnergyPlus picks its reader by suffix; `doc.save()` writes IDF, so save a model loaded from epJSON with `save_epjson(doc, path)`. Both raise `TypeError` when the document is not the first argument.
 
 ## Encoding
 
-EnergyPlus expects `latin-1` for IDF files (that's the `save_idf` default). Don't override unless you have a downstream tool that requires UTF-8 — many EnergyPlus utilities will choke on non-`latin-1` IDFs.
+`save_idf` and `IDFWriter.write_to_file` write a model back in the encoding its IDF file was read in: UTF-8 or latin-1. A UTF-8 byte-order mark the file had is written back only by a lossless `preserve_formatting` save, never into regenerated text or the files idfkit hands EnergyPlus. A document built in code or read from epJSON is written as latin-1, the encoding EnergyPlus and its utilities write. Pass `encoding=` only to convert a file: a name that latin-1 cannot hold (`办公室`) raises `UnicodeEncodeError` with `encoding="latin-1"`.
+
+## Line endings
+
+`save_idf` writes a model back with the line ending its IDF file was read with, so a Windows (CRLF) file stays CRLF, on the lossless path (edited and added objects included) and on the formatting path. `write_idf` returns the lossless text in the source's line ending and formatted text with `\n`. Pass `newline="\n"` or `newline="\r\n"` to `save_idf` to choose; a document not read from an IDF file gets the platform's own.
+
+## Values IDF cannot hold
+
+IDF has no quoting: `,` and `;` end a value and `!` starts a comment. `write_idf`/`save_idf` raise `ValueError` naming the object and field when a name or value holds one, such as `doc.add("Zone", "Office, North")` or an epJSON zone named `A,B`, rather than writing a file that no longer reads back. Rename the object, or save as epJSON, which can hold them.
+
+Neither format can hold NaN or infinity. `write_idf`/`save_idf` and `write_epjson`/`save_epjson` raise `ValueError` naming the object and field (`Material 'Brick' field 'thickness' is nan`), rather than writing `nan` into an IDF or `NaN` into an epJSON file, which EnergyPlus refuses or misreads far from the cause. Assignment and `add()` already refuse them, so this catches only a value written straight into `obj.data`.
 
 ## Lossless round-trips (IDF only)
 
@@ -69,7 +83,7 @@ For epJSON, lossless is all-or-nothing: any mutation falls back to the standard 
 
 ## Strings vs. files
 
-`write_idf` and `write_epjson` return the serialized string and never touch the disk. Useful for tests:
+`write_idf` and `write_epjson` return the serialized string and never touch the disk. Given a path in place of `output_type` or `indent` (the 0.x `write_idf(doc, "out.idf")`), they raise `ValueError` or `TypeError` naming the `save_*` call to use instead of returning text. Useful for tests:
 
 ```python
 --8<-- "agent_references/snippets/writing-output.py:string"
@@ -104,7 +118,10 @@ If you generate many output files in a loop, reuse the document where you can an
     ```python
     doc = load_idf("building.idf")             # no CST
     save_idf(doc, "out.idf")                   # reformatted, NOT byte-identical
+    doc.save()                                 # over building.idf: its ! comments are gone
     ```
+
+    Saving such a document over the commented file it was read from (`doc.save()`, or `save_idf` to the same path) warns with `FormattingLossWarning`: the comments are dropped and the objects re-sorted. Passing `preserve_formatting=` to `save_idf` says you chose, and does not warn.
 
 !!! success "pair load + save"
 
@@ -135,6 +152,21 @@ If you generate many output files in a loop, reuse the document where you can an
 
     ```python
     --8<-- "agent_references/snippets/writing-output.py:mistake-compressed-good"
+    ```
+
+!!! failure "saving an empty group-only object to IDF"
+
+    ```python
+    doc.add("Output:Table:SummaryReports")    # no reports
+    save_idf(doc, "out.idf")                   # writes `Output:Table:SummaryReports,;` — EnergyPlus: Severe
+    ```
+
+    A nameless type whose only fields are an extensible group (`Output:Diagnostics`, `Output:Table:SummaryReports`, `OutdoorAir:NodeList`, `EnergyManagementSystem:GlobalVariable`, the `GroundHeatTransfer` face types) is written as `Type,;` when it holds no groups. EnergyPlus reads that as one blank group: a warning for `Output:Diagnostics`, a Severe for `Output:Table:SummaryReports`, a refused input for `OutdoorAir:NodeList` and `EnergyManagementSystem:GlobalVariable`. IDF cannot carry such an object empty; only epJSON can. It does nothing in EnergyPlus anyway, and `validate_document` reports it as `W004`: fill it in or remove it.
+
+!!! success "give it at least one group"
+
+    ```python
+    --8<-- "agent_references/snippets/writing-output.py:mistake-empty-good"
     ```
 
 ## Related

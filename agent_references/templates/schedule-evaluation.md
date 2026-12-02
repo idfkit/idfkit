@@ -33,6 +33,8 @@ The evaluator covers every standard EnergyPlus schedule type:
 
 If you hit an unsupported type, `UnsupportedScheduleType` is raised.
 
+A `Schedule:Compact` that EnergyPlus refuses as fatal raises `MalformedScheduleError` from `evaluate()` and `values()` at any timestamp, instead of being extended or filled: a `Through:` must reach `12/31` (later `Through:` periods are allowed and ignored), and every `For:` block must end at `Until: 24:00`. `compact_problems(sched)` (from `idfkit.schedules`) lists what is wrong without raising, and `validate_document` reports the same as `E011`. Day types a schedule leaves out (`For: Weekdays` alone) still evaluate to `0.0`: EnergyPlus only warns about them.
+
 ## Single-timestamp evaluation
 
 ```python
@@ -46,6 +48,22 @@ If you hit an unsupported type, `UnsupportedScheduleType` is raised.
 ```python
 --8<-- "agent_references/snippets/schedule-evaluation.py:annual-values"
 ```
+
+`values(sched, timestep=n)` returns the doubles EnergyPlus reports as `Schedule Value` at `n` timesteps per hour, bit for bit; a test holds it to EnergyPlus's own output. Value `i` stands for the `i`-th timestep, and EnergyPlus builds it from the schedule's minutes:
+
+| Interpolation | Timestep value |
+|---|---|
+| `No` (default) | the timestep's **last** minute, so an `Until: 12:30` at hourly timesteps already shows the new value for 12:00–13:00 |
+| `Average` | the mean of the timestep's minutes |
+| `Linear` | the ramp at the timestep's last minute; the first `Until:` interval stays flat |
+
+- `Interpolate:` applies to its own `For:` block. A day schedule's `Interpolate to Timestep` wins over the `interpolation=` argument, which only fills a blank field.
+- A `Schedule:Day:List` and a `Schedule:File` build no ramp: under `Linear` they step, as under `No`. An hourly `Schedule:File` gives every timestep its hour's row, even under `Average`.
+- A holiday, `CustomDay1` or `CustomDay2` replaces its weekday: with no `Holiday` entry, a holiday Monday takes the `AllOtherDays` (or `AllDays`) value, not the `Weekdays` one.
+- EnergyPlus refuses `Interpolate: Yes`: no bundled schema (8.9 to 26.2) lists it. idfkit reads it as `Average`.
+- `values()` refuses a `timestep` that does not divide the hour, as EnergyPlus does.
+- `evaluate(sched, ts)` gives the value of the minute containing `ts`. Use `values()` with the model's `Timestep` to get what EnergyPlus reports.
+- For a range of timestamps, call `values()` rather than `evaluate()` in a loop. For a `Schedule:Compact` it finds each day's rule once and computes each rule's timestep values once, where each `evaluate()` call parses special days and resolves the day again.
 
 By default `values` returns a `list[float]`. For pandas:
 
@@ -110,6 +128,13 @@ Both functions read the document's `RunPeriodControl:SpecialDays` objects — id
 
     ```python
     --8<-- "agent_references/snippets/schedule-evaluation.py:mistake-broken-good"
+    ```
+
+!!! failure "previewing a schedule that does not cover the year"
+
+    ```python
+    # Through: 6/30 only, or a day ending at Until: 12:00: EnergyPlus stops on it
+    v = evaluate(sched, ts)                    # MalformedScheduleError, not the last value carried on
     ```
 
 !!! failure "assuming hourly when the schedule is sub-hourly"

@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from idfkit.schedules.compact import evaluate_compact
+from idfkit.schedules.compact import evaluate_compact, evaluate_compact_range
 from idfkit.schedules.day import (
     evaluate_constant,
     evaluate_day_hourly,
@@ -32,8 +32,17 @@ from idfkit.schedules.year import evaluate_year
 from idfkit.simulation.fs import FileSystem, LocalFileSystem
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.objects import IDFObject
+
+__all__ = [
+    "MalformedScheduleError",
+    "ScheduleEvaluationError",
+    "ScheduleReferenceError",
+    "UnsupportedScheduleType",
+    "evaluate",
+    "values",
+]
 
 
 class ScheduleEvaluationError(Exception):
@@ -60,7 +69,7 @@ class MalformedScheduleError(ScheduleEvaluationError):
     pass
 
 
-def _get_special_days(document: IDFDocument | None, year: int) -> tuple[set[date], set[date], set[date]]:
+def _get_special_days(document: AnyIDFDocument | None, year: int) -> tuple[set[date], set[date], set[date]]:
     """Get holidays and custom days from document."""
     if document is None:
         return set(), set(), set()
@@ -99,7 +108,7 @@ _DOCUMENT_REQUIRED_TYPES = frozenset(["Schedule:Week:Daily", "Schedule:Week:Comp
 def evaluate(
     schedule: IDFObject,
     dt: datetime,
-    document: IDFDocument | None = None,
+    document: AnyIDFDocument | None = None,
     day_type: DayTypeInput | None = None,
     fs: FileSystem | None = None,
     base_path: Path | str | None = None,
@@ -170,7 +179,7 @@ def evaluate(
 def _eval_document_schedule(
     schedule: IDFObject,
     dt: datetime,
-    document: IDFDocument,
+    document: AnyIDFDocument,
     day_type: DayType,
     holidays: set[date],
     custom_day_1: set[date],
@@ -194,7 +203,7 @@ def values(
     timestep: int = 1,
     start_date: tuple[int, int] = (1, 1),
     end_date: tuple[int, int] = (12, 31),
-    document: IDFDocument | None = None,
+    document: AnyIDFDocument | None = None,
     day_type: DayTypeInput | None = None,
     interpolation: InterpolationInput | None = None,
     fs: FileSystem | None = None,
@@ -202,28 +211,41 @@ def values(
 ) -> list[float]:
     """Generate schedule values for a date range.
 
+    Each value is the one EnergyPlus reports as ``Schedule Value`` for that timestep when it
+    simulates at ``timestep`` steps per hour, to the bit: see
+    [Interpolation][idfkit.schedules.types.Interpolation] for how a timestep's value is taken.
+
     Args:
         schedule: An IDF schedule object.
         year: Year for the date range.
-        timestep: Values per hour (1, 2, 4, 6, 12, or 60).
+        timestep: Values per hour: 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 or 60, the timesteps
+                  EnergyPlus runs.
         start_date: Start date as (month, day).
         end_date: End date as (month, day).
         document: Required for schedules that reference others.
         day_type: Override day type for all days.
                   Accepts "normal", "summer", "winter", "holiday", "customday1", "customday2".
-        interpolation: Interpolation mode for sub-hourly values.
-                       Accepts "no", "step", "average", "linear".
+        interpolation: Interpolation mode for day schedules and Schedule:File objects whose
+                       ``Interpolate to Timestep`` is blank. Accepts "no", "step", "average",
+                       "linear".
         fs: FileSystem for Schedule:File.
         base_path: Base directory for Schedule:File relative paths.
 
     Returns:
         List of values, one per timestep for the entire period.
 
+    Raises:
+        ValueError: If ``timestep`` does not divide the hour.
+
     Examples:
         >>> values(schedule, year=2024)  # Hourly values for full year
         >>> values(schedule, year=2024, timestep=4)  # 15-minute intervals
         >>> values(schedule, year=2024, day_type="summer")  # Summer design day
     """
+    if timestep <= 0 or 60 % timestep:
+        msg = f"timestep must divide the hour, as in EnergyPlus: got {timestep}"
+        raise ValueError(msg)
+
     # Get document from schedule if not provided
     if document is None:
         document = getattr(schedule, "_document", None)
@@ -252,8 +274,26 @@ def values(
     result: list[float] = []
     current = start
 
-    # Pre-compute for Schedule:File
+    # Schedule:Compact: parse once, find the day rule once per date and evaluate each rule's
+    # timesteps once, rather than doing all three at every timestep.
     schedule_type = schedule.obj_type
+    if schedule_type == "Schedule:Compact":
+        try:
+            return evaluate_compact_range(
+                schedule,
+                start.date(),
+                end.date(),
+                minutes_per_step,
+                day_type_enum,
+                holidays,
+                custom_day_1,
+                custom_day_2,
+            )
+        except ValueError as e:
+            msg = f"Error evaluating {schedule_type}: {e}"
+            raise MalformedScheduleError(msg) from e
+
+    # Pre-compute for Schedule:File
     file_cache: ScheduleFileCache | None = None
     if schedule_type == "Schedule:File":
         file_cache = ScheduleFileCache()
@@ -271,6 +311,7 @@ def values(
             fs,
             base_path,
             file_cache,
+            minutes_per_step,
         )
         result.append(value)
         current += timedelta(minutes=minutes_per_step)
@@ -281,7 +322,7 @@ def values(
 def _evaluate_with_interpolation(
     schedule: IDFObject,
     dt: datetime,
-    document: IDFDocument | None,
+    document: AnyIDFDocument | None,
     day_type: DayType,
     holidays: set[date],
     custom_day_1: set[date],
@@ -290,19 +331,31 @@ def _evaluate_with_interpolation(
     fs: FileSystem | None,
     base_path: Path | str | None,
     file_cache: ScheduleFileCache | None,
+    interval_minutes: float = 0.0,
 ) -> float:
-    """Evaluate with interpolation support."""
+    """Evaluate with interpolation support, averaging over ``interval_minutes`` where asked to."""
     schedule_type = schedule.obj_type
+
+    if schedule_type == "Schedule:Compact":
+        try:
+            return evaluate_compact(
+                schedule, dt, day_type, holidays, custom_day_1, custom_day_2, interval_minutes=interval_minutes
+            )
+        except ValueError as e:
+            msg = f"Error evaluating {schedule_type}: {e}"
+            raise MalformedScheduleError(msg) from e
 
     # Day schedules with native interpolation support
     if schedule_type == "Schedule:Day:Interval":
-        return evaluate_day_interval(schedule, dt, interpolation)
+        return evaluate_day_interval(schedule, dt, interpolation, interval_minutes)
     if schedule_type == "Schedule:Day:List":
-        return evaluate_day_list(schedule, dt, interpolation)
+        return evaluate_day_list(schedule, dt, interpolation, interval_minutes)
 
     # Schedule:File with interpolation
     if schedule_type == "Schedule:File":
-        return evaluate_schedule_file(schedule, dt, fs or LocalFileSystem(), base_path, file_cache, interpolation)
+        return evaluate_schedule_file(
+            schedule, dt, fs or LocalFileSystem(), base_path, file_cache, interpolation, interval_minutes
+        )
 
     # Week/Year schedules need document and pass interpolation through
     if schedule_type in _DOCUMENT_REQUIRED_TYPES:
@@ -310,7 +363,7 @@ def _evaluate_with_interpolation(
             msg = f"Document required for {schedule_type} evaluation"
             raise ScheduleReferenceError(msg)
         return _eval_document_with_interp(
-            schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation
+            schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation, interval_minutes
         )
 
     # For other types, use simple evaluation
@@ -320,24 +373,27 @@ def _evaluate_with_interpolation(
 def _eval_document_with_interp(
     schedule: IDFObject,
     dt: datetime,
-    document: IDFDocument,
+    document: AnyIDFDocument,
     day_type: DayType,
     holidays: set[date],
     custom_day_1: set[date],
     custom_day_2: set[date],
     interpolation: Interpolation,
+    interval_minutes: float = 0.0,
 ) -> float:
     """Evaluate document-dependent schedules with interpolation."""
     schedule_type = schedule.obj_type
     if schedule_type == "Schedule:Week:Daily":
         return evaluate_week_daily(
-            schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation
+            schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation, interval_minutes
         )
     if schedule_type == "Schedule:Week:Compact":
         return evaluate_week_compact(
-            schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation
+            schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation, interval_minutes
         )
     if schedule_type == "Schedule:Year":
-        return evaluate_year(schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation)
+        return evaluate_year(
+            schedule, dt, document, day_type, holidays, custom_day_1, custom_day_2, interpolation, interval_minutes
+        )
     msg = f"Not a document schedule: {schedule_type}"
     raise ValueError(msg)

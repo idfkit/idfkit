@@ -1,6 +1,6 @@
 # Parsing IDF and epJSON
 
-idfkit reads both EnergyPlus formats — classic `.idf` and `.epJSON` — through a single document model. Pick the loader that matches the file extension. Both return an `IDFDocument` with identical semantics afterwards.
+idfkit reads both EnergyPlus formats — classic `.idf` and `.epJSON` — through a single document model. Pick the loader that matches the file extension. Both return a document with identical semantics afterwards, typed as `AnyIDFDocument` unless you state its release (see Version handling).
 
 ## When to use
 
@@ -19,8 +19,9 @@ idfkit reads both EnergyPlus formats — classic `.idf` and `.epJSON` — throug
 
 | Symbol | Purpose |
 |---|---|
-| `load_idf(path, *, strict=True, strict_parsing=True, preserve_formatting=False)` | Parse a `.idf` file. |
-| `load_epjson(path, *, strict=True, preserve_formatting=False)` | Parse an `.epJSON` file. |
+| `load_idf(path, version=None, *, as_type=None, since=None, before=None, strict=True, strict_parsing=True, preserve_formatting=False, encoding=None)` | Parse a `.idf` file. Typed `AnyIDFDocument`, or for the release `as_type=` (or the range `since=`/`before=`) names, checked once the file is read. |
+| `load_epjson(path, version=None, *, as_type=None, since=None, before=None, strict=True, strict_parsing=True, preserve_formatting=False)` | Parse an `.epJSON` file, typed the same way. |
+| `load_idf_with_diagnostics(path, ...)` | `load_idf` that also returns the recoverable parse findings, as a `ParseResult`; takes the same `as_type=`, `since=`, `before=`. |
 | `parse_idf(path, ...)` | Lower-level callable used by `load_idf`. |
 | `parse_epjson(path, ...)` | Lower-level callable used by `load_epjson`. |
 | `get_idf_version(path)` | Read the version from an IDF file without parsing the rest. |
@@ -28,7 +29,7 @@ idfkit reads both EnergyPlus formats — classic `.idf` and `.epJSON` — throug
 
 ## Strict mode (the default)
 
-`strict=True` makes any attempt to access or set an unknown field name raise `InvalidFieldError`. This is what you want 99% of the time — it catches typos and version-mismatched field names at the call site. On a typed object (`doc["Zone"][...]`) pyright reports an undeclared field name before the code runs, for reading and for assigning.
+`strict=True` makes any attempt to access or set an unknown field name raise `InvalidFieldError`, and an assigned value the schema refuses (wrong type, unlisted choice, out of range) raise `ValidationFailedError`, as `add()` does. This is what you want 99% of the time — it catches typos and version-mismatched field names at the call site. On a typed object (`doc["Zone"][...]`) pyright reports an undeclared field name before the code runs, for reading and for assigning.
 
 ```python
 --8<-- "agent_references/snippets/parsing-idf-epjson.py:strict-mode"
@@ -44,11 +45,15 @@ zone.x_orign  # returns None at run time; pyright still reports the name
 
 ## Strict parsing (the default)
 
-`strict_parsing=True` makes the IDF tokenizer fail fast on malformed objects (missing semicolons, truncated lines, unbalanced quotes) by raising `IDFParseError`. Set `strict_parsing=False` if you need to load a noisy file and inspect the diagnostics:
+`strict_parsing=True` makes the IDF tokenizer fail fast on malformed objects (missing semicolons, truncated lines, unbalanced quotes) by raising `IDFParseError`. An object missing its `;` before the next object (`Zone, A, 0, 0, 0` then `Material, M;`) is loaded as read, with the next type inside a field, in either mode: a value across two lines is legal IDF. The load logs a warning, and `load_idf_with_diagnostics()` returns a `ParseError` diagnostic at the value's line, `missing ';' ... before 'Material'?`. Text in a numeric field (`Material,Brick,Rough,0.1O,...`, or `abc` in a Zone's `ceiling_height`) does not fail the load either: the value is kept as the `str` it reads, `validate_document()` reports it, and `load_idf_with_diagnostics(path)` returns it as an `InvalidField` diagnostic at the field's line and column, `Field 'thickness' expects a number, got '0.1O'`. Only fixed fields are checked: a value in an extensible group (a vertex coordinate) loads as read with no finding. `Autosize`/`Autocalculate` (any case) are not findings; a ParametricPreprocessor expression (`=$insDepth`) is one, as it is not a number until that preprocessor runs. A fatal error still raises with its position:
 
 ```python
 --8<-- "agent_references/snippets/parsing-idf-epjson.py:strict-parsing"
 ```
+
+An object type the schema does not have (`Zonee`) raises `IDFParseError` with the code `UnknownObjectType` from both `load_idf` and `load_epjson`; the epJSON message adds `Did you mean 'Zone'?`. With `strict_parsing=False`, `load_epjson` skips that type and logs a warning.
+
+An epJSON key that is not a field of its type (`{"Zone": {"Z1": {"ceiling_hieght": 3.0}}}`) raises `IDFParseError` too, code `InvalidField`, one diagnostic per key in the file: `Unknown field 'ceiling_hieght' for Zone. Did you mean 'ceiling_height'?`. EnergyPlus ignores such a key, so the value would be silently lost. A field an earlier EnergyPlus release had and this one removed (EnergyPlus's own example epJSON carries some) is kept and logged instead. With `strict_parsing=False`, every unknown key is kept and logged, and `validate_document` reports it as `W003`. A `name` key repeated inside a named object's body is dropped: the object's key is its name.
 
 ## Blank fields are unset
 
@@ -60,7 +65,9 @@ A blank IDF field (`, ,`) is an unset field. It is not stored in `obj.data`, it 
 
 ## Version handling
 
-Every document is tied to a specific EnergyPlus version. The parser reads the `Version` object and picks the matching bundled schema (8.9 through 26.2 — see `idfkit.ENERGYPLUS_VERSIONS`).
+Every document is tied to a specific EnergyPlus version. The parser reads the `Version` object and picks the matching bundled schema (8.9 through 26.2 — see `idfkit.ENERGYPLUS_VERSIONS`). A `Version,9.0;` inside a `!` comment is ignored, by `load_idf` and by `get_idf_version` alike.
+
+An IDF file is read as UTF-8 when its bytes are valid UTF-8, and as latin-1 otherwise; a UTF-8 byte-order mark is dropped. `load_idf(..., encoding="cp1252")` names the encoding instead. `save_idf` writes the model back in the encoding it was read in (see [writing-output.md](writing-output.md#encoding)).
 
 ```python
 --8<-- "agent_references/snippets/parsing-idf-epjson.py:version"
@@ -73,6 +80,16 @@ Override the version when the file is missing or wrong:
 ```
 
 If the file references a version idfkit doesn't bundle, you'll get `VersionNotFoundError`. To upgrade, see [version-migration.md](version-migration.md).
+
+The loader must match the file's content: `load_idf()` on an epJSON file, or `load_epjson()` on an IDF file, raises `FileFormatError` (an `IDFParseError` and a `ValueError`) naming the other loader. `version=` takes a tuple, `(24, 1, 0)`, here and in `new_document()`, `get_schema()` and `is_supported_version()`; a string such as `"24.1"` raises `TypeError`. Only `find_energyplus()` and `migrate()` also accept strings.
+
+A type checker cannot read the file, so a loaded document is typed as `AnyIDFDocument`: only the object types, fields and choices every supported release accepts type-check through it, whatever the file's release. To work with a release's own fields and choices, state the release when loading. The loader checks it once the file is read and raises `TypeError`, naming the file, if the file is another release; a malformed target (`since="27.1"`, or both `as_type=` and `since=`) is refused before the file is read:
+
+```python
+--8<-- "agent_references/snippets/parsing-idf-epjson.py:stated-release"
+```
+
+`as_type=` takes what `as_version` takes: a release's type from `idfkit.versioned` or a tuple of them, whose type argument states the strictness as for `new_document` (`as_type=IDFDocumentV9_4[Literal[False]]` loads a non-strict document); `since=` and `before=` take a release number, its type or a version tuple. The positional `version=` is different: it overrides the release the file is read as, and does not type the document. For a document already loaded, `as_version(doc, IDFDocumentV9_4)` does the same check; see "Typing a document for its EnergyPlus version" in [document-and-objects.md](document-and-objects.md).
 
 ## Lossless round-trips
 

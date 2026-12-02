@@ -9,6 +9,7 @@ from idfkit.geometry import Polygon3D, Vector3D, get_surface_coords, set_surface
 from idfkit.geometry_builders import (
     add_shading_block,
     bounding_box,
+    counter_clockwise_footprint,
     detect_horizontal_adjacencies,
     link_horizontal_surfaces,
     scale_building,
@@ -84,6 +85,77 @@ class TestSetDefaultConstructions:
         doc = new_document()
         count = set_default_constructions(doc)
         assert count == 0
+
+    def test_leaves_windows_unset_without_window_construction(self) -> None:
+        """An opaque construction on a window is fatal in EnergyPlus, so windows are not given one."""
+        doc = new_document()
+        create_block(doc, "B", footprint_rectangle(30.0, 20.0), floor_to_floor=3.5)
+        set_wwr(doc, 0.3)
+        count = set_default_constructions(doc, "Opaque")
+        assert count == 6
+        windows = list(doc["FenestrationSurface:Detailed"])
+        assert len(windows) == 4
+        assert all(not w.get("Construction Name") for w in windows)
+
+    def test_window_construction_for_glazed_fenestration(self) -> None:
+        doc = new_document()
+        create_block(doc, "B", footprint_rectangle(30.0, 20.0), floor_to_floor=3.5)
+        set_wwr(doc, 0.3)
+        count = set_default_constructions(doc, "Opaque", window_construction="Glazing")
+        assert count == 10
+        assert {w.construction_name for w in doc["FenestrationSurface:Detailed"]} == {"Glazing"}
+        assert {s.construction_name for s in doc["BuildingSurface:Detailed"]} == {"Opaque"}
+
+    def test_surface_type_constructions(self) -> None:
+        doc = new_document()
+        create_block(doc, "B", [(0, 0), (5, 0), (5, 5), (0, 5)], floor_to_floor=3, num_stories=2)
+        count = set_default_constructions(
+            doc,
+            "Wall",
+            roof_construction="Roof",
+            floor_construction="Floor",
+            ceiling_construction="Ceiling",
+        )
+        surfaces = list(doc["BuildingSurface:Detailed"])
+        assert count == len(surfaces)
+        by_type: dict[str, set[str]] = {}
+        for srf in surfaces:
+            by_type.setdefault(str(srf.surface_type).casefold(), set()).add(srf.construction_name)
+        assert by_type == {"wall": {"Wall"}, "roof": {"Roof"}, "floor": {"Floor"}, "ceiling": {"Ceiling"}}
+
+    def test_surface_type_constructions_fall_back(self) -> None:
+        """Only the given surface types change; the rest keep ``construction_name``."""
+        doc = new_document()
+        create_block(doc, "B", [(0, 0), (5, 0), (5, 5), (0, 5)], floor_to_floor=3)
+        count = set_default_constructions(doc, "Opaque", roof_construction="Roof")
+        assert count == 6
+        names = {str(s.surface_type).casefold(): s.construction_name for s in doc["BuildingSurface:Detailed"]}
+        assert names == {"wall": "Opaque", "floor": "Opaque", "roof": "Roof"}
+
+    def test_surface_type_matched_case_insensitively(self) -> None:
+        doc = new_document()
+        doc.add("BuildingSurface:Detailed", "Top", surface_type="ROOF", validate=False)
+        doc.add("BuildingSurface:Detailed", "Odd", validate=False)
+        count = set_default_constructions(doc, "Opaque", roof_construction="Roof")
+        assert count == 2
+        assert doc["BuildingSurface:Detailed"]["Top"].construction_name == "Roof"
+        assert doc["BuildingSurface:Detailed"]["Odd"].construction_name == "Opaque"
+
+    def test_door_gets_opaque_construction(self) -> None:
+        doc = new_document()
+        create_block(doc, "B", [(0, 0), (5, 0), (5, 5), (0, 5)], floor_to_floor=3)
+        doc.add(
+            "FenestrationSurface:Detailed",
+            "Door1",
+            surface_type="Door",
+            building_surface_name="B Wall 1",
+            validate=False,
+        )
+        count = set_default_constructions(doc, "Opaque", window_construction="Glazing")
+        assert count == 7
+        door = doc.getobject("FenestrationSurface:Detailed", "Door1")
+        assert door is not None
+        assert door.construction_name == "Opaque"
 
 
 # ---------------------------------------------------------------------------
@@ -705,3 +777,39 @@ class TestSvgScaledLayers:
         svg = generate_construction_svg(props)
         assert "ThickWall" in svg
         assert "<svg" in svg
+
+
+# ---------------------------------------------------------------------------
+# Footprint winding
+# ---------------------------------------------------------------------------
+
+
+class TestCounterClockwiseFootprint:
+    def test_counter_clockwise_is_returned_unchanged(self) -> None:
+        fp = [(0.0, 0.0), (3.0, 0.0), (3.0, 2.0), (0.0, 2.0)]
+        assert counter_clockwise_footprint(fp) == fp
+
+    def test_clockwise_is_reversed_keeping_the_first_vertex(self) -> None:
+        assert counter_clockwise_footprint([(0, 0), (0, 2), (3, 2), (3, 0)]) == [(0, 0), (3, 0), (3, 2), (0, 2)]
+
+    def test_too_few_vertices_raise(self) -> None:
+        with pytest.raises(ValueError, match="at least 3 vertices"):
+            counter_clockwise_footprint([(0, 0), (1, 1)])
+
+    def test_collinear_vertices_raise(self) -> None:
+        with pytest.raises(ValueError, match="zero area"):
+            counter_clockwise_footprint([(0, 0), (1, 1), (2, 2)])
+
+    def test_shading_block_from_clockwise_footprint_faces_outward(self) -> None:
+        doc = new_document()
+        objs = add_shading_block(doc, "Tree", [(0, 0), (0, 10), (10, 10), (10, 0)], height=5.0)
+        polys = [get_surface_coords(o) for o in objs]
+        assert all(p is not None for p in polys)
+        walls = [p for p in polys if p is not None and abs(p.tilt - 90) < 1e-6]
+        assert sorted(round(p.azimuth) for p in walls) == [0, 90, 180, 270]
+        for p in walls:
+            if all(v.x == 0 for v in p.vertices):
+                assert round(p.azimuth) == 270
+        top = polys[-1]
+        assert top is not None
+        assert abs(top.tilt) < 1e-6
