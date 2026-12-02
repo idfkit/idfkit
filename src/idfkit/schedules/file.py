@@ -6,15 +6,23 @@ Handles Schedule:File objects which read values from external CSV files.
 from __future__ import annotations
 
 import warnings
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+from idfkit._forksafe import ForkSafeLock
+from idfkit.schedules.time_utils import MINUTES_PER_DAY, step_minute_values, time_to_minutes, timestep_value
 from idfkit.schedules.types import Interpolation
 from idfkit.simulation.fs import FileSystem, LocalFileSystem
 
 if TYPE_CHECKING:
     from idfkit.objects import IDFObject
+
+__all__ = [
+    "ScheduleFileCache",
+    "evaluate_schedule_file",
+    "get_schedule_file_values",
+]
 
 # Column separator mapping
 _SEPARATORS = {
@@ -39,6 +47,36 @@ class ScheduleFileCache:
     def __init__(self) -> None:
         """Initialize an empty cache."""
         self._cache: dict[str, list[float]] = {}
+        # A read that began before a `clear`, or before an `invalidate` of its file, must not store
+        # what it read: the file may have been rewritten in between, and storing would undo the
+        # invalidation. `clear` bumps `_generation`; `invalidate` bumps its path's entry in
+        # `_path_generations`, so invalidating one file leaves reads of other files cacheable.
+        # The lock makes "check the generations, then store" one step against both.
+        self._generation = 0
+        self._path_generations: dict[str, int] = {}
+        self._lock = ForkSafeLock()
+
+    def __getstate__(self) -> dict[str, object]:
+        """Copy and pickle a consistent snapshot, taken under the lock, without the lock itself."""
+        with self._lock.lock:
+            return {
+                "_cache": dict(self._cache),
+                "_generation": self._generation,
+                "_path_generations": dict(self._path_generations),
+            }
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        """Restore a snapshot with a lock of its own; state pickled by idfkit 1.2.0 holds only ``_cache``."""
+        self._cache = cast("dict[str, list[float]]", state.get("_cache", {}))
+        self._generation = cast("int", state.get("_generation", 0))
+        self._path_generations = cast("dict[str, int]", state.get("_path_generations", {}))
+        self._lock = ForkSafeLock()
+
+    def __copy__(self) -> ScheduleFileCache:
+        """A copy is an independent cache holding the same entries, never an alias of this one's state."""
+        new = ScheduleFileCache.__new__(ScheduleFileCache)
+        new.__setstate__(self.__getstate__())
+        return new
 
     def get_values(
         self,
@@ -59,10 +97,19 @@ class ScheduleFileCache:
         file_path = self._resolve_path(obj, base_path)
         cache_key = self._make_cache_key(obj, file_path)
 
-        if cache_key not in self._cache:
-            self._cache[cache_key] = _read_schedule_file(obj, fs, file_path)
+        # Held in a local rather than read back from the dict: another thread may clear or
+        # invalidate between the store and the read, which would turn a hit into a KeyError.
+        values = self._cache.get(cache_key)
+        if values is None:
+            path_key = str(file_path)
+            generation = self._generation
+            path_generation = self._path_generations.get(path_key, 0)
+            values = _read_schedule_file(obj, fs, file_path)
+            with self._lock.lock:
+                if generation == self._generation and path_generation == self._path_generations.get(path_key, 0):
+                    self._cache[cache_key] = values
 
-        return self._cache[cache_key]
+        return values
 
     @staticmethod
     def _make_cache_key(obj: IDFObject, file_path: Path) -> str:
@@ -104,7 +151,11 @@ class ScheduleFileCache:
 
     def clear(self) -> None:
         """Clear the cache."""
-        self._cache.clear()
+        with self._lock.lock:
+            # A fresh dict swapped in by one store, not cleared in place, so a child forked mid-call
+            # sees the whole cache or none of it.
+            self._cache = {}
+            self._generation += 1
 
     def invalidate(self, path: str | Path) -> None:
         """Invalidate all cache entries whose key starts with *path*.
@@ -113,10 +164,14 @@ class ScheduleFileCache:
             path: File path to invalidate.  All entries for this file
                 (regardless of column / separator settings) are removed.
         """
-        prefix = str(path) + "|"
-        keys_to_remove = [k for k in self._cache if k.startswith(prefix)]
-        for k in keys_to_remove:
-            del self._cache[k]
+        path_key = str(path)
+        prefix = path_key + "|"
+        # Every store and removal holds the lock, so the dict cannot change under this iteration.
+        with self._lock.lock:
+            # Built aside and swapped in by one store, so a child forked mid-call never inherits a
+            # half-invalidated cache that nothing would finish invalidating.
+            self._cache = {k: v for k, v in self._cache.items() if not k.startswith(prefix)}
+            self._path_generations[path_key] = self._path_generations.get(path_key, 0) + 1
 
 
 # Global cache instance
@@ -179,23 +234,31 @@ def _read_schedule_file(
 
 
 def _get_interpolation_from_obj(obj: IDFObject, default: Interpolation) -> Interpolation:
-    """Get interpolation mode from Schedule:File object."""
+    """Get interpolation mode from Schedule:File object.
+
+    EnergyPlus reads ``Yes`` as ``Average``. It reads ``No`` as ``Linear``, which on a file's
+    stepped minutes reads the last minute of each timestep, as ``No`` does.
+    """
     interp_field = obj.get("Interpolate to Timestep")
     if not interp_field:
         return default
-    interp_str = str(interp_field).lower()
-    if interp_str in ("average", "linear", "yes"):
+    interp_str = str(interp_field).strip().lower()
+    if interp_str in ("average", "yes"):
         return Interpolation.AVERAGE
     return Interpolation.NO
 
 
-def _interpolate_value(values: list[float], index: int, fraction: float, interpolate: bool) -> float:
-    """Get value from list with optional interpolation."""
-    if index >= len(values):
-        return values[-1] if values else 0.0
-    if interpolate and index < len(values) - 1:
-        return values[index] + fraction * (values[index + 1] - values[index])
-    return values[index]
+def _file_day(d: date, rows: int, rows_per_day: int) -> int:
+    """The 0-based day of the file EnergyPlus reads for date ``d``.
+
+    EnergyPlus numbers schedule days on a leap-year calendar (Mar 1 is day 61 in every year). A
+    file with fewer than 366 days of rows has no Feb 29: EnergyPlus gives Feb 29 the Feb 28 row and
+    reads each later day one row-day earlier.
+    """
+    ordinal = (date(2024, d.month, d.day) - date(2024, 1, 1)).days + 1
+    if rows >= 366 * rows_per_day or ordinal <= 59:
+        return ordinal - 1
+    return 58 if ordinal == 60 else ordinal - 2
 
 
 def evaluate_schedule_file(
@@ -205,16 +268,24 @@ def evaluate_schedule_file(
     base_path: Path | str | None = None,
     cache: ScheduleFileCache | None = None,
     interpolation: Interpolation = Interpolation.NO,
+    interval_minutes: float = 0.0,
 ) -> float:
     """Evaluate a Schedule:File at a specific datetime.
 
+    Values are the doubles EnergyPlus reports. A file with 60 minutes per item gives each hour's row
+    to every timestep of the hour, as EnergyPlus does whatever ``Interpolate to Timestep`` says. A
+    sub-hourly file is spread over the day's minutes: ``Yes`` averages them over the timestep, ``No``
+    takes the timestep's last minute.
+
     Args:
         obj: The Schedule:File object.
-        dt: Datetime to evaluate.
+        dt: Datetime to evaluate, the start of the timestep.
         fs: FileSystem for reading the CSV (default: LocalFileSystem).
         base_path: Base directory for resolving relative paths.
         cache: Cache instance (default: global cache).
-        interpolation: Interpolation mode (overridden by object's setting if present).
+        interpolation: Interpolation mode, used when the object's ``Interpolate to Timestep`` is blank.
+        interval_minutes: Length of the timestep starting at ``dt``. 0 (the default) gives the value
+            of the minute containing ``dt``.
 
     Returns:
         The schedule value at the given time.
@@ -230,17 +301,19 @@ def evaluate_schedule_file(
     if not values:
         return 0.0
 
-    # Calculate position in the year
-    year_start = datetime(dt.year, 1, 1)
-    minutes_elapsed = (dt - year_start).total_seconds() / 60
-    index = int(minutes_elapsed / minutes_per_item)
+    rows_per_day = MINUTES_PER_DAY // minutes_per_item
+    first = _file_day(dt.date(), len(values), rows_per_day) * rows_per_day
+    if first >= len(values):
+        return values[-1]
+    day = tuple(values[first : first + rows_per_day])
+    minute = min(int(time_to_minutes(dt.time())), MINUTES_PER_DAY - 1)
 
-    # Calculate fractional position within interval
-    interval_start = index * minutes_per_item
-    fraction = (minutes_elapsed - interval_start) / minutes_per_item
-    interpolate = interpolation in (Interpolation.AVERAGE, Interpolation.LINEAR)
-
-    return _interpolate_value(values, index, fraction, interpolate)
+    if minutes_per_item >= 60:
+        return day[min(minute // minutes_per_item, len(day) - 1)]
+    minutes = step_minute_values(day, minutes_per_item)
+    if interval_minutes > 0:
+        return timestep_value(minutes, minute, int(interval_minutes), interpolation)
+    return minutes[minute]
 
 
 def get_schedule_file_values(

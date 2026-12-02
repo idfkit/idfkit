@@ -16,9 +16,11 @@ from conftest import (
     REFUSAL_R2,
     InMemoryAsyncFileSystem,
     InMemoryFileSystem,
+    design_day_model,
     ground_heat_model,
     refusal_r3,
     refusal_r4,
+    runnable_model,
 )
 
 from idfkit import LATEST_VERSION, new_document
@@ -97,7 +99,7 @@ class TestAsyncSimulate:
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
     async def test_success(self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_exec.return_value = _make_mock_process(returncode=0)
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(model, weather_file, energyplus=mock_config)
         assert result.success
         assert result.exit_code == 0
@@ -107,7 +109,7 @@ class TestAsyncSimulate:
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
     async def test_failure(self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_exec.return_value = _make_mock_process(returncode=1, stderr=b"error occurred")
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(model, weather_file, energyplus=mock_config)
         assert not result.success
         assert result.exit_code == 1
@@ -118,16 +120,71 @@ class TestAsyncSimulate:
         proc = _make_mock_process()
         proc.communicate = AsyncMock(side_effect=asyncio.TimeoutError)
         mock_exec.return_value = proc
-        model = new_document()
+        model = runnable_model()
 
         with pytest.raises(SimulationError, match="timed out"):
             await async_simulate(model, weather_file, energyplus=mock_config, timeout=10)
 
         proc.kill.assert_called_once()
+        # The temporary run directory idfkit created is deleted, since no result can own it.
+        assert not Path(mock_exec.call_args.kwargs["cwd"]).exists()
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_timeout_keeps_caller_output_dir(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        proc = _make_mock_process()
+        proc.communicate = AsyncMock(side_effect=asyncio.TimeoutError)
+        mock_exec.return_value = proc
+        out = tmp_path / "out"
+        with pytest.raises(SimulationError, match="timed out"):
+            await async_simulate(runnable_model(), weather_file, energyplus=mock_config, timeout=10, output_dir=out)
+        assert (out / "model.idf").exists()
+
+    @pytest.mark.asyncio
+    async def test_no_environment_refused_before_discovery(self, weather_file: Path) -> None:
+        """Without annual or design_day, a model with nothing to run is refused before EnergyPlus is found."""
+        with (
+            patch("idfkit.simulation._common.find_energyplus") as mock_find,
+            pytest.raises(SimulationError, match="nothing to simulate: it has no RunPeriod"),
+        ):
+            await async_simulate(new_document(), weather_file)
+        mock_find.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [None, "model.idf"])
+    async def test_non_document_raises_type_error(self, model: object, weather_file: Path) -> None:
+        with (
+            patch("idfkit.simulation._common.find_energyplus") as mock_find,
+            pytest.raises(TypeError, match=r"async_simulate\(model, \.\.\.\): model must be an IDFDocument, got"),
+        ):
+            await async_simulate(model, weather_file)  # pyright: ignore[reportArgumentType]
+        mock_find.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_annual_without_run_period_refused(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        """EnergyPlus would simulate nothing and report success, so the run is refused up front."""
+        with pytest.raises(SimulationError, match="annual=True, but the model has no RunPeriod"):
+            await async_simulate(new_document(), weather_file, annual=True, energyplus=mock_config)
+        mock_exec.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_design_day_without_design_days_refused(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        """EnergyPlus would blame the weather data input, so the run is refused up front."""
+        with pytest.raises(SimulationError, match="design_day=True, but the model has no SizingPeriod:DesignDay"):
+            await async_simulate(runnable_model(), weather_file, design_day=True, energyplus=mock_config)
+        mock_exec.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_missing_weather(self, mock_config: EnergyPlusConfig) -> None:
-        model = new_document()
+        model = runnable_model()
         with pytest.raises(SimulationError, match="Weather file not found"):
             await async_simulate(model, "/nonexistent/weather.epw", energyplus=mock_config)
 
@@ -137,7 +194,7 @@ class TestAsyncSimulate:
         self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_exec.return_value = _make_mock_process()
-        model = new_document()
+        model = runnable_model()
         assert "Output:SQLite" not in model
         await async_simulate(model, weather_file, energyplus=mock_config)
         assert "Output:SQLite" not in model
@@ -145,7 +202,7 @@ class TestAsyncSimulate:
     @pytest.mark.asyncio
     async def test_fs_requires_output_dir(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         fs = InMemoryFileSystem()
-        model = new_document()
+        model = runnable_model()
         with pytest.raises(ValueError, match="output_dir is required"):
             await async_simulate(model, weather_file, energyplus=mock_config, fs=fs)
 
@@ -156,7 +213,7 @@ class TestAsyncSimulate:
     ) -> None:
         mock_exec.return_value = _make_mock_process()
         fs = InMemoryFileSystem()
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(
             model,
             weather_file,
@@ -172,11 +229,40 @@ class TestAsyncSimulate:
 
     @pytest.mark.asyncio
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_fs_run_skips_weather_and_deletes_local_dir(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        """The input weather file is not uploaded, and the local run directory is gone afterwards."""
+        mock_exec.return_value = _make_mock_process()
+        fs = InMemoryFileSystem()
+        await async_simulate(runnable_model(), weather_file, energyplus=mock_config, output_dir="remote/output", fs=fs)
+        local_dir = Path(mock_exec.call_args.kwargs["cwd"])
+        assert not local_dir.exists()
+        assert f"remote/output/{weather_file.name}" not in fs._files
+        assert "remote/output/model.idf" in fs._files
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_fs_run_deletes_local_dir_on_timeout(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        proc = _make_mock_process()
+        proc.communicate = AsyncMock(side_effect=asyncio.TimeoutError)
+        mock_exec.return_value = proc
+        fs = InMemoryFileSystem()
+        with pytest.raises(SimulationError, match="timed out"):
+            await async_simulate(
+                runnable_model(), weather_file, energyplus=mock_config, timeout=10, output_dir="remote/output", fs=fs
+            )
+        assert not Path(mock_exec.call_args.kwargs["cwd"]).exists()
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
     async def test_stdout_stderr_captured(
         self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_exec.return_value = _make_mock_process(returncode=0, stdout=b"simulation output", stderr=b"some warnings")
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(model, weather_file, energyplus=mock_config)
         assert result.stdout == "simulation output"
         assert result.stderr == "some warnings"
@@ -187,7 +273,7 @@ class TestAsyncSimulate:
         self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_exec.return_value = _make_mock_process()
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(model, weather_file, energyplus=mock_config)
         assert result.runtime_seconds >= 0
 
@@ -209,7 +295,7 @@ class TestAsyncSimulateBatch:
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
     async def test_single_job(self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_exec.return_value = _make_mock_process()
-        model = new_document()
+        model = runnable_model()
         job = SimulationJob(model=model, weather=weather_file, label="single")
         result = await async_simulate_batch([job], energyplus=mock_config)
         assert len(result) == 1
@@ -217,10 +303,17 @@ class TestAsyncSimulateBatch:
         assert result.all_succeeded
 
     @pytest.mark.asyncio
+    async def test_auto_migrate_is_forwarded(self, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
+        with patch("idfkit.simulation.async_batch.async_simulate", side_effect=RuntimeError("stop")) as mock_sim:
+            job = SimulationJob(model=runnable_model(), weather=weather_file, auto_migrate=True)
+            await async_simulate_batch([job], energyplus=mock_config)
+        assert mock_sim.call_args.kwargs["auto_migrate"] is True
+
+    @pytest.mark.asyncio
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
     async def test_multiple_jobs(self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path) -> None:
         mock_exec.return_value = _make_mock_process()
-        jobs = [SimulationJob(model=new_document(), weather=weather_file, label=f"job-{i}") for i in range(3)]
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, label=f"job-{i}") for i in range(3)]
         result = await async_simulate_batch(jobs, energyplus=mock_config)
         assert len(result) == 3
         assert result.all_succeeded
@@ -239,7 +332,7 @@ class TestAsyncSimulateBatch:
             return _make_mock_process(stdout=f"run-{call_count}".encode())
 
         mock_exec.side_effect = make_proc
-        jobs = [SimulationJob(model=new_document(), weather=weather_file, label=f"job-{i}") for i in range(3)]
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, label=f"job-{i}") for i in range(3)]
         result = await async_simulate_batch(jobs, energyplus=mock_config, max_concurrent=1)
         assert result[0].stdout == "run-1"
         assert result[1].stdout == "run-2"
@@ -260,7 +353,7 @@ class TestAsyncSimulateBatch:
             return _make_mock_process()
 
         mock_exec.side_effect = make_proc
-        jobs = [SimulationJob(model=new_document(), weather=weather_file, label=f"job-{i}") for i in range(3)]
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, label=f"job-{i}") for i in range(3)]
         result = await async_simulate_batch(jobs, energyplus=mock_config, max_concurrent=1)
         assert len(result) == 3
         assert not result.all_succeeded
@@ -269,11 +362,72 @@ class TestAsyncSimulateBatch:
 
     @pytest.mark.asyncio
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_fail_fast_cancels_queued_jobs(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        returncodes = iter([0, 1, 0, 0])
+
+        async def make_proc(*_args: object, **_kwargs: object) -> MagicMock:
+            return _make_mock_process(returncode=next(returncodes))
+
+        mock_exec.side_effect = make_proc
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, label=f"job-{i}") for i in range(4)]
+        result = await async_simulate_batch(jobs, energyplus=mock_config, max_concurrent=1, fail_fast=True)
+        assert mock_exec.call_count == 2
+        assert len(result) == 4
+        assert result[0].success
+        assert result.failed == (result[1],)
+        assert result.cancelled == (result[2], result[3])
+        assert not result[1].cancelled
+        assert result[2].refusal == "never started: job 'job-1' failed and fail_fast=True stopped the batch"
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_fail_fast_without_a_failure_runs_every_job(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        mock_exec.return_value = _make_mock_process()
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file) for _ in range(3)]
+        result = await async_simulate_batch(jobs, energyplus=mock_config, max_concurrent=1, fail_fast=True)
+        assert result.all_succeeded
+        assert result.cancelled == ()
+
+    @pytest.mark.asyncio
+    async def test_fail_fast_when_a_job_is_refused_before_it_suspends(self, mock_config: EnergyPlusConfig) -> None:
+        # weather=None on a non-design-day job is refused synchronously, before any task suspends,
+        # so the sibling tasks have not started when fail_fast stops the batch.
+        jobs = [SimulationJob(model=new_document(), weather=None, label=f"job-{i}") for i in range(3)]
+        result = await async_simulate_batch(jobs, energyplus=mock_config, fail_fast=True)
+        assert len(result) == 3
+        assert result.failed == (result[0],)
+        assert result.cancelled == (result[1], result[2])
+
+    @pytest.mark.asyncio
+    async def test_fail_fast_does_not_swallow_the_callers_cancellation(
+        self, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        started = asyncio.Event()
+
+        async def hang(*_args: object, **_kwargs: object) -> object:
+            started.set()
+            await asyncio.sleep(60)
+            raise AssertionError
+
+        with patch("idfkit.simulation.async_batch.async_simulate", side_effect=hang):
+            jobs = [SimulationJob(model=runnable_model(), weather=weather_file) for _ in range(2)]
+            task = asyncio.create_task(async_simulate_batch(jobs, energyplus=mock_config, fail_fast=True))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
     async def test_total_runtime_populated(
         self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_exec.return_value = _make_mock_process()
-        job = SimulationJob(model=new_document(), weather=weather_file)
+        job = SimulationJob(model=runnable_model(), weather=weather_file)
         result = await async_simulate_batch([job], energyplus=mock_config)
         assert result.total_runtime_seconds >= 0
 
@@ -285,13 +439,74 @@ class TestAsyncSimulateBatch:
         temp_root = tmp_path / "tmp"
         temp_root.mkdir()
         monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
-        jobs = [SimulationJob(model=new_document(), annual=True, label=f"annual-{i}") for i in range(3)]
+        jobs = [SimulationJob(model=runnable_model(), annual=True, label=f"annual-{i}") for i in range(3)]
         result = await async_simulate_batch(jobs, energyplus=mock_config)
         assert not any(r.success for r in result)
         assert list(temp_root.iterdir()) == []
         assert all(r.run_dir == REFUSED_RUN_DIR for r in result)
         assert not REFUSED_RUN_DIR.exists()
-        assert (await result[0].async_errors()).fatal_count == 0
+        report = await result[0].async_errors()
+        assert [m.message for m in report.fatal] == [f"refused: {result[0].refusal}"]
+
+    @pytest.mark.asyncio
+    async def test_timeout_after_energyplus_ran_reads_its_err(
+        self, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        """A job that timed out after EnergyPlus wrote its .err is a failed run, not a refusal."""
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        async def run_then_time_out(**_: object) -> None:
+            (out_dir / "eplusout.err").write_text("   ** Severe  ** from this run\n")
+            msg = "Simulation timed out after 5 seconds"
+            raise SimulationError(msg)
+
+        with patch("idfkit.simulation.async_batch.async_simulate", side_effect=run_then_time_out):
+            jobs = [SimulationJob(model=runnable_model(), weather=weather_file, output_dir=str(out_dir))]
+            r = (await async_simulate_batch(jobs, energyplus=mock_config))[0]
+        assert r.refusal is None
+        report = await r.async_errors()
+        assert report.severe_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("style", ["L", "D"])
+    async def test_timeout_after_energyplus_ran_reads_its_suffix_style_outputs(
+        self, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path, style: str
+    ) -> None:
+        """A timed-out job reads the files its output_suffix names, not another style's left beside them."""
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        # An earlier run with the default "C" style left these.
+        (out_dir / "eplus.err").write_text("   ** Severe  ** stale from an earlier run\n")
+        (out_dir / "eplusTable.htm").write_text("<html>stale</html>")
+        err_name = {"L": "eplusout.err", "D": "eplus.err"}[style]
+        table_name = {"L": "eplustbl.htm", "D": "eplus-table.htm"}[style]
+
+        async def run_then_time_out(**_: object) -> None:
+            (out_dir / err_name).write_text("   ** Severe  ** from this run\n   ** Severe  ** and another\n")
+            (out_dir / table_name).write_text("<html>this run</html>")
+            msg = "Simulation timed out after 5 seconds"
+            raise SimulationError(msg)
+
+        with patch("idfkit.simulation.async_batch.async_simulate", side_effect=run_then_time_out):
+            job = SimulationJob(
+                model=runnable_model(), weather=weather_file, output_dir=str(out_dir), output_suffix=style
+            )
+            r = (await async_simulate_batch([job], energyplus=mock_config))[0]
+        assert r.refusal is None
+        report = await r.async_errors()
+        assert report.severe_count == 2
+        assert r.html_path == out_dir / table_name
+
+    @pytest.mark.asyncio
+    async def test_fs_without_output_dir_raises_up_front(self, mock_config: EnergyPlusConfig) -> None:
+        """fs= with a job lacking output_dir is refused before any job runs."""
+        jobs = [SimulationJob(model=runnable_model(), design_day=True)]
+        with pytest.raises(ValueError, match=r"output_dir is required.*missing on: #0"):
+            await async_simulate_batch(jobs, energyplus=mock_config, fs=InMemoryFileSystem())
+        with pytest.raises(ValueError, match=r"output_dir is required"):
+            async for _ in async_simulate_batch_stream(jobs, energyplus=mock_config, fs=InMemoryFileSystem()):
+                pass
 
     @pytest.mark.asyncio
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
@@ -300,7 +515,7 @@ class TestAsyncSimulateBatch:
     ) -> None:
         mock_exec.return_value = _make_mock_process()
         cache = SimulationCache(cache_dir=tmp_path / "cache")
-        model = new_document()
+        model = runnable_model()
         job = SimulationJob(model=model, weather=weather_file, label="cached")
 
         # First run — miss, then store
@@ -312,6 +527,27 @@ class TestAsyncSimulateBatch:
         result2 = await async_simulate_batch([job], energyplus=mock_config, cache=cache)
         assert result2[0].success
         assert mock_exec.call_count == 1  # no additional call
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_cache_hit_is_copied_into_output_dir(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_exec.return_value = _make_mock_process()
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+
+        first = await async_simulate(
+            model, weather_file, energyplus=mock_config, output_dir=tmp_path / "a", cache=cache
+        )
+        second = await async_simulate(
+            model, weather_file, energyplus=mock_config, output_dir=tmp_path / "b", cache=cache
+        )
+        assert mock_exec.call_count == 1
+        assert not first.cached
+        assert second.cached
+        assert second.run_dir == (tmp_path / "b").resolve()
+        assert {p.name for p in second.run_dir.iterdir()} == {p.name for p in first.run_dir.iterdir()}
 
 
 class TestAsyncSimulateCacheCoversExternalFiles:
@@ -327,7 +563,7 @@ class TestAsyncSimulateCacheCoversExternalFiles:
         run_dir = tmp_path / "run"
         run_dir.mkdir()
         csv = run_dir / "hourly.csv"
-        model = new_document()
+        model = runnable_model()
         model.add("Schedule:File", "Staged", file_name="hourly.csv", column_number=1, validate=False)
 
         async def run() -> None:
@@ -348,7 +584,7 @@ class TestAsyncSimulateCacheCoversExternalFiles:
     ) -> None:
         mock_exec.return_value = _make_mock_process()
         cache = SimulationCache(cache_dir=tmp_path / "cache")
-        model = new_document()
+        model = runnable_model()
         model.add("ExternalInterface", "", name_of_external_interface="PtolemyServer", validate=False)
         job = SimulationJob(model=model, weather=weather_file)
 
@@ -377,7 +613,7 @@ class TestAsyncSimulateBatchStream:
         self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_exec.return_value = _make_mock_process()
-        jobs = [SimulationJob(model=new_document(), weather=weather_file, label=f"job-{i}") for i in range(3)]
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, label=f"job-{i}") for i in range(3)]
         events: list[SimulationEvent] = []
         async for event in async_simulate_batch_stream(jobs, energyplus=mock_config):
             events.append(event)
@@ -397,7 +633,7 @@ class TestAsyncSimulateBatchStream:
         self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_exec.return_value = _make_mock_process()
-        job = SimulationJob(model=new_document(), weather=weather_file, label="test-stream")
+        job = SimulationJob(model=runnable_model(), weather=weather_file, label="test-stream")
         events: list[SimulationEvent] = []
         async for event in async_simulate_batch_stream([job], energyplus=mock_config):
             events.append(event)
@@ -408,6 +644,44 @@ class TestAsyncSimulateBatchStream:
         assert events[0].index == 0
         assert events[0].completed == 1
         assert events[0].total == 1
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_fail_fast_yields_an_event_per_job(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        returncodes = iter([1, 0, 0])
+
+        async def make_proc(*_args: object, **_kwargs: object) -> MagicMock:
+            return _make_mock_process(returncode=next(returncodes))
+
+        mock_exec.side_effect = make_proc
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, label=f"job-{i}") for i in range(3)]
+        events = [
+            event
+            async for event in async_simulate_batch_stream(
+                jobs, energyplus=mock_config, max_concurrent=1, fail_fast=True
+            )
+        ]
+        assert mock_exec.call_count == 1
+        assert [(e.index, e.completed, e.result.cancelled) for e in events] == [
+            (0, 1, False),
+            (1, 2, True),
+            (2, 3, True),
+        ]
+        assert not events[0].result.success
+
+    @pytest.mark.asyncio
+    async def test_fail_fast_stream_when_a_job_is_refused_before_it_suspends(
+        self, mock_config: EnergyPlusConfig
+    ) -> None:
+        jobs = [SimulationJob(model=new_document(), weather=None, label=f"job-{i}") for i in range(3)]
+
+        async def collect() -> list[SimulationEvent]:
+            return [ev async for ev in async_simulate_batch_stream(jobs, energyplus=mock_config, fail_fast=True)]
+
+        events = await asyncio.wait_for(collect(), timeout=10)
+        assert [(e.index, e.result.cancelled) for e in events] == [(0, False), (1, True), (2, True)]
 
     @pytest.mark.asyncio
     @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
@@ -433,7 +707,7 @@ class TestAsyncSimulateBatchStream:
             return proc
 
         mock_exec.side_effect = slow_proc
-        jobs = [SimulationJob(model=new_document(), weather=weather_file, label=f"job-{i}") for i in range(5)]
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, label=f"job-{i}") for i in range(5)]
 
         events: list[SimulationEvent] = []
         async for event in async_simulate_batch_stream(jobs, energyplus=mock_config, max_concurrent=1):
@@ -484,7 +758,7 @@ class TestAsyncFileSystem:
         """async_simulate with an AsyncFileSystem should upload without blocking."""
         mock_exec.return_value = _make_mock_process()
         fs = InMemoryAsyncFileSystem()
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(
             model,
             weather_file,
@@ -507,7 +781,7 @@ class TestAsyncFileSystem:
         """async_simulate with a sync FileSystem should wrap upload in to_thread."""
         mock_exec.return_value = _make_mock_process()
         fs = InMemoryFileSystem()
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(
             model,
             weather_file,
@@ -530,7 +804,7 @@ class TestAsyncFileSystem:
         """SimulationResult from async fs should support async_errors() etc."""
         mock_exec.return_value = _make_mock_process()
         fs = InMemoryAsyncFileSystem()
-        model = new_document()
+        model = runnable_model()
         result = await async_simulate(
             model,
             weather_file,
@@ -551,8 +825,8 @@ class TestAsyncFileSystem:
         mock_exec.return_value = _make_mock_process()
         fs = InMemoryAsyncFileSystem()
         jobs = [
-            SimulationJob(model=new_document(), weather=weather_file, label="job-0", output_dir="batch/run-0"),
-            SimulationJob(model=new_document(), weather=weather_file, label="job-1", output_dir="batch/run-1"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="job-0", output_dir="batch/run-0"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="job-1", output_dir="batch/run-1"),
         ]
         result = await async_simulate_batch(jobs, energyplus=mock_config, fs=fs)
         assert len(result) == 2
@@ -642,7 +916,6 @@ class TestAsyncFileSystem:
             async_fs=fs,
         )
         variables = await result.async_variables()
-        assert variables is not None
         assert len(variables.variables) == 1
 
     @pytest.mark.asyncio
@@ -828,7 +1101,7 @@ class TestAsyncRunnerHelpers:
 
         with patch("idfkit.simulation.async_runner.resolve_on_progress", return_value=(None, _cleanup)):
             mock_exec.side_effect = OSError("won't be reached anyway")
-            model = new_document()
+            model = runnable_model()
             with pytest.raises(SimulationError):
                 await async_simulate(model, "/nonexistent/weather.epw", energyplus=mock_config)
 
@@ -841,6 +1114,7 @@ class TestAsyncRunnerHelpers:
     ) -> None:
         """Lines that don't parse to a progress event are collected but don't invoke callback."""
         from idfkit.simulation.async_runner import _run_with_progress  # pyright: ignore[reportPrivateUsage]
+        from idfkit.simulation.progress import ProgressParser
 
         proc = MagicMock()
         # "EnergyPlus starting..." is not a recognised progress line — parser returns None
@@ -864,7 +1138,7 @@ class TestAsyncRunnerHelpers:
         def sync_cb(event: object) -> None:
             events.append(event)
 
-        _stdout, _stderr, rc = await _run_with_progress(["ep"], tmp_path, 60.0, sync_cb)
+        _stdout, _stderr, rc = await _run_with_progress(["ep"], tmp_path, 60.0, sync_cb, ProgressParser())
         assert rc == 0
         # The non-progress line is captured in stdout but doesn't generate an event
         assert len(events) == 0
@@ -913,8 +1187,8 @@ class TestAsyncBatchProgressCallback:
             events.append(event)
 
         jobs = [
-            SimulationJob(model=new_document(), weather=weather_file, label="job-0"),
-            SimulationJob(model=new_document(), weather=weather_file, label="job-1"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="job-0"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="job-1"),
         ]
         await async_simulate_batch(jobs, energyplus=mock_config, on_progress=async_cb)
 
@@ -944,7 +1218,7 @@ class TestAsyncBatchProgressCallback:
         mock_exec.return_value = _make_mock_process()
 
         with patch("idfkit.simulation.async_batch.resolve_on_progress", return_value=(None, _cleanup)):
-            jobs = [SimulationJob(model=new_document(), weather=weather_file)]
+            jobs = [SimulationJob(model=runnable_model(), weather=weather_file)]
             await async_simulate_batch(jobs, energyplus=mock_config)
 
         assert cleanup_called
@@ -954,7 +1228,7 @@ class TestAsyncBatchProgressCallback:
         """async_simulate_batch_stream rejects on_progress='tqdm'."""
         from idfkit.simulation.async_batch import async_simulate_batch_stream
 
-        jobs = [SimulationJob(model=new_document(), weather="/fake.epw")]
+        jobs = [SimulationJob(model=runnable_model(), weather="/fake.epw")]
         with pytest.raises(ValueError, match="not supported for batch"):
             async for _ in async_simulate_batch_stream(jobs, on_progress="tqdm"):  # type: ignore[arg-type]
                 pass
@@ -976,7 +1250,7 @@ class TestAsyncBatchProgressCallback:
         mock_exec.return_value = _make_mock_process()
 
         with patch("idfkit.simulation.async_batch.resolve_on_progress", return_value=(None, _cleanup)):
-            jobs = [SimulationJob(model=new_document(), weather=weather_file)]
+            jobs = [SimulationJob(model=runnable_model(), weather=weather_file)]
             async for _ in async_simulate_batch_stream(jobs, energyplus=mock_config):
                 pass
 
@@ -993,7 +1267,7 @@ class TestAsyncBatchProgressCallback:
         mock_exec.side_effect = OSError("boom")
         out_dir = tmp_path / "out"
         out_dir.mkdir()
-        jobs = [SimulationJob(model=new_document(), weather=weather_file, output_dir=str(out_dir))]
+        jobs = [SimulationJob(model=runnable_model(), weather=weather_file, output_dir=str(out_dir))]
         result = await async_simulate_batch(jobs, energyplus=mock_config)
         assert not result[0].success
         assert result[0].run_dir == out_dir
@@ -1033,8 +1307,8 @@ class TestAsyncBatchProgressCallback:
             events.append(event)
 
         jobs = [
-            SimulationJob(model=new_document(), weather=weather_file, label="sync-0"),
-            SimulationJob(model=new_document(), weather=weather_file, label="sync-1"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="sync-0"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="sync-1"),
         ]
         await async_simulate_batch(jobs, energyplus=mock_config, on_progress=sync_cb)
         progress_events = [e for e in events if isinstance(e, SimulationProgress)]
@@ -1062,7 +1336,7 @@ class TestAsyncSimulateWithoutWeather:
     ) -> None:
         mock_exec.return_value = _make_mock_process()
         result = await async_simulate(
-            new_document(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run"
+            design_day_model(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run"
         )
         cmd = mock_exec.call_args[0]
         assert "-D" in cmd
@@ -1075,7 +1349,7 @@ class TestAsyncSimulateWithoutWeather:
     async def test_positional_none(self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, tmp_path: Path) -> None:
         mock_exec.return_value = _make_mock_process()
         result = await async_simulate(
-            new_document(), None, design_day=True, energyplus=mock_config, output_dir=tmp_path / "run"
+            design_day_model(), None, design_day=True, energyplus=mock_config, output_dir=tmp_path / "run"
         )
         cmd = mock_exec.call_args[0]
         assert "-D" in cmd
@@ -1093,7 +1367,9 @@ class TestAsyncSimulateWithoutWeather:
     ) -> None:
         mock_exec.return_value = _make_mock_process()
         with caplog.at_level(logging.DEBUG, logger="idfkit.simulation"):
-            await async_simulate(new_document(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run")
+            await async_simulate(
+                design_day_model(), design_day=True, energyplus=mock_config, output_dir=tmp_path / "run"
+            )
         messages = [record.getMessage() for record in caplog.records]
         assert "Starting async simulation without a weather file" in messages
         assert not any("in.epw" in m for m in messages)
@@ -1106,8 +1382,8 @@ class TestAsyncBatchWithoutWeather:
     @staticmethod
     def _jobs(weather_file: Path) -> list[SimulationJob]:
         return [
-            SimulationJob(model=new_document(), weather=weather_file, label="with-weather"),
-            SimulationJob(model=new_document(), design_day=True, label="design-day"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="with-weather"),
+            SimulationJob(model=design_day_model(), design_day=True, label="design-day"),
         ]
 
     @pytest.mark.asyncio
@@ -1137,7 +1413,7 @@ class TestAsyncBatchWithoutWeather:
         self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
     ) -> None:
         mock_exec.return_value = _make_mock_process()
-        jobs = [*self._jobs(weather_file), SimulationJob(model=new_document(), annual=True, label="annual")]
+        jobs = [*self._jobs(weather_file), SimulationJob(model=runnable_model(), annual=True, label="annual")]
         result = await async_simulate_batch(jobs, energyplus=mock_config)
         assert result[0].success
         assert result[1].success
@@ -1153,7 +1429,7 @@ class TestAsyncFileSystemWithoutWeather:
         mock_exec.return_value = _make_mock_process()
         fs = InMemoryAsyncFileSystem()
         result = await async_simulate(
-            new_document(),
+            design_day_model(),
             design_day=True,
             energyplus=mock_config,
             output_dir="remote/output",
@@ -1172,7 +1448,7 @@ class TestAsyncWeatherAdmission:
         # Not ``or``: an IDFDocument with no objects is falsy.
         model = kwargs.pop("model", None)
         if model is None:
-            model = new_document()
+            model = runnable_model()
         with (
             patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec") as mock_exec,
             patch("idfkit.simulation.expand.run_preprocessing") as mock_preprocess,
@@ -1239,7 +1515,7 @@ class TestAsyncWeatherAdmission:
             patch("idfkit.simulation._common.find_energyplus") as mock_find,
             pytest.raises(SimulationError, match=re.escape(REFUSAL_R2)),
         ):
-            await async_simulate(new_document(), annual=True)  # pyright: ignore[reportCallIssue]
+            await async_simulate(runnable_model(), annual=True)  # pyright: ignore[reportCallIssue]
         mock_find.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1272,3 +1548,97 @@ class TestAsyncWeatherAdmission:
         await self._assert_refused(
             refusal_r4(tmp_path.resolve()), weather=None, design_day=True, energyplus=mock_config, output_dir=tmp_path
         )
+
+
+class TestAsyncSimulateCacheWithFileSystem:
+    """``cache=`` and ``fs=`` together: a miss is stored locally and a hit is uploaded to ``output_dir``."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fs_kind", ["sync", "async"])
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_miss_stores_then_hit_uploads(
+        self, mock_exec: AsyncMock, fs_kind: str, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        from idfkit.simulation.cache import CACHE_META_FILE
+
+        mock_exec.return_value = _make_mock_process()
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        fs = InMemoryFileSystem() if fs_kind == "sync" else InMemoryAsyncFileSystem()
+        model = runnable_model()
+
+        first = await async_simulate(model, weather_file, energyplus=mock_config, cache=cache, fs=fs, output_dir="a")
+        assert first.run_dir == Path("a")
+        assert len([p for p in (tmp_path / "cache").iterdir() if not p.name.startswith(".")]) == 1
+
+        second = await async_simulate(model, weather_file, energyplus=mock_config, cache=cache, fs=fs, output_dir="b")
+        assert mock_exec.call_count == 1  # hit
+        assert second.run_dir == Path("b")
+        assert second.cached
+        assert (second.fs if fs_kind == "sync" else second.async_fs) is fs
+        names_a = {k.removeprefix("a/") for k in fs._files if k.startswith("a/")}
+        names_b = {k.removeprefix("b/") for k in fs._files if k.startswith("b/")}
+        assert names_b
+        assert names_b == names_a
+        assert CACHE_META_FILE not in names_b
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_hit_uploads_from_entry_without_local_copy(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_exec.return_value = _make_mock_process()
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        fs = InMemoryFileSystem()
+        model = runnable_model()
+        link = tmp_path / "link.epw"
+        link.symlink_to(weather_file)
+        await async_simulate(model, link, energyplus=mock_config, cache=cache, fs=fs, output_dir="a")
+        with patch("idfkit.simulation.async_runner.restore_cached_result", side_effect=AssertionError("local copy")):
+            hit = await async_simulate(model, link, energyplus=mock_config, cache=cache, fs=fs, output_dir="b")
+        assert hit.cached
+        assert "b/model.idf" in fs._files
+        assert not [k for k in fs._files if k.endswith(".epw")]
+
+
+class TestAsyncSimulateCleanup:
+    """async_simulate() results delete their temp run directory on async_cleanup / async with."""
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_temp_run_dir_deleted_by_async_with(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path
+    ) -> None:
+        mock_exec.return_value = _make_mock_process(returncode=0)
+        async with await async_simulate(runnable_model(), weather_file, energyplus=mock_config) as result:
+            assert result.owns_run_dir
+            assert (result.run_dir / "model.idf").exists()
+        assert not result.run_dir.exists()
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_output_dir_never_deleted(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_exec.return_value = _make_mock_process(returncode=0)
+        out = tmp_path / "out"
+        result = await async_simulate(runnable_model(), weather_file, energyplus=mock_config, output_dir=out)
+        assert not result.owns_run_dir
+        await result.async_cleanup()
+        assert (out / "model.idf").exists()
+
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_batch_async_with_deletes_only_temp_dirs(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_exec.return_value = _make_mock_process(returncode=0)
+        out = tmp_path / "kept"
+        jobs = [
+            SimulationJob(model=runnable_model(), weather=weather_file, label="temp"),
+            SimulationJob(model=runnable_model(), weather=weather_file, label="kept", output_dir=out),
+        ]
+        async with await async_simulate_batch(jobs, energyplus=mock_config) as batch:
+            temp_dir = batch[0].run_dir
+            assert temp_dir.exists()
+        assert not temp_dir.exists()
+        assert (out / "model.idf").exists()

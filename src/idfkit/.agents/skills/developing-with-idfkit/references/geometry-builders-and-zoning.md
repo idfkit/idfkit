@@ -166,8 +166,21 @@ if bb is not None:
 # Scale all surfaces uniformly (e.g. for unit conversion or sensitivity studies)
 scale_building(doc, factor=1.1)  # 10% larger
 
-# Quickly assign a default construction to surfaces that lack one
-set_default_constructions(doc, construction_name="Default Construction")
+# Quickly assign placeholder constructions to surfaces that lack one. Roofs, floors and ceilings
+# take their own construction when named and construction_name otherwise. Windows need a window
+# construction (EnergyPlus stops on an opaque one), so they are left unset unless one is named.
+# Surface types match every storey: on this 3-storey block "Floor" covers the ground floor and the
+# interzone floors, and each interzone floor faces a "Ceiling", so give the two constructions the
+# same layers in reverse order. No construction is created: add each one, or validate_document()
+# reports E009.
+set_default_constructions(
+    doc,
+    construction_name="Default Wall",
+    roof_construction="Default Roof",
+    floor_construction="Default Floor",
+    ceiling_construction="Default Floor Reversed",
+    window_construction="Default Glazing",
+)
 ```
 
 ## Horizontal adjacencies
@@ -217,18 +230,23 @@ region_surfaces, remaining_surfaces = split_horizontal_surface_by_regions(
 
 ## Common mistakes
 
-!!! failure "passing a clockwise footprint"
+!!! failure "extruding a clockwise footprint by hand"
 
     ```python
     cw_rect = [(0,0), (0,30), (50,30), (50,0)]  # clockwise
-    create_block(doc, "Office", cw_rect, floor_to_floor=3.5, num_stories=1)
-    # Surfaces will have inward normals; EnergyPlus thinks the building is inside-out.
+    for p1, p2 in zip(cw_rect, cw_rect[1:] + cw_rect[:1]):
+        ...  # walls built from these edges face into the building
     ```
 
-!!! success "counter-clockwise"
+!!! success "let the builders orient it, or normalize it first"
+
+    `create_block`, `ZonedBlock` (footprint and `custom_zones`) and `add_shading_block` reverse a clockwise footprint, so a block is never built inside-out. A footprint with no area raises `ValueError`. Hand-built geometry should go through `counter_clockwise_footprint`; `validate_document` reports an upside-down floor or roof as `W005`.
 
     ```python
+    from idfkit import counter_clockwise_footprint
+
     ccw_rect = footprint_rectangle(50, 30)  # CCW by construction
+    ccw_drawn = counter_clockwise_footprint([(0, 0), (0, 30), (50, 30), (50, 0)])  # reversed: [(0, 0), (50, 0), ...]
     ```
 
 !!! failure "relying on `create_block` to add HVAC"
@@ -244,7 +262,7 @@ region_surfaces, remaining_surfaces = split_horizontal_surface_by_regions(
     ```python
     create_block(doc, "Office", footprint_rectangle(50, 30), floor_to_floor=3.5, num_stories=3)
     for zone in doc["Zone"]:
-        doc.add("HVACTemplate:Zone:IdealLoadsAirSystem", zone_name=zone.name, template_thermostat_name="OfficeThermostat")
+        doc.hvac_template_zone_ideal_loads_air_systems.add(zone_name=zone.name, template_thermostat_name="OfficeThermostat")
     ```
 
 See [hvac-templates.md](hvac-templates.md).

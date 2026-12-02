@@ -29,7 +29,13 @@
 --8<-- "agent_references/snippets/weather-data.py:search-name"
 ```
 
-`search` splits the query on whitespace, commas, semicolons, dots and hyphens, and is case- and accent-insensitive (`"Montréal"` finds `Montreal`). A token equal to a station's state or country code qualifies the match instead of having to appear in its name, so `"Boulder, CO"` ranks Boulder, Colorado first; a token shorter than three characters must equal a whole word of the name rather than prefix one. Use it for "I know roughly what the station is called."
+`search` splits the query on whitespace, commas, semicolons, dots and hyphens, and is case- and accent-insensitive (`"Montréal"` finds `Montreal`). A token equal to a station's state or country code qualifies the match instead of having to appear in its name, so `"Boulder, CO"` ranks Boulder, Colorado first; a token shorter than three characters must equal a whole word of the name rather than prefix one. A name that starts with the query outranks one that contains it later on, so `"london"` lists London City and Gatwick before East London, South Africa, and an exact WMO number scores 1.0. Use it for "I know roughly what the station is called."
+
+A city name alone can match several countries (London is also in Ontario). Qualify it with a country or state code, or pass `country=`:
+
+```python
+--8<-- "agent_references/snippets/weather-data.py:search-qualified"
+```
 
 ### By address (geocode + nearest)
 
@@ -39,7 +45,7 @@
 
 `geocode` uses Nominatim (OpenStreetMap) — no API key, but rate-limited to 1 req/second. For batch geocoding, sleep between calls or pre-compute.
 
-`geocode` and `detect_location` raise `GeocodingError` on failure. Branch on `exc.kind`, never on the message: `"not-found"` (the service answered, no such place; retrying will not help), `"unreachable"`, `"http"` (with `exc.status`), or `"invalid-response"`.
+`geocode` and `detect_location` raise `GeocodingError` on failure. Branch on `exc.kind`, never on the message: `"not-found"` (the service answered, no such place; retrying will not help), `"unreachable"`, `"http"` (with `exc.status`), or `"invalid-response"`. The `Literal` of those four is `GeocodingErrorKind`, from `idfkit.weather`.
 
 ```python
 --8<-- "agent_references/snippets/weather-data.py:geocode-errors"
@@ -63,7 +69,7 @@
 --8<-- "agent_references/snippets/weather-data.py:inspect"
 ```
 
-Multiple `WeatherStation` entries can share the same `wmo` — each TMYx year-range variant is a separate entry.
+Multiple `WeatherStation` entries can share the same `wmo` — each TMYx year-range variant is a separate entry, told apart by `dataset_variant`, not `source`. `search()` and `nearest()` return one hit per physical station: `hit.station` is its newest dataset and `hit.variants` all of them, newest first, so `results[0].station` downloads the latest TMYx window. An exact EPW filename passed to `search()` returns that dataset alone. `nearest()` measures each dataset at its own coordinates, which sometimes differ between a station's datasets: `hit.distance_km` is `hit.station`'s, `max_distance_km` applies to every dataset, and datasets of one station lying more than 5 km apart come back as separate hits.
 
 ## Downloading EPW + DDY
 
@@ -146,7 +152,7 @@ The bundled index ages well — TMYx datasets don't change often. To refresh fro
     # Collisions when multiple TMYx year-ranges exist for the same WMO ID.
     ```
 
-!!! success "key on `(wmo, source)` if you need uniqueness"
+!!! success "key on `filename_stem` (one per dataset) or `station_key` (one per station)"
 
     ```python
     --8<-- "agent_references/snippets/weather-data.py:mistake-uniqueness-good"

@@ -27,18 +27,22 @@
 |---|---|---|
 | `model` | required | `IDFDocument` to simulate. Not mutated. |
 | `weather` | `None` | Path to an `.epw` file. `None` is accepted only for a design-day-only run (`design_day=True`, `annual=False`); it is refused for a model with `GroundHeatTransfer:Slab:*` or `GroundHeatTransfer:Basement:*` objects while `expand_objects=True` and `GroundHeatTransfer:Control` sets the matching `run_*_preprocessor` field to `Yes`, and for a run directory that already holds `in.epw`. |
-| `output_dir` | temp dir | Where outputs are written. |
+| `output_dir` | temp dir | Where outputs are written. Your directory is never deleted; the temp dir stays until `result.cleanup()` or the end of a `with simulate(...) as result:` block. |
 | `energyplus` | auto-discover | Pre-built `EnergyPlusConfig` (skip discovery). |
 | `expand_objects` | `True` | Run `ExpandObjects` + ground-heat preprocessors as needed. |
-| `annual` | `False` | `-a` flag (annual sim, skip design days). |
-| `design_day` | `False` | `-D` flag (design-day only, skip annual). |
-| `output_suffix` | `"C"` | Combined-table output. `"L"` for legacy, `"D"` for timestamped. |
-| `readvars` | `False` | Run `ReadVarsESO` to produce `eplusout.csv`. |
+| `annual` | `False` | `-a` flag (annual sim, skip design days). Needs a `RunPeriod`: without one EnergyPlus simulates nothing yet exits successfully, so `simulate` raises `SimulationError` before running. `new_document()` and the geometry builders add none. |
+| `design_day` | `False` | `-D` flag (design-day only, skip annual). Needs a `SizingPeriod:DesignDay`: without one EnergyPlus stops blaming the weather data input, so `simulate` raises `SimulationError` before running. Add them with `DesignDayManager(ddy).apply_to_model(doc)` or `apply_ashrae_sizing(doc, station)`. |
+| `output_suffix` | `"C"` | File-naming style: `"C"` gives `eplus.err`, `eplusTable.htm`; `"L"` (legacy) gives `eplusout.err`, `eplustbl.htm`; `"D"` gives `eplus.err`, `eplus-table.htm`. `result.*_path` finds the file in any style. |
+| `readvars` | `False` | Run `ReadVarsESO` to produce `eplus.csv` (`eplusout.csv` with `"L"`). |
 | `timeout` | `3600` | Wall-clock seconds for the main EnergyPlus process. |
 | `cache` | `None` | `SimulationCache` for content-hash skip. |
 | `auto_migrate` | `False` | Forward-migrate the model to match the installed EP version. |
 | `on_progress` | `None` | Callback or `"tqdm"` for progress events. |
 | `fs` | `None` | `FileSystem` backend (e.g. S3) for storing outputs remotely. |
+
+## Cleaning up the run directory
+
+The result reads its files from `result.run_dir` lazily, so `simulate()` cannot delete the temp directory it creates when `output_dir` is omitted. Delete it yourself once you have read what you need: leave a `with simulate(...) as result:` block (the quick start above), or call `result.cleanup()`. Both close the SQLite connection first (an open one locks `eplus.sql` on Windows) and delete `run_dir` only when idfkit created it (`result.owns_run_dir`); a directory you passed as `output_dir`, a remote `fs=` directory and a cache entry are never touched. `cleanup()` is idempotent. Async results take `async with await async_simulate(...) as result:` or `await result.async_cleanup()`, and a `BatchResult` from either batch function takes `with` / `async with` or `batch.cleanup()`, which cleans every job's result. Without any of these, each run without an `output_dir` leaves an `idfkit_sim_*` directory in the system temp folder.
 
 ## Discovering EnergyPlus
 
@@ -48,7 +52,7 @@
 
 Discovery checks `$ENERGYPLUS_DIR`, `$PATH`, and standard install locations (`/usr/local/EnergyPlus-*`, `/Applications/EnergyPlus-*`, `C:\EnergyPlusV*`, plus `/opt/eplus` for Claude Code web sessions). Pass the result to `simulate(..., energyplus=config)` to skip rediscovery on every call.
 
-If EnergyPlus is missing, `EnergyPlusNotFoundError` is raised.
+If EnergyPlus is missing, `EnergyPlusNotFoundError` is raised. With `version=`, an install at another version is named in the message and on `.found` as `(version, install_dir)` pairs: drop `version=`, install that release, or migrate the model to an installed one (`simulate(..., auto_migrate=True)`).
 
 ## Version handling
 
@@ -58,7 +62,7 @@ If EnergyPlus is missing, `EnergyPlusNotFoundError` is raised.
 --8<-- "agent_references/snippets/simulation-execution.py:version-handling"
 ```
 
-Backward migration (installed EP older than the model) is never attempted — it raises `VersionMismatchError`.
+Backward migration (installed EP older than the model) is never attempted — it raises `VersionMismatchError`. This is what a `new_document()` model hits when the installed EnergyPlus is older than the latest bundled release, since `new_document()` defaults to the latest: build the model at the installed release instead, `new_document(version=idfkit.simulation.find_energyplus().version)`, or install the newer EnergyPlus. That call is typed as the latest release whatever the version, so pyright accepts types the installed release lacks; when you know the release, pass its type, `new_document(IDFDocumentV26_1)` (from `idfkit.versioned`), and pyright checks against it. The error message names both fixes, and `auto_migrate=True` for an older model.
 
 ## Design day vs. annual
 
@@ -82,7 +86,19 @@ For UI loops or asyncio-based batch tooling:
 
 `async_simulate_batch` and `async_simulate_batch_stream` give you async/streaming variants. `simulate_batch` runs jobs concurrently on a thread pool (use `max_workers` to cap parallelism); each job is an EnergyPlus subprocess, so threads are all the parallelism it needs and documents never cross a process boundary.
 
-A job that fails never raises out of the batch: its result has `success=False` and the reason in `result.stderr`. A job refused before EnergyPlus ran (for example `weather=None` on a job that is not design-day-only) and that named no `output_dir` gets `run_dir == REFUSED_RUN_DIR`, a placeholder that is never created; its `errors` report is empty, so read `stderr` for the reason.
+`SimulationJob` takes the per-run `simulate()` options, `auto_migrate=True` among them, so a batch of older models can be migrated per job. `model=` is a loaded document (a path raises `TypeError`; load it first), and `extra_args=` takes a list or tuple, as `simulate()` does. Migration costs seconds per release step, and every variant of a parametric sweep is different content, so for variants of one older seed migrate the seed once with `migrate()` and build the jobs from the migrated model (see "Speed: migrate once, then batch" in [version-migration.md](version-migration.md)). Identical content (one model across many weather files) is migrated once and reused.
+
+`simulate_batch(progress=...)` calls the callback with keywords only, `progress(completed=, total=, label=, success=)`; it is typed as `BatchProgressCallback`, and a callback that cannot take all four is refused before any job runs.
+
+Stopping at the first failed job: pass `fail_fast=True` to `simulate_batch`, `async_simulate_batch` or `async_simulate_batch_stream`. By default every job runs whatever the others do. With it, the first job with `success=False` cancels the queued jobs and kills the running EnergyPlus processes, and the batch returns normally (nothing is raised). Jobs that finished keep their results; the stopped ones are in `batch.cancelled`, each with `result.cancelled` set and `result.refusal` reading `never started: ...` or `stopped while running: ...` and naming the job that failed. `batch.failed` excludes them, so `succeeded`, `failed` and `cancelled` partition the batch. `progress` is still called once per job (cancelled ones with `success=False`), and the stream still yields one event per job.
+
+```python
+--8<-- "agent_references/snippets/simulation-execution.py:batch-fail-fast"
+```
+
+Interrupting a batch: Ctrl-C, or any exception raised in the calling thread (a `progress` callback that raises), cancels the queued jobs and kills the running EnergyPlus processes (and any ExpandObjects/Slab/Basement preprocessor or `auto_migrate` transition step) before it propagates, so no results are returned. Cancelling an `async_simulate()` or `async_simulate_batch()` task (`asyncio.wait_for`, a dropped web request) kills its EnergyPlus and preprocessor processes too. Leaving `async for ... in async_simulate_batch_stream(...)` early cancels the rest once the generator is closed; wrap it in `contextlib.aclosing(...)` to close it at the `break` rather than when it is garbage-collected.
+
+A job that fails never raises out of the batch: its result has `success=False` and the reason in `result.stderr`. A job for which `simulate()` raised (refused before EnergyPlus ran, for example `weather=None` on a job that is not design-day-only, or EnergyPlus not found) has the reason in `result.refusal`: its repr reads `SimulationResult(refused: '...')`, its `errors` hold one fatal `refused: ...` message, `raise_for_status()` raises `SimulationError("Simulation refused: ...")`, and no output file is read from its `run_dir` (`result.sql` and the other parsed outputs raise `OutputNotFoundError` giving the reason). A job that raised after EnergyPlus wrote to its `output_dir` (a timeout) is not a refusal: its `errors` read that run's `.err`. One that named no `output_dir` gets `run_dir == REFUSED_RUN_DIR`, a placeholder that is never created. A job cancelled by `fail_fast` behaves like a refused one (its repr reads `SimulationResult(cancelled: '...')` and `raise_for_status()` raises `SimulationError("Simulation cancelled: ...")`); a killed run's partial files stay in its `output_dir` but are not read. With `fs=`, every job needs an `output_dir`: `simulate_batch` and `async_simulate_batch` raise `ValueError` before any job runs otherwise.
 
 ## Caching
 
@@ -96,13 +112,17 @@ The cache key is the SHA-256 of the model, the weather file, the run flags, and 
 
 A model with a `PythonPlugin:Instance`, or with an `ExternalInterface` in `PtolemyServer` or `FunctionalMockupUnitExport` mode, has inputs no key can cover. `simulate` never caches it and logs a warning saying why.
 
+A hit is copied into `output_dir`, exactly where a fresh run would have written, so writing into `result.run_dir` never touches the cache. Without `output_dir` nothing is copied: `result.run_dir` is the cache entry itself, so treat it as read-only (pass `output_dir` if you need to write next to the outputs). `result.cached` is `True` for a hit; its `runtime_seconds` and `exit_code` are those of the run that filled the entry, and `stdout`/`stderr` are empty. Count `result.cached` to report a hit rate.
+
+An entry holds the run's outputs (tens of MB for an annual run) but not the weather file, whose content is already in the key. The cache never shrinks by itself: pass `max_bytes=` to evict the least recently used entries after each store, or call `cache.prune(max_bytes=..., max_age=...)` (seconds since last use) yourself; `cache.size_bytes()` reports the total. A result whose `run_dir` is an evicted entry stops working: a hit read without an `output_dir` returns the entry itself, and a later store in the same batch can evict it, so give runs whose results you keep an `output_dir` (the hit is copied there).
+
 ## Progress events
 
 ```python
 --8<-- "agent_references/snippets/simulation-execution.py:progress"
 ```
 
-Events carry `phase` (warmup/run/postprocessing), `percent` (where known), the EnergyPlus message, and the timestamp.
+Each `SimulationProgress` carries `phase` (`"initializing"`, `"warmup"`, `"simulating"`, `"postprocessing"`, then `"complete"` once EnergyPlus reports success; `"preprocessing"` is in the type but not emitted today), `percent` (0-100 within the current environment, `None` during warmup), `message` (the EnergyPlus line), `environment`, `sim_day` / `sim_total_days`, and `job_index` / `job_label` in a batch. Recent EnergyPlus releases (26.1, for one) do not print a period's end date, so `simulate` reads each environment's length from the model's `RunPeriod` and `SizingPeriod:*` objects to compute `percent`; `percent` restarts at 0 for each design day and run period.
 
 ## Remote storage (S3)
 
@@ -111,6 +131,10 @@ Events carry `phase` (warmup/run/postprocessing), `percent` (where known), the E
 ```
 
 The weather file must be local — remote weather is not auto-downloaded. Pre-stage with `WeatherDownloader` (see [weather-data.md](weather-data.md)).
+
+With `fs=`, EnergyPlus runs in a local temp directory that is deleted once its outputs are uploaded (the copy of the weather file is not uploaded). The result's `run_dir` is then the remote `output_dir`, and every accessor reads from remote storage: the first read of each output (`result.errors`, `result.csv`, ...) downloads that file, and each path lookup (`result.sql_path`) is a remote request. Parsed outputs are cached on the result, so a second read costs nothing. Reading `result.sql` downloads the whole `.sql` (tens of MB for an annual run) once into a local temp file, removed by `result.close()`; `result.cleanup()` and the `with` block never delete the remote files.
+
+`cache=` combines with `fs=`: the cache stays local, a miss is cached from the local run directory, and a hit uploads the cached outputs to `output_dir`, so the remote folder exists after every call.
 
 ## Common mistakes
 
@@ -126,14 +150,14 @@ The weather file must be local — remote weather is not auto-downloaded. Pre-st
     --8<-- "agent_references/snippets/simulation-execution.py:mistake-version-good"
     ```
 
-!!! failure "assuming `result.sql` always exists"
+!!! failure "reading `result.sql` before checking the run"
 
     ```python
     result = simulate(doc, "weather.epw")
-    ts = result.sql.get_timeseries(...)       # AttributeError if SQLite output was disabled
+    ts = result.sql.get_timeseries(...)       # OutputNotFoundError (or a partial database) if EnergyPlus failed
     ```
 
-!!! success "let the runner ensure SQLite output is on"
+!!! success "let the runner ensure SQLite output is on, and stop on a failed run"
 
     ```python
     --8<-- "agent_references/snippets/simulation-execution.py:mistake-sql-good"

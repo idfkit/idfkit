@@ -16,6 +16,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .schema import EpJSONSchema
 
+__all__ = [
+    "BASE_URL",
+    "DocsUrl",
+    "docs_url_for_object",
+    "engineering_reference_url",
+    "io_reference_url",
+    "search_url",
+]
+
 BASE_URL = "https://docs.idfkit.com"
 
 
@@ -90,7 +99,7 @@ def io_reference_url(
         obj_type: EnergyPlus object type name (e.g. ``"Zone"``).
         version: EnergyPlus version as ``(major, minor, patch)`` tuple.
         schema: Optional schema for fallback group lookup.  When ``None`` the
-            function tries to load the schema for *version* via :func:`get_schema`.
+            function tries to load the schema for *version* via [get_schema][idfkit.schema.get_schema].
         base_url: Documentation site base URL (for testing overrides).
     """
     ver = _resolve_doc_version(version)

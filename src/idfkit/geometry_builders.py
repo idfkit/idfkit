@@ -16,8 +16,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ._surface_types import VERTEX_SURFACE_TYPES, is_fenestration_door
 from .geometry import (
-    VERTEX_SURFACE_TYPES,
     Polygon3D,
     Vector3D,
     get_surface_coords,
@@ -27,8 +27,22 @@ from .geometry import (
     set_surface_coords,
 )
 
+__all__ = [
+    "HorizontalAdjacency",
+    "add_shading_block",
+    "bounding_box",
+    "counter_clockwise_footprint",
+    "detect_horizontal_adjacencies",
+    "get_geometry_convention",
+    "link_horizontal_surfaces",
+    "scale_building",
+    "set_default_constructions",
+    "split_horizontal_surface",
+    "split_horizontal_surface_by_regions",
+]
+
 if TYPE_CHECKING:
-    from .document import IDFDocument
+    from .document import AnyIDFDocument
     from .objects import IDFObject
 
     _SurfacesByZ = dict[float, list[tuple[IDFObject, list[tuple[float, float]]]]]
@@ -56,7 +70,7 @@ WALL_ORDER: dict[tuple[str, bool], tuple[int, int, int, int]] = {
 }
 
 
-def get_geometry_convention(doc: IDFDocument) -> tuple[str, bool]:
+def get_geometry_convention(doc: AnyIDFDocument) -> tuple[str, bool]:
     """Read the vertex ordering convention from ``GlobalGeometryRules``.
 
     Returns:
@@ -76,12 +90,55 @@ def get_geometry_convention(doc: IDFDocument) -> tuple[str, bool]:
 
 
 # ---------------------------------------------------------------------------
+# Footprint winding
+# ---------------------------------------------------------------------------
+
+
+def counter_clockwise_footprint(
+    footprint: Sequence[tuple[float, float]], what: str = "Footprint"
+) -> list[tuple[float, float]]:
+    """Return *footprint* in counter-clockwise order, reversing a clockwise one.
+
+    Extruding a footprint assumes counter-clockwise order seen from above:
+    a clockwise one gives walls facing into the building, a floor facing up
+    and a roof facing down, which EnergyPlus simulates (with warnings) as an
+    inside-out zone of negative volume.  The first vertex is kept first.
+
+    Args:
+        footprint: 2-D polygon as ``(x, y)`` tuples, in either order.
+        what: How to name the polygon in an error message.
+
+    Returns:
+        The vertices in counter-clockwise order (a new list).
+
+    Raises:
+        ValueError: If the polygon has fewer than 3 vertices or no area
+            (all vertices on one line).
+
+    Examples:
+        >>> counter_clockwise_footprint([(0, 0), (0, 2), (3, 2), (3, 0)])
+        [(0, 0), (3, 0), (3, 2), (0, 2)]
+    """
+    fp = list(footprint)
+    if len(fp) < 3:
+        msg = f"{what} must have at least 3 vertices, got {len(fp)}"
+        raise ValueError(msg)
+    area = polygon_area_2d(fp)
+    if abs(area) < 1e-9:
+        msg = f"{what} has zero area (its vertices lie on one line): {fp!r}"
+        raise ValueError(msg)
+    if area < 0:
+        return [fp[0], *reversed(fp[1:])]
+    return fp
+
+
+# ---------------------------------------------------------------------------
 # add_shading_block
 # ---------------------------------------------------------------------------
 
 
 def add_shading_block(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     name: str,
     footprint: Sequence[tuple[float, float]],
     height: float,
@@ -95,7 +152,9 @@ def add_shading_block(
     Args:
         doc: The document to add objects to.
         name: Base name for shading surfaces.
-        footprint: 2D footprint as ``(x, y)`` tuples (counter-clockwise).
+        footprint: 2D footprint as ``(x, y)`` tuples.  A clockwise
+            footprint is reversed, so every wall faces outward and the
+            top faces up.
         height: Height of the shading block in metres.
         base_z: Z-coordinate of the block base (default ``0.0``).
             Use this to create elevated shading surfaces such as canopies.
@@ -104,12 +163,10 @@ def add_shading_block(
         List of created ``Shading:Site:Detailed`` objects.
 
     Raises:
-        ValueError: If footprint has fewer than 3 vertices or height <= 0.
+        ValueError: If footprint has fewer than 3 vertices or no area, or
+            height <= 0.
     """
-    fp = list(footprint)
-    if len(fp) < 3:
-        msg = f"Footprint must have at least 3 vertices, got {len(fp)}"
-        raise ValueError(msg)
+    fp = counter_clockwise_footprint(footprint)
     if height <= 0:
         msg = f"Height must be positive, got {height}"
         raise ValueError(msg)
@@ -134,13 +191,13 @@ def add_shading_block(
             Vector3D(p2[0], p2[1], z_top),  # UR
         ]
         poly = Polygon3D([corners[k] for k in wall_order])
-        obj = doc.add("Shading:Site:Detailed", wall_name, validate=False)
+        obj = doc["Shading:Site:Detailed"].add(wall_name, validate=False)
         set_surface_coords(obj, poly)
         created.append(obj)
 
     # Top cap — horizontal surface with normal pointing up
     cap_name = f"{name} Top"
-    cap = doc.add("Shading:Site:Detailed", cap_name, validate=False)
+    cap = doc["Shading:Site:Detailed"].add(cap_name, validate=False)
     set_surface_coords(cap, horizontal_poly(fp, z_top, reverse=clockwise))
     created.append(cap)
 
@@ -152,33 +209,86 @@ def add_shading_block(
 # ---------------------------------------------------------------------------
 
 
-def set_default_constructions(doc: IDFDocument, construction_name: str = "Default Construction") -> int:
-    """Assign a placeholder construction to surfaces that lack one.
+def set_default_constructions(
+    doc: AnyIDFDocument,
+    construction_name: str = "Default Construction",
+    *,
+    roof_construction: str | None = None,
+    floor_construction: str | None = None,
+    ceiling_construction: str | None = None,
+    window_construction: str | None = None,
+) -> int:
+    """Assign placeholder constructions to surfaces that lack one.
 
-    Iterates all ``BuildingSurface:Detailed`` and
-    ``FenestrationSurface:Detailed`` objects and sets
-    ``construction_name`` for any whose current value is empty or ``None``.
+    Sets a construction on every ``BuildingSurface:Detailed`` and every door
+    ``FenestrationSurface:Detailed`` whose construction is empty. A building surface gets the
+    construction for its surface type: *roof_construction* for ``Roof``, *floor_construction* for
+    ``Floor`` and *ceiling_construction* for ``Ceiling``, each falling back to *construction_name*
+    when not given; walls, doors and surfaces of any other type get *construction_name*.
+    Windows, glass doors and tubular daylighting surfaces need a window construction, which
+    EnergyPlus refuses an opaque one for, so they get *window_construction* when it is given and
+    are left unset otherwise (``validate_document`` then reports them as missing a required field).
 
-    Does **not** create the ``Construction`` object itself — the caller
-    is responsible for ensuring it exists.
+    Does **not** create the ``Construction`` objects — the caller is responsible for ensuring
+    they exist; ``validate_document`` reports one that does not (``E009``).
 
     Args:
         doc: The document to modify.
-        construction_name: Name of the construction to assign.
+        construction_name: Name of the opaque construction to assign to walls and doors, and to
+            roofs, floors and ceilings that have no construction of their own below.
+        roof_construction: Name of the construction for ``Roof`` surfaces. ``None`` uses
+            *construction_name*.
+        floor_construction: Name of the construction for ``Floor`` surfaces, interzone floors of
+            upper storeys included, not only ground floors. ``None`` uses *construction_name*.
+        ceiling_construction: Name of the construction for ``Ceiling`` surfaces. ``None`` uses
+            *construction_name*. An interzone ceiling and the floor it faces should carry
+            constructions whose layers are the reverse of each other.
+        window_construction: Name of a window construction (one with a ``WindowMaterial`` layer)
+            for glazed fenestration. ``None`` leaves glazed fenestration unassigned.
 
     Returns:
         Number of surfaces updated.
+
+    Examples:
+        >>> from idfkit import create_block, new_document, set_wwr
+        >>> doc = new_document()
+        >>> _ = create_block(doc, "B", [(0, 0), (10, 0), (10, 10), (0, 10)], floor_to_floor=3)
+        >>> _ = set_wwr(doc, 0.3)
+        >>> set_default_constructions(
+        ...     doc,
+        ...     "Ext Wall",
+        ...     roof_construction="Roof",
+        ...     floor_construction="Slab",
+        ...     window_construction="Glazing",
+        ... )
+        10
+        >>> sorted({s.construction_name for s in doc["BuildingSurface:Detailed"]})
+        ['Ext Wall', 'Roof', 'Slab']
     """
+    by_surface_type = {
+        "roof": roof_construction or construction_name,
+        "floor": floor_construction or construction_name,
+        "ceiling": ceiling_construction or construction_name,
+    }
     count = 0
-    for stype in ("BuildingSurface:Detailed", "FenestrationSurface:Detailed"):
-        for srf in doc.get_collection(stype):
-            if not srf.get("Construction Name"):
-                srf.construction_name = construction_name
-                count += 1
+    for srf in doc["BuildingSurface:Detailed"]:
+        if srf.get("Construction Name"):
+            continue
+        surface_type = srf.data.get("surface_type")
+        key = surface_type.casefold() if isinstance(surface_type, str) else ""
+        srf.construction_name = by_surface_type.get(key, construction_name)
+        count += 1
+    for srf in doc["FenestrationSurface:Detailed"]:
+        if srf.get("Construction Name"):
+            continue
+        name = construction_name if is_fenestration_door(srf) else window_construction
+        if name is not None:
+            srf.construction_name = name
+            count += 1
     return count
 
 
-def bounding_box(doc: IDFDocument) -> tuple[tuple[float, float], tuple[float, float]] | None:
+def bounding_box(doc: AnyIDFDocument) -> tuple[tuple[float, float], tuple[float, float]] | None:
     """Return the 2D axis-aligned bounding box of all building surfaces.
 
     Scans all ``BuildingSurface:Detailed`` vertices and returns the
@@ -217,7 +327,7 @@ def bounding_box(doc: IDFDocument) -> tuple[tuple[float, float], tuple[float, fl
 
 
 def scale_building(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     factor: float | tuple[float, float, float],
     anchor: Vector3D | None = None,
 ) -> None:
@@ -239,7 +349,7 @@ def scale_building(
     ax, ay, az = (anchor.x, anchor.y, anchor.z) if anchor else (0.0, 0.0, 0.0)
 
     for stype in VERTEX_SURFACE_TYPES:
-        for srf in doc.get_collection(stype):
+        for srf in doc[stype]:
             coords = get_surface_coords(srf)
             if coords is None:
                 continue
@@ -322,7 +432,7 @@ def _extract_horizontal_footprint(
 
 
 def _collect_outdoor_horizontal_surfaces(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
 ) -> tuple[_SurfacesByZ, _SurfacesByZ]:
     """Partition ``Outdoors``-BC horizontal surfaces into roofs and floors by z."""
     roofs: _SurfacesByZ = {}
@@ -345,7 +455,7 @@ def _collect_outdoor_horizontal_surfaces(
 
 
 def detect_horizontal_adjacencies(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
 ) -> list[HorizontalAdjacency]:
     """Find roof/floor surface pairs at matching elevations.
 
@@ -359,7 +469,7 @@ def detect_horizontal_adjacencies(
         doc: The document to scan.
 
     Returns:
-        List of :class:`HorizontalAdjacency` records for each detected
+        List of [HorizontalAdjacency][idfkit.geometry_builders.HorizontalAdjacency] records for each detected
         overlap.
     """
     roofs, floors = _collect_outdoor_horizontal_surfaces(doc)
@@ -390,7 +500,7 @@ def detect_horizontal_adjacencies(
 
 
 def _add_horizontal_like(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     template: IDFObject,
     base_name: str,
     footprint: list[tuple[float, float]],
@@ -421,7 +531,7 @@ def _add_horizontal_like(
 
 
 def split_horizontal_surface_by_regions(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     surface: IDFObject,
     regions: Sequence[Sequence[tuple[float, float]]],
 ) -> tuple[list[IDFObject], list[IDFObject]]:
@@ -499,7 +609,7 @@ def split_horizontal_surface_by_regions(
 
 
 def split_horizontal_surface(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     surface: IDFObject,
     region: Sequence[tuple[float, float]],
 ) -> tuple[IDFObject, IDFObject | None]:

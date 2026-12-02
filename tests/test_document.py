@@ -6,15 +6,17 @@ import copy
 import pickle
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from idfkit import IDFDocument, load_idf, new_document, write_idf
 from idfkit.cst import DocumentCST
-from idfkit.exceptions import DuplicateObjectError, InvalidFieldError, ValidationFailedError
+from idfkit.document import AnyIDFDocument
+from idfkit.exceptions import DuplicateObjectError, InvalidFieldError, UnknownObjectTypeWarning, ValidationFailedError
 from idfkit.objects import IDFCollection, IDFObject
-from idfkit.validation import ValidationError
+from idfkit.versions import LATEST_VERSION
 
 
 class TestIDFDocumentInit:
@@ -170,7 +172,8 @@ class TestIDFDocumentObjectManipulation:
         assert obj is None
 
     def test_getobject_missing_type(self, simple_doc: IDFDocument) -> None:
-        obj = simple_doc.getobject("Nonexistent", "X")
+        with pytest.warns(UnknownObjectTypeWarning):
+            obj = simple_doc.getobject("Nonexistent", "X")
         assert obj is None
 
 
@@ -223,6 +226,123 @@ class TestIDFDocumentRename:
     def test_rename_nonexistent_raises(self, empty_doc: IDFDocument) -> None:
         with pytest.raises(KeyError):
             empty_doc.rename("Zone", "Nonexistent", "New")
+
+
+class TestRenameSharedName:
+    """Renaming one of two objects of different types that share a name rewrites only its own references."""
+
+    @staticmethod
+    def _concrete(doc: AnyIDFDocument) -> IDFObject:
+        doc.add(
+            "Material",
+            "Concrete",
+            roughness="Rough",
+            thickness=0.2,
+            conductivity=1.4,
+            density=2300,
+            specific_heat=900,
+        )
+        doc.add("Construction", "Concrete", outside_layer="Concrete")
+        doc.add("Zone", "Z")
+        return doc.add(
+            "BuildingSurface:Detailed",
+            "W",
+            surface_type="Wall",
+            construction_name="Concrete",
+            zone_name="Z",
+            outside_boundary_condition="Outdoors",
+            sun_exposure="SunExposed",
+            wind_exposure="WindExposed",
+            validate=False,
+        )
+
+    def test_material_rename_leaves_construction_references(self) -> None:
+        doc = new_document(version=(26, 1, 0))
+        wall = self._concrete(doc)
+        doc["Material"]["Concrete"].name = "Concrete 200mm"
+        assert wall.construction_name == "Concrete"
+        assert doc["Construction"]["Concrete"].outside_layer == "Concrete 200mm"
+        # The graph followed only the edge that moved, so a later rename still finds the rest.
+        doc.rename("Construction", "Concrete", "Wall Concrete")
+        assert wall.construction_name == "Wall Concrete"
+
+    def test_construction_rename_leaves_layer_reference(self) -> None:
+        doc = new_document(version=(26, 1, 0))
+        wall = self._concrete(doc)
+        doc.rename("Construction", "Concrete", "Wall Concrete")
+        assert wall.construction_name == "Wall Concrete"
+        assert doc["Construction"]["Wall Concrete"].outside_layer == "Concrete"
+
+    def test_zone_rename_leaves_schedule_reference(self) -> None:
+        doc = new_document(version=(26, 1, 0))
+        doc.add("Zone", "Office")
+        doc.add("Schedule:Constant", "Office", hourly_value=1)
+        people = doc.add(
+            "People",
+            "P",
+            zone_or_zonelist_or_space_or_spacelist_name="Office",
+            number_of_people_schedule_name="Office",
+            activity_level_schedule_name="Office",
+            number_of_people_calculation_method="People",
+            number_of_people=3,
+        )
+        doc.rename("Zone", "Office", "Open Office")
+        assert people.zone_or_zonelist_or_space_or_spacelist_name == "Open Office"
+        assert people.number_of_people_schedule_name == "Office"
+        doc.rename("Schedule:Constant", "Office", "Office Occupancy")
+        assert people.zone_or_zonelist_or_space_or_spacelist_name == "Open Office"
+        assert people.number_of_people_schedule_name == "Office Occupancy"
+
+    def test_akin_field_follows_rename(self) -> None:
+        """A field EnergyPlus resolves more widely than its object_list follows the rename too.
+
+        ``SurfaceProperty:LocalEnvironment`` asks for ``SurfaceNames``, which a window is not in, and
+        EnergyPlus's own example files put a window there.
+        """
+        doc = new_document(version=(26, 1, 0))
+        doc.add("FenestrationSurface:Detailed", "Win", validate=False)
+        env = doc.add("SurfaceProperty:LocalEnvironment", "Env", exterior_surface_name="Win", validate=False)
+        doc.rename("FenestrationSurface:Detailed", "Win", "Window 1")
+        assert env.exterior_surface_name == "Window 1"
+
+    def test_removed_namesake_keeps_references(self) -> None:
+        """Removing the Material leaves the surfaces' edges to the Construction of the same name."""
+        doc = new_document(version=(26, 1, 0))
+        wall = self._concrete(doc)
+        doc["Construction"]["Concrete"].outside_layer = ""
+        doc.removeidfobject(doc["Material"]["Concrete"])
+        assert wall in doc.references.get_referencing("Concrete")
+        doc.rename("Construction", "Concrete", "Wall Concrete")
+        assert wall.construction_name == "Wall Concrete"
+
+    def test_contributed_list_follows_rename(self) -> None:
+        """A field pointing into a list that a contributing ``reference`` field fills follows too.
+
+        ``HVACTemplate:Zone:ConstantVolume.zone_name`` points at the Zone and re-declares it into
+        ``HVACTemplateConstantVolumeZones``, which the system's control-zone fields ask for.
+        """
+        from idfkit.validation import validate_document
+
+        doc = new_document(version=(26, 1, 0))
+        doc.add("Zone", "Space 5")
+        system = doc.add(
+            "HVACTemplate:System:ConstantVolume",
+            "AHU",
+            cooling_coil_control_zone_name="Space 5",
+            heating_coil_control_zone_name="Space 5",
+            validate=False,
+        )
+        template_zone = doc.add(
+            "HVACTemplate:Zone:ConstantVolume",
+            zone_name="Space 5",
+            template_constant_volume_system_name="AHU",
+            validate=False,
+        )
+        doc.rename("Zone", "Space 5", "Renamed Zone")
+        assert template_zone.zone_name == "Renamed Zone"
+        assert system.cooling_coil_control_zone_name == "Renamed Zone"
+        assert system.heating_coil_control_zone_name == "Renamed Zone"
+        assert [e for e in validate_document(doc).errors if e.code == "E009"] == []
 
 
 class TestIDFDocumentSchedules:
@@ -490,17 +610,15 @@ class TestGetIddGroupDict:
 
 
 def _refused(exc: Exception) -> list[str]:
-    """The keys an add() refusal names, whichever validate mode raised it."""
-    if isinstance(exc, ValidationFailedError):
-        return [str(e.field) for e in exc.errors if isinstance(e, ValidationError) and e.code == "W003"]
+    """The keys an add() refusal names."""
     assert isinstance(exc, InvalidFieldError)
     return [entry.name for entry in exc.refused]
 
 
-# validate=True reports an unknown key as W003 in ValidationFailedError; validate=False, which
-# skips value checks, still refuses it with InvalidFieldError. Neither stores it.
+# An unknown key raises InvalidFieldError, as update() and attribute access do, whether or not the
+# values are validated (validate=False skips value checks only). Neither mode stores it.
 REFUSAL_MODES = [
-    pytest.param(True, ValidationFailedError, id="validate"),
+    pytest.param(True, InvalidFieldError, id="validate"),
     pytest.param(False, InvalidFieldError, id="no-validate"),
 ]
 
@@ -589,6 +707,25 @@ class TestAddRefusesUnknownKeys:
         )
         assert len(w2.vertices) == 3
 
+    def test_misspelt_field_suggests_the_closest(self, empty_doc: IDFDocument) -> None:
+        """add(), update() and attribute access raise the same error, naming the field meant."""
+        with pytest.raises(InvalidFieldError, match="Did you mean 'ceiling_height'") as add_info:
+            empty_doc.add("Zone", "Z", ceiling_heigth=3.0)
+        assert add_info.value.suggestions == {"ceiling_heigth": "ceiling_height"}
+        zone = empty_doc.add("Zone", "Z")
+        with pytest.raises(InvalidFieldError, match="Did you mean 'ceiling_height'"):
+            zone.update(ceiling_heigth=3.0)
+        with pytest.raises(InvalidFieldError, match="Did you mean 'ceiling_height'"):
+            _ = zone.ceiling_heigth
+
+    @pytest.mark.parametrize("key", ["Ceiling_Height", "Ceiling Height"])
+    def test_spelling_hint_is_not_repeated(self, empty_doc: IDFDocument, key: str) -> None:
+        """A refusal line that already says how to spell the field gets no second "Did you mean"."""
+        with pytest.raises(InvalidFieldError, match="spell it 'ceiling_height'") as exc_info:
+            empty_doc.add("Zone", "Z", {key: 3.0})
+        assert "Did you mean" not in str(exc_info.value)
+        assert exc_info.value.suggestions == {}
+
     def test_name_in_fields_points_to_the_name_argument(self, empty_doc: IDFDocument) -> None:
         with pytest.raises(InvalidFieldError, match="name argument") as exc_info:
             empty_doc.add("Zone", "", {"name": "Z"}, validate=False)
@@ -629,9 +766,9 @@ class TestAddWithValidation:
         assert obj.name == "TestZone"
         assert len(empty_doc["Zone"]) == 1
 
-    def test_add_object_with_unknown_field_warns(self, empty_doc: IDFDocument) -> None:
-        # Unknown field should raise ValidationFailedError
-        with pytest.raises(ValidationFailedError) as exc_info:
+    def test_add_object_with_unknown_field_raises(self, empty_doc: IDFDocument) -> None:
+        # An unknown field raises InvalidFieldError, as update() does
+        with pytest.raises(InvalidFieldError) as exc_info:
             empty_doc.add("Zone", "TestZone", fake_field=123, validate=True)
 
         # Check the error message mentions the unknown field
@@ -677,7 +814,7 @@ class TestAddWithValidation:
     def test_validation_default_is_true(self, empty_doc: IDFDocument) -> None:
         # By default, validation is enabled to catch errors early
         with pytest.raises(ValidationFailedError):
-            empty_doc.add("Zone", "TestZone", unknown_param=42)
+            empty_doc.add("Zone", "TestZone", ceiling_height="tall")
 
 
 class TestDocumentProperties:
@@ -804,6 +941,48 @@ class TestRemoveIdfObjectEdgeCases:
         assert len(doc.cst.nodes) == nodes_before
 
 
+class TestCollectionRemove:
+    """``collection.remove(obj)`` removes the object from the document, as ``removeidfobject`` does."""
+
+    def test_remove_unregisters_references(self, simple_doc: IDFDocument) -> None:
+        construction = simple_doc["Construction"]["TestConstruction"]
+        simple_doc["Construction"].remove(construction)
+        assert "TestConstruction" not in simple_doc["Construction"]
+        assert construction not in simple_doc.get_referencing("TestMaterial")
+
+    def test_rename_no_longer_edits_removed_object(self, simple_doc: IDFDocument) -> None:
+        construction = simple_doc["Construction"]["TestConstruction"]
+        simple_doc["Construction"].remove(construction)
+        simple_doc["Material"]["TestMaterial"].name = "Renamed"
+        assert construction.outside_layer == "TestMaterial"
+
+    def test_remove_clears_cst_node(self, idf_file: Path) -> None:
+        doc = load_idf(str(idf_file), preserve_formatting=True)
+        assert doc.cst is not None
+        zone = doc["Zone"]["TestZone"]
+        doc["Zone"].remove(zone)
+        assert all(node.obj is not zone for node in doc.cst.nodes)
+        assert "Zone,\n  TestZone," not in write_idf(doc)
+
+    def test_remove_invalidates_schedule_cache(self, empty_doc: IDFDocument) -> None:
+        sched = empty_doc.add("Schedule:Constant", "S1", {"hourly_value": 1.0})
+        assert empty_doc.get_schedule("S1") is sched
+        empty_doc["Schedule:Constant"].remove(sched)
+        assert empty_doc.get_schedule("S1") is None
+
+    def test_remove_object_of_another_collection_is_ignored(self, simple_doc: IDFDocument) -> None:
+        material = simple_doc["Material"]["TestMaterial"]
+        simple_doc["Zone"].remove(material)
+        assert simple_doc["Material"]["TestMaterial"] is material
+        assert simple_doc.get_referencing("TestMaterial")
+
+    def test_remove_from_unpickled_document(self, simple_doc: IDFDocument) -> None:
+        doc = pickle.loads(pickle.dumps(simple_doc))  # noqa: S301
+        construction = doc["Construction"]["TestConstruction"]
+        doc["Construction"].remove(construction)
+        assert construction not in doc.get_referencing("TestMaterial")
+
+
 class TestNotifyNameChangeEdgeCases:
     """Tests for notify_name_change edge cases."""
 
@@ -825,13 +1004,15 @@ class TestNotifyNameChangeEdgeCases:
         zone.name = "NewName"
         assert empty_doc.getobject("Zone", "NewName") is zone
 
-    def test_rename_to_empty_string(self, empty_doc: IDFDocument) -> None:
-        empty_doc.add("Zone", "TestZone")
-        zone = empty_doc.getobject("Zone", "TestZone")
+    def test_rename_to_empty_string(self) -> None:
+        # A strict document refuses a blank Zone name (test_validation.TestRequiredName); a lax one stores it.
+        doc = new_document(strict=False)
+        doc.add("Zone", "TestZone")
+        zone = doc.getobject("Zone", "TestZone")
         assert zone is not None
         zone.name = ""
         assert zone.name == ""
-        assert "TESTZONE" not in empty_doc._collections["Zone"].by_name  # pyright: ignore[reportPrivateUsage]
+        assert "TESTZONE" not in doc._collections["Zone"].by_name  # pyright: ignore[reportPrivateUsage]
 
     def test_notify_name_change_obj_type_not_in_collections(self, empty_doc: IDFDocument) -> None:
         obj = IDFObject(obj_type="GhostType", name="Ghost")
@@ -890,6 +1071,123 @@ class TestGetReferencesAndSurfaces:
         names = [s.name for s in surfaces]
         assert "TestWall" in names
         assert "TestFloor" in names
+
+    def test_get_zone_surfaces_keeps_a_surface_added_under_another_spelling(self) -> None:
+        doc = new_document()
+        doc.add("Zone", "Z")
+        wall = IDFObject("BUILDINGSURFACE:DETAILED", "W", data={"surface_type": "Wall", "zone_name": "Z"})
+        doc.addidfobject(wall)
+        assert [s.name for s in doc.get_zone_surfaces("Z")] == ["W"]
+
+    def test_get_zone_surfaces_excludes_non_surfaces(self) -> None:
+        doc = new_document()
+        doc.add("Zone", "Z")
+        doc.add("Lights", "L", zone_or_zonelist_or_space_or_spacelist_name="Z", validate=False)
+        doc.add("ZoneHVAC:EquipmentConnections", "", zone_name="Z", validate=False)
+        assert doc.get_zone_surfaces("Z") == []
+
+    def test_get_zone_surfaces_excludes_boundary_object_of_other_zone(self) -> None:
+        doc = new_document()
+        doc.add("Zone", "A")
+        doc.add("Zone", "B")
+        doc.add(
+            "BuildingSurface:Detailed",
+            "A_Wall",
+            surface_type="Wall",
+            construction_name="",
+            zone_name="A",
+            outside_boundary_condition="Zone",
+            outside_boundary_condition_object="B",
+            validate=False,
+        )
+        assert doc.get_zone_surfaces("B") == []
+        assert [s.name for s in doc.get_zone_surfaces("A")] == ["A_Wall"]
+
+    @pytest.mark.parametrize(
+        "obj_type",
+        [
+            "BuildingSurface:Detailed",
+            "Wall:Detailed",
+            "Floor:Detailed",
+            "RoofCeiling:Detailed",
+            "Wall:Exterior",
+            "Wall:Adiabatic",
+            "Wall:Underground",
+            "Wall:Interzone",
+            "Roof",
+            "Ceiling:Adiabatic",
+            "Ceiling:Interzone",
+            "Floor:GroundContact",
+            "Floor:Adiabatic",
+            "Floor:Interzone",
+        ],
+    )
+    def test_get_zone_surfaces_includes_surface_type(self, obj_type: str) -> None:
+        doc = new_document()
+        doc.add("Zone", "Z")
+        doc.add(obj_type, "S", zone_name="Z", validate=False)
+        assert [(s.obj_type, s.name) for s in doc.get_zone_surfaces("Z")] == [(obj_type, "S")]
+
+    @pytest.mark.parametrize("version", [(8, 9, 0), (24, 1, 0), LATEST_VERSION])
+    def test_get_zone_surfaces_schema_sweep(self, version: tuple[int, int, int]) -> None:
+        """Every object type that can name a zone is tried; only the surfaces come back.
+
+        Guards against any regression that lets a non-surface referencer through, for every
+        type the schema knows, not only the handful named in the other tests.
+        """
+        doc = new_document(version=version)
+        schema = doc.schema
+        assert schema is not None
+        doc.add("Zone", "Z")
+        surface_types = set(schema.get_types_providing_reference("SurfaceNames"))
+        expected: set[tuple[str, str]] = set()
+        added = 0
+        for obj_type in schema.object_types:
+            if obj_type == "Zone":
+                continue
+            for field_name in schema.get_field_names(obj_type):
+                object_list = schema.get_field_object_list(obj_type, field_name)
+                if not object_list or "ZoneNames" not in object_list:
+                    continue
+                name = f"Obj{added}"
+                doc.add(obj_type, name if schema.has_name(obj_type) else "", {field_name: "Z"}, validate=False)
+                added += 1
+                if obj_type in surface_types and field_name == "zone_name":
+                    expected.add((obj_type, name))
+        # The sweep must actually exercise non-surface referencers, not just surfaces.
+        assert added > len(expected) + 10
+        assert expected, "no surface types found in schema"
+        assert {(s.obj_type, s.name) for s in doc.get_zone_surfaces("Z")} == expected
+
+    def test_get_zone_surfaces_from_parsed_idf(self, tmp_path: Path) -> None:
+        """References registered by the parser, not by add(), go through the same filter."""
+        idf = tmp_path / "zone.idf"
+        idf.write_text(
+            "Version, 24.1;\n"
+            "Zone, Z;\n"
+            "Zone, Other;\n"
+            "Wall:Exterior, W, , Z, 0, 90, 0, 0, 0, 3, 3;\n"
+            "BuildingSurface:Detailed, Partition, Wall, , Other, , Zone, Z, NoSun, NoWind, , 4,"
+            " 0,0,3, 0,0,0, 3,0,0, 3,0,3;\n"
+            "Lights, L, Z, , EquipmentLevel, 100;\n"
+        )
+        doc = load_idf(idf)
+        assert [(s.obj_type, s.name) for s in doc.get_zone_surfaces("Z")] == [("Wall:Exterior", "W")]
+        assert [s.name for s in doc.get_zone_surfaces("Other")] == ["Partition"]
+
+    def test_get_zone_surfaces_follows_rename(self) -> None:
+        doc = new_document()
+        zone = doc.add("Zone", "Old")
+        doc.add("Wall:Exterior", "W", zone_name="Old", validate=False)
+        zone.name = "New"
+        assert [s.name for s in doc.get_zone_surfaces("New")] == ["W"]
+        assert doc.get_zone_surfaces("Old") == []
+
+    def test_get_zone_surfaces_is_case_insensitive(self) -> None:
+        doc = new_document()
+        doc.add("Zone", "Office")
+        doc.add("Wall:Exterior", "W", zone_name="Office", validate=False)
+        assert [s.name for s in doc.get_zone_surfaces("OFFICE")] == ["W"]
 
 
 class TestDocumentDescribeUnknownType:
@@ -1121,7 +1419,7 @@ class TestIDFDocumentPickleAndDeepcopy:
     """Regression tests for #217: documents and objects must survive pickle and deepcopy."""
 
     @staticmethod
-    def _roundtrip(doc: IDFDocument) -> IDFDocument:
+    def _roundtrip(doc: AnyIDFDocument) -> AnyIDFDocument:
         return pickle.loads(pickle.dumps(doc))  # noqa: S301
 
     def test_pickle_roundtrip(self, simple_doc: IDFDocument) -> None:
@@ -1185,7 +1483,11 @@ class TestIDFDocumentPickleAndDeepcopy:
         assert original_span is not None
         assert doc.cst is not None
 
-        copiers = {"pickle": self._roundtrip, "deepcopy": copy.deepcopy, "copy": IDFDocument.copy}
+        copiers: dict[str, Callable[[AnyIDFDocument], AnyIDFDocument]] = {
+            "pickle": self._roundtrip,
+            "deepcopy": copy.deepcopy,
+            "copy": lambda d: d.copy(),
+        }
         copied = copiers[copier](doc)
         assert copied.cst is not None
         assert copied.cst is not doc.cst

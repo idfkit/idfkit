@@ -9,6 +9,520 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `IDFDocument.revision` counted the changes made to a document's objects and never moved on a
+  read, so a derived view can tell when its cached copy is stale
+  ([#269](https://github.com/idfkit/idfkit/pull/269)).
+- `SQLResult.component_sizes()`, `errors()`, `zones()` and `report_keys()` read the sizing rows,
+  the simulation messages, the zone multipliers and the reported variable keys, and `SQLResult`
+  opened its database with `PRAGMA query_only`
+  ([#269](https://github.com/idfkit/idfkit/pull/269)).
+
+### Changed
+
+- The `E004` message for a sizing keyword the field's schema does not name said that EnergyPlus
+  accepts either keyword from IDF, and named the one `write_epjson` writes
+  ([#269](https://github.com/idfkit/idfkit/pull/269)).
+
+## [1.3.0] - 2026-11-22
+
+### Added
+
+- `idfkit.versioned.DocumentTypeTarget` and `ReleaseBound` named what `as_type=`, `since=` and `before=`
+  took, and `idfkit.weather.GeocodingErrorKind` named `GeocodingError.kind`, where signatures had used
+  private aliases ([#362](https://github.com/idfkit/idfkit/pull/362)).
+
+### Changed
+
+- `SQLResult.get_timeseries_many()` read many series from a large results file faster, with the same
+  results, and `SQLResult` read a file's time steps once instead of at every call.
+  ([#366](https://github.com/idfkit/idfkit/pull/366))
+- The editor docstring of `add()` on a collection of an extensible type, such as
+  `doc["Schedule:Compact"].add(...)`, showed a runnable Python example of filling its extensible
+  group (`data=[{"field": "Through: 12/31"}, ...]`)
+  ([#368](https://github.com/idfkit/idfkit/pull/368)).
+- `schedules.values()` evaluated a `Schedule:Compact` many times faster, with identical results: it
+  finds each day's rule once and computes each rule's timestep values once per call.
+  ([#363](https://github.com/idfkit/idfkit/pull/363))
+
+### Fixed
+
+- Docstring cross-references, written as Sphinx roles that the API reference showed as raw text,
+  became links ([#362](https://github.com/idfkit/idfkit/pull/362)).
+- `values()` returned schedule values that differed from EnergyPlus's: `Interpolate: Average` ramped,
+  `No` and `Linear` read the start of each timestep rather than its end, and `Schedule:File`
+  interpolated between rows. They became EnergyPlus's `Schedule Value`, bit for bit.
+  ([#367](https://github.com/idfkit/idfkit/pull/367))
+- A holiday or custom day that a schedule gave no entry of its own took its weekday's value; it took
+  the `AllOtherDays` (or `AllDays`) value, as in EnergyPlus ([#367](https://github.com/idfkit/idfkit/pull/367)).
+- `values()` accepted a `timestep` that does not divide the hour and returned misaligned values; it
+  raised `ValueError` ([#367](https://github.com/idfkit/idfkit/pull/367)).
+- IDF files of `Table:OneIndependentVariable` and `Table:TwoIndependentVariables` (EnergyPlus 8.9 to
+  9.1) labelled the second and later groups `!- X Value 1 2`; they read `!- X Value 2`
+  ([#368](https://github.com/idfkit/idfkit/pull/368)).
+
+## [1.3.0-rc.2] - 2026-11-20
+
+### Added
+
+- `save()` and `save_idf()` warned with `FormattingLossWarning` when overwriting the commented IDF
+  file a document was read from without `preserve_formatting=True`, which drops its comments and
+  re-sorts its objects. ([#346](https://github.com/idfkit/idfkit/pull/346))
+- Surfaces with vertices read eppy's `area`, `azimuth`, `tilt`, `height`, `width` and `coords`, and
+  eppy's field spellings such as `Vertex_1_Xcoordinate` were accepted. `InvalidFieldError` gained a
+  `hint` that points eppy-only attributes to their idfkit replacement.
+  ([#344](https://github.com/idfkit/idfkit/pull/344))
+- `counter_clockwise_footprint()`, exported from `idfkit`, returned a footprint in the
+  counter-clockwise order `create_block()` expects, reversing a clockwise one.
+  ([#332](https://github.com/idfkit/idfkit/pull/332))
+- `ValidationError.obj` held the object an issue was found on, and objects of types without a Name
+  field printed by their first field (`HVACTemplate:Zone:IdealLoadsAirSystem(zone_name='B')`).
+  ([#332](https://github.com/idfkit/idfkit/pull/332))
+- `SQLResult.get_timeseries_many()` and `ESOResult.get_columns()` read several series in one scan of
+  the file, where a loop of `get_timeseries()` or `get_column()` calls scanned it once per series.
+  ([#337](https://github.com/idfkit/idfkit/pull/337))
+- `SimulationCache` took `max_bytes=` to evict least-recently-used entries, and gained `prune()` and
+  `size_bytes()`; entries no longer store a copy of the weather file. Eviction breaks hits read
+  without an `output_dir`, whose `run_dir` is the entry: give runs you keep an `output_dir`.
+  ([#337](https://github.com/idfkit/idfkit/pull/337))
+- `SimulationResult.cached` told a cache hit from a fresh run, and `environment_days(model)` with
+  `ProgressParser(environment_days=...)` gave a hand-built parser `percent` on EnergyPlus 26.1.
+  ([#336](https://github.com/idfkit/idfkit/pull/336))
+- `SimulationResult.raise_for_status()` (and `async_raise_for_status()`) raised `SimulationError` for a
+  failed run, quoting the fatal and first severe messages and the `.err` path; `ErrorReport.summary()`
+  quoted those messages too. ([#328](https://github.com/idfkit/idfkit/pull/328))
+- `SearchResult.variants` and `SpatialResult.variants` listed a station's TMYx datasets newest first,
+  `WeatherStation.dataset_years` and `station_key` told them apart and grouped them, and
+  `newest_first()` sorted them; `get_timeseries(environment="all")` read every environment.
+  ([#326](https://github.com/idfkit/idfkit/pull/326))
+- `SimulationJob` took `auto_migrate=`, so `simulate_batch()` and `async_simulate_batch()` could
+  migrate older models per job, as `simulate()` does.
+  ([#325](https://github.com/idfkit/idfkit/pull/325))
+- `plot_comfort_hours()` took `frequency=`, and read the hourly series when the zone temperature
+  was reported at several frequencies. ([#325](https://github.com/idfkit/idfkit/pull/325))
+- `load_idf()`, `load_epjson()` and `load_idf_with_diagnostics()` took `as_type=`, `since=` and
+  `before=`, as `as_version()` does, and returned the document typed for that release or range,
+  raising `TypeError` if the file was of another ([#309](https://github.com/idfkit/idfkit/pull/309)).
+- `IDFCollection.add(name, **fields)` became the typed way to create an object:
+  `doc.zones.add("Office", ceiling_height=3.0)` returned a `Zone`, its fields type-checked for the
+  document's release and the schema's defaults and docs shown in signature help and hover
+  ([#296](https://github.com/idfkit/idfkit/pull/296), [#297](https://github.com/idfkit/idfkit/pull/297)).
+- Extensible groups got `TypedDict` item types (`BuildingSurfaceDetailedVerticesItem`), so `add()`
+  and `update()` type-checked the keys and values of `vertices=[{...}]`
+  ([#297](https://github.com/idfkit/idfkit/pull/297)).
+- **Breaking:** `idfkit check` gained `C006`, an error on by default, for an object type, field
+  name or choice value passed to `add()` that no target release has; a run that passed before could
+  fail, so fix the name it suggests ([#296](https://github.com/idfkit/idfkit/pull/296),
+  [#300](https://github.com/idfkit/idfkit/pull/300)).
+- `idfkit check` became usable as a blocking CI gate: `# idfkit: ignore[RULE]` comments (`C005`
+  flags unused ones), `--targets all`, `--since`/`--before`, a `[tool.idfkit.check]` table in
+  `pyproject.toml`, directory paths and `--fail-on` ([#287](https://github.com/idfkit/idfkit/pull/287)).
+- `idfkit check` started reading literal names passed to `get_collection`: `C003` (error) reported a
+  name no target release has, and the opt-in `C004` suggested the typed `doc["Zone"]`
+  ([#287](https://github.com/idfkit/idfkit/pull/287), [#288](https://github.com/idfkit/idfkit/pull/288)).
+- `as_version(doc, since=..., before=...)` was added to narrow a document to a range of releases,
+  with matching `IDFDocumentSince<release>` and `IDFDocumentBefore<release>` types in
+  `idfkit.versioned` ([#283](https://github.com/idfkit/idfkit/pull/283)).
+- `idfkit.versions.releases_between(since, before)` and `find_release(version)` were added
+  ([#292](https://github.com/idfkit/idfkit/pull/292), [#295](https://github.com/idfkit/idfkit/pull/295)).
+- `new_document(IDFDocumentV9_4)` created a model of that release, typed for it
+  ([#290](https://github.com/idfkit/idfkit/pull/290)).
+- `migrate()` and `async_migrate()` accepted a release's document type as `target_version` and
+  typed the result for it; `idfkit.versioned.ReleaseDocumentT` was added for code generic over one
+  release ([#285](https://github.com/idfkit/idfkit/pull/285)).
+- `IDFCollection.referencing(name_or_object)` was added: the collection's objects that reference a
+  name, typed as the collection's class ([#284](https://github.com/idfkit/idfkit/pull/284)).
+- `validate_document` started warning (`W004`) about an `Output:Diagnostics`,
+  `Output:Table:SummaryReports`, `OutdoorAir:NodeList` or `EnergyManagementSystem:GlobalVariable`
+  with no (or only blank) entries, which IDF cannot write ([#279](https://github.com/idfkit/idfkit/pull/279)).
+- The typed `doc.zones.add(...)` / `doc["Zone"].add(...)` took `validate=False`, as `doc.add()` does,
+  to skip validation while type-checking the fields ([#304](https://github.com/idfkit/idfkit/pull/304)).
+- `TabularRow.as_float()` and `SQLResult.get_tabular_float()` read a tabular cell as a number, raising
+  `ValueError` naming the cell for non-numeric text.
+  ([#347](https://github.com/idfkit/idfkit/pull/347))
+- `simulate_batch()`, `async_simulate_batch()` and `async_simulate_batch_stream()` took `fail_fast=True`
+  to stop at the first failed job: queued jobs never started, running EnergyPlus processes were killed,
+  and the stopped jobs came back in `BatchResult.cancelled` (`SimulationResult.cancelled`), not raised.
+  ([#351](https://github.com/idfkit/idfkit/pull/351))
+- `set_default_constructions()` took `roof_construction=`, `floor_construction=` and
+  `ceiling_construction=`, so roofs, floors and ceilings no longer had to share the wall
+  construction; each falls back to `construction_name`.
+  ([#354](https://github.com/idfkit/idfkit/pull/354))
+
+### Changed
+
+- The bundled `developing-with-idfkit` reference created objects through typed collections
+  (`doc.zones.add(...)`), and its splitter, mixer and fan examples passed the required fields they
+  had left out. ([#355](https://github.com/idfkit/idfkit/pull/355))
+- **Breaking:** leaving a `with simulate(...) as result:` block deleted the temporary run directory
+  idfkit made when no `output_dir` was given; pass `output_dir` to keep the files.
+  `SimulationResult.cleanup()`, `async with` and `BatchResult.cleanup()` did the same, never
+  touching a caller's directory. A run that raised deleted that directory at once.
+  ([#350](https://github.com/idfkit/idfkit/pull/350))
+- **Breaking:** `SimulationResult.sql`, `csv`, `eso`, `mtr`, `html` and `variables` (and their `async_*`
+  forms) no longer returned `None`: a missing file raised `OutputNotFoundError` naming the output to add
+  or the `.err` to read; test with `result.sql_path is None` instead.
+  ([#348](https://github.com/idfkit/idfkit/pull/348))
+- `TabularRow.value` (from `get_tabular_data()`) and `get_tabular_value()` returned the cell text without
+  the whitespace EnergyPlus pads it with, and `""` instead of `None` for a NULL cell.
+  ([#347](https://github.com/idfkit/idfkit/pull/347))
+- `StationIndex.search()` ranked stations whose name starts with the query above those that contain it
+  later on, so `"london"` lists London City and Gatwick before East London, South Africa. Name-match
+  scores changed value; exact WMO matches still score 1.0.
+  ([#353](https://github.com/idfkit/idfkit/pull/353))
+- Every public module declared `__all__`, so `from idfkit.geometry import *` and autocompletion offered
+  the module's API instead of its imports and internals (`Any`, `cast`, `math`, `logger`).
+  ([#352](https://github.com/idfkit/idfkit/pull/352))
+- **Breaking:** `add()` and, in a strict document, renaming refused a blank name on a type whose schema
+  requires one (`ValidationFailedError`), and `validate_document` reported it; give the object its name
+  when adding it. eppy's `newidfobject(type)` still creates the object nameless.
+  ([#342](https://github.com/idfkit/idfkit/pull/342))
+- pyright reported an undeclared name on an unnarrowed type whose releases differ (`AnyLights`) against
+  `_NotAFieldInEveryRelease_TypoOrNarrowWithAsVersion`, since it may be a real field of some releases;
+  load with `as_type=` to reach it. ([#342](https://github.com/idfkit/idfkit/pull/342))
+- **Breaking:** in a strict document (the default), assigning a field or calling `update()` checked
+  the value as `add()` does and raised `ValidationFailedError` for a wrong type, unlisted choice or
+  out-of-range number; open with `strict=False` to store such values.
+  ([#341](https://github.com/idfkit/idfkit/pull/341))
+- **Breaking:** `SQLResult.get_tabular_data()` (and so `plot_energy_balance()`) raised
+  `ResultLookupError` with the closest spellings when a filter matched nothing, or said to add
+  `Output:Table:SummaryReports` when the database had no tabular reports, instead of returning `[]`;
+  catch `ResultLookupError` where `[]` meant "not found".
+  ([#341](https://github.com/idfkit/idfkit/pull/341))
+- An object type another bundled release has (`Space` on 9.4, `Lights:Definition` on 26.1) was
+  reported as missing from the document's release, with the release that added or removed it and how
+  to reach one, instead of `Unknown object type` or a bare `AttributeError`.
+  ([#341](https://github.com/idfkit/idfkit/pull/341))
+- **Breaking:** `IDFDocument`'s stub dropped its catch-all `__getattr__`, so a misspelled accessor
+  (`doc.zonez`) became a pyright/mypy error; raw spellings (`doc.zone`, `doc.Site_Location`) still
+  resolved at run time but were untyped errors too: use `doc.zones` or `doc["Site:Location"]`.
+  ([#340](https://github.com/idfkit/idfkit/pull/340))
+- **Breaking:** `MigrationReport.migrated_model` was never `None`: a no-op migration returned a copy
+  of the input, so `migrate(doc, version).migrated_model` was always a document; test
+  `not report.steps` to detect a no-op. ([#340](https://github.com/idfkit/idfkit/pull/340))
+- **Breaking:** `simulate()` and `async_simulate()` without `annual` or `design_day` refused a model
+  with neither a `RunPeriod` nor a sizing period (as `new_document()` makes), naming the fix, where
+  EnergyPlus reported success with no results; a non-document model raised `TypeError`.
+  ([#340](https://github.com/idfkit/idfkit/pull/340))
+- **Breaking:** NaN and infinity were refused: assignment, `add()` and `update()` raised
+  `InvalidFieldError` naming the field, `validate_document()` reported `E003`, the writers raised
+  `ValueError` instead of writing `nan`/`NaN`, and the loaders no longer read them as numbers. Fill
+  missing values (`fillna`) before assigning. ([#346](https://github.com/idfkit/idfkit/pull/346))
+- **Breaking:** `write_idf()` and `save_idf()` raised `ValueError` naming the object and field for a
+  value holding `,`, `;` or `!`, which IDF cannot express, instead of writing a file that did not
+  read back; rename it or save as epJSON. ([#345](https://github.com/idfkit/idfkit/pull/345))
+- `save_idf()` kept a CRLF file's line endings, in edited and added objects too, and took `newline=`
+  to choose them. ([#345](https://github.com/idfkit/idfkit/pull/345))
+- **Breaking:** eppy-compatible `fieldvalues`/`fieldnames` took eppy's layout: type key first, then
+  Name, eppy's spellings (`Outside_Layer`), extensible groups flattened and trailing blanks trimmed.
+  Indexes shift by one, and `fieldnames` are no longer `obj.data` keys: read `obj.field_order` for those.
+  ([#344](https://github.com/idfkit/idfkit/pull/344))
+- `newidfobject()` accepted eppy's field spellings (`Specific_Heat=`) and no longer validated on
+  creation, so eppy's create-blank-then-fill idiom works; pass `validate=True` to check at once.
+  ([#343](https://github.com/idfkit/idfkit/pull/343))
+- `migrate()` and `async_migrate()` reused an earlier migration of the same content with the same
+  EnergyPlus install, held in memory, so repeated `auto_migrate=True` runs of one model skipped the
+  transition binaries; `cache=False` and `clear_migration_cache()` opted out.
+  ([#332](https://github.com/idfkit/idfkit/pull/332))
+- **Breaking:** `load_epjson()` raised `IDFParseError` for a field no EnergyPlus release has, such as
+  `ceiling_hieght`, naming the closest field; pass `strict_parsing=False` to keep such keys.
+  ([#331](https://github.com/idfkit/idfkit/pull/331))
+- **Breaking:** `load_epjson()` and `parse_epjson()` raised `IDFParseError` for an unknown object
+  type, as `load_idf()` does, instead of loading it, and suggested the closest type; pass
+  `strict_parsing=False` to skip such types. ([#330](https://github.com/idfkit/idfkit/pull/330))
+- Removing an object kept the references pointing at its name: `get_referencing()` and
+  `is_referenced()` reported the objects that still name it, and a later rename of a same-named object
+  of another type reached them. ([#331](https://github.com/idfkit/idfkit/pull/331))
+- **Breaking:** `set_default_constructions()` left windows and glass doors unset unless given
+  `window_construction=`, since EnergyPlus refuses the opaque construction it had assigned them.
+  ([#330](https://github.com/idfkit/idfkit/pull/330))
+- `idfkit migrate` targeted the installed EnergyPlus by default instead of the newest bundled
+  schema, and a chain the installation has no transition binary for failed before running any step.
+  ([#330](https://github.com/idfkit/idfkit/pull/330))
+- **Breaking:** `calculate_zone_floor_area()` and the other zone helpers, and the model views'
+  `zones=`, raised `ObjectNotFoundError` (a `KeyError`) for an unknown zone instead of returning `0.0`
+  or an empty figure, and `zones=` raised `TypeError` for a bare string; catch `KeyError` and pass
+  `zones=[name]`. They also accepted a `Zone` object.
+  ([#329](https://github.com/idfkit/idfkit/pull/329))
+- **Breaking:** `evaluate()` and `values()` raised `MalformedScheduleError` for a `Schedule:Compact`
+  not covering the year through `12/31` or a day through `Until: 24:00`, which EnergyPlus stops on;
+  check `compact_problems()` first. `validate_document()` reported it (`E011`) and values outside
+  `ScheduleTypeLimits` (`E012`). ([#329](https://github.com/idfkit/idfkit/pull/329))
+- **Breaking:** `simulate(design_day=True)` and `async_simulate()` refused a model with no
+  `SizingPeriod:DesignDay` before starting EnergyPlus, naming `DesignDayManager.apply_to_model()`
+  and `apply_ashrae_sizing()` as the fix. ([#329](https://github.com/idfkit/idfkit/pull/329))
+- **Breaking:** `HTMLTable` read the first row of an EnergyPlus table, whose headers are `<td>` cells,
+  as its `header`, so `to_dict()` returned the data; `rows[0]` became the first data row.
+  ([#335](https://github.com/idfkit/idfkit/pull/335))
+- `simulate_batch()` and `async_simulate_batch()` raised `ValueError` up front when given `fs=` and a
+  job without `output_dir`, instead of returning a failed result per job.
+  ([#335](https://github.com/idfkit/idfkit/pull/335))
+- A batch job refused before EnergyPlus ran carried the reason in `SimulationResult.refusal`, shown in
+  its repr, `errors` and `raise_for_status()`, and read no stale files from `output_dir`; one that timed
+  out still read its run's outputs.
+  ([#335](https://github.com/idfkit/idfkit/pull/335), [#359](https://github.com/idfkit/idfkit/pull/359))
+- Validation error `E009` quoted the reference as typed instead of uppercased, named the reference
+  list it was looked up in and suggested the closest declared names.
+  ([#328](https://github.com/idfkit/idfkit/pull/328))
+- `SimulationResult`'s repr left out `stdout` and `stderr`.
+  ([#328](https://github.com/idfkit/idfkit/pull/328))
+- **Breaking:** `ESOResult.get_column()` and `CSVResult.get_column()` raised `ResultLookupError`
+  (a `KeyError`) with the closest names, and when several keys or frequencies matched, as
+  `SQLResult.get_timeseries()` does, instead of returning `None` or an arbitrary column; pass
+  `key_value=` or `frequency=`. ([#334](https://github.com/idfkit/idfkit/pull/334))
+- `SimulationJob` was typed to take a loaded document and any sequence of `extra_args`, and
+  `simulate_batch(progress=)` a `BatchProgressCallback`; a path model, or a callback that cannot take
+  the four keywords, raised `TypeError` before any job ran.
+  ([#334](https://github.com/idfkit/idfkit/pull/334))
+- **Breaking:** `SQLResult.get_timeseries()` with the default `key_value="*"` raised
+  `ResultLookupError` listing the keys when a variable was reported for several, instead of returning
+  an arbitrary one; pass `key_value=` (or `frequency=` for several frequencies).
+  ([#325](https://github.com/idfkit/idfkit/pull/325))
+- `SQLResult.get_timeseries()` and `get_tabular_value()` raised `ResultLookupError` (a `KeyError`)
+  naming the closest variable, key or report and the reported keys; variable names matched
+  case-insensitively, as keys did. ([#325](https://github.com/idfkit/idfkit/pull/325))
+- **Breaking:** `SQLResult.get_timeseries()` and `to_dataframe()` read only the run period by
+  default (the design days when there is none) instead of both, concatenated; pass
+  `environment="all"` for both. An environment with no data raised `ResultLookupError`.
+  ([#326](https://github.com/idfkit/idfkit/pull/326))
+- **Breaking:** `StationIndex.search()` and `nearest()` returned one hit per station, its newest
+  TMYx dataset as `.station` and all of them in `.variants`, instead of one hit per dataset, oldest
+  first; iterate `.variants` for every dataset. ([#326](https://github.com/idfkit/idfkit/pull/326))
+- `VersionMismatchError` named its fixes: `new_document(version=...)` at the installed release or
+  installing the model's, and `auto_migrate=True` for an older model.
+  ([#325](https://github.com/idfkit/idfkit/pull/325))
+- **Breaking:** `add()` with a field the type does not have raised `InvalidFieldError`, as `update()`
+  does, instead of `ValidationFailedError` (`W003`); catch `InvalidFieldError`.
+  ([#324](https://github.com/idfkit/idfkit/pull/324))
+- `InvalidFieldError` and `UnknownObjectTypeError` named the closest field or object type
+  ("Did you mean 'ceiling_height'?"), as attribute access and `idfkit check` already did.
+  ([#324](https://github.com/idfkit/idfkit/pull/324))
+- A missing object name in `doc["Zone"]["name"]`, `doc.rename()` and the dotted `doc.update()`
+  raised `ObjectNotFoundError` (a `KeyError` and `IdfKitError`) naming the closest existing names
+  and listing the others, instead of a bare quoted `KeyError`.
+  ([#327](https://github.com/idfkit/idfkit/pull/327))
+- **Breaking:** `idfkit.thermal` functions and `construction_to_svg()` raised `DanglingReferenceError`
+  (with the closest material) for a layer naming no material, instead of leaving it out, and
+  `ValueError` for a layered construction outside a document, instead of 0.0; fix the layer name.
+  ([#327](https://github.com/idfkit/idfkit/pull/327))
+- **Breaking:** for type checking, the loaders returned `AnyIDFDocument` instead of `IDFDocument`,
+  so a model of unstated release was no longer checked as the latest one; state its release with
+  `as_type=` or `since=` when loading, or with `as_version()` ([#309](https://github.com/idfkit/idfkit/pull/309)).
+- `doc["Zoen"]`, `get_collection(...)` and the eppy lookups warned `idfkit.exceptions.UnknownObjectTypeWarning`,
+  naming the closest type, for a type name in no bundled release, instead of silently returning an empty
+  collection; suites run with `filterwarnings = error` failed on such reads ([#310](https://github.com/idfkit/idfkit/pull/310)).
+- **Breaking:** choice values were read and stored in the schema's spelling whatever the source's
+  case (`WALL` read `"Wall"`), so the `Literal` types held on files you did not write; compare with
+  the schema's spelling or `.casefold()`, or pass `normalize_choices=False` to keep values as written
+  ([#306](https://github.com/idfkit/idfkit/pull/306)).
+- **Breaking:** for type checking, a type a model holds at most one of (`Building`, `Timestep`,
+  `Output:SQLite`, ...) was reached by its singular, `doc.building`, which still returned the collection.
+  Replace `doc.output_sqlites` with `doc.output_sqlite`; for `Version`, use `doc["Version"]` ([#308](https://github.com/idfkit/idfkit/pull/308)).
+- **Breaking:** for type checking, an extensible group key that every release requires lost its
+  `| None` (`vertex.vertex_z_coordinate` and `p["vertex_z_coordinate"]` from `as_list()` became
+  `float`), and a group dict without one became an error; delete the `is None` guards ([#312](https://github.com/idfkit/idfkit/pull/312)).
+- **Breaking:** reading such a key from a group that lacks it, or calling `as_dict()` or `as_list()`
+  on it, raised `MissingRequiredFieldError` instead of giving `None` or an incomplete dict; use the
+  new `group.get(key)` to test whether it is set ([#312](https://github.com/idfkit/idfkit/pull/312)).
+- **Breaking:** validation reported a group missing a required key as `E001`, so `add()` refused a
+  vertex without its z coordinate; pass `validate=False` to store one anyway ([#312](https://github.com/idfkit/idfkit/pull/312)).
+- **Breaking:** for type checking, a field that every release having it requires with no default
+  lost its `| None` (`material.thickness` became a `float`), so assigning `None` became an error;
+  delete the `is None` guards pyright strict now flags ([#303](https://github.com/idfkit/idfkit/pull/303)).
+- **Breaking:** reading such a field from an object that lacks it raised the new
+  `MissingRequiredFieldError` (an `AttributeError`) instead of returning `None`; use
+  `obj.get(field)` to test whether it is set ([#303](https://github.com/idfkit/idfkit/pull/303)).
+- **Breaking:** for type checking, `""` stopped being a value of any field type; clear a field
+  with `None` ([#303](https://github.com/idfkit/idfkit/pull/303)).
+- **Breaking:** for type checking, document types stopped being `TypedDict`s. Use
+  `doc.get_collection(name)` for a non-literal name, `as_version` instead of `"Space" in doc` to
+  narrow, and `doc.collections` instead of `dict(doc)` or a `Mapping` parameter; a
+  `# pyright: ignore[reportGeneralTypeIssues]` on a lookup stopped applying ([#286](https://github.com/idfkit/idfkit/pull/286)).
+- **Breaking:** for type checking, `MigrationReport` became generic and a migration to a version
+  string or tuple was typed `AnyIDFDocument`; name the target by its document type or narrow with
+  `as_version` ([#285](https://github.com/idfkit/idfkit/pull/285)).
+- **Breaking:** for type checking, `ExtensibleList.as_list()` returned the group's item type
+  instead of `list[dict[str, Any]]`, and `vertices=` and other group arguments stopped taking a
+  `list[dict]`; annotate with the item type and read keys with `.get()`
+  ([#297](https://github.com/idfkit/idfkit/pull/297)).
+- **Breaking:** for type checking, some older-release collections came to hold a narrower
+  per-range class (25.1's `BuildingSurface:Detailed` holds `BuildingSurfaceDetailed_v25_1_to_v26_1`);
+  retype annotations that named the broader class ([#297](https://github.com/idfkit/idfkit/pull/297)).
+- **Breaking:** `idfkit check` reported a literal once, not once per release, listing the releases
+  that lack it in a new `missing_in` field (JSON, SARIF); `to_version` became the earliest of them
+  ([#300](https://github.com/idfkit/idfkit/pull/300)).
+- **Breaking:** `idfkit check` (exit status 2) and `idfkit migrate --to` refused a release idfkit
+  does not support, where `check` used the closest release and `migrate` the latest ([#287](https://github.com/idfkit/idfkit/pull/287),
+  [#295](https://github.com/idfkit/idfkit/pull/295)).
+- `idfkit check` continued past a file it could not parse, and `check_compatibility` gained
+  `select`, `ignore`, `suppressions` and `package`, honouring suppression comments by default
+  ([#287](https://github.com/idfkit/idfkit/pull/287)).
+- Type-checker errors named the mistake for a misspelled object type or field
+  (`_NotAFieldOfThisObjectType`), and mypy reported a bad `doc[...]` in one line instead of ~880
+  ([#296](https://github.com/idfkit/idfkit/pull/296), [#302](https://github.com/idfkit/idfkit/pull/302)).
+- The `as_version` docs gained a warning that a tuple of release types must name the latest release
+  by its own type (`IDFDocumentV26_2`), not `IDFDocument` ([#282](https://github.com/idfkit/idfkit/pull/282)).
+- The `CSVResult` docs stated that a CSV series joins every environment (design days and run
+  period), since the file has no environment markers, and pointed to `result.sql` or
+  `result.eso` (`environment_index=`) for a single environment.
+  ([#349](https://github.com/idfkit/idfkit/pull/349))
+
+### Deprecated
+
+- The plural accessor of such a type (`doc.output_sqlites`, `doc.buildings`) was deprecated: it still
+  worked with a `DeprecationWarning`, and pyright strict reported it as an error ([#308](https://github.com/idfkit/idfkit/pull/308)).
+
+- **Breaking:** `IDFCollection.add(obj)` was deprecated and became a type error; it still ran,
+  with a `DeprecationWarning`, but raised `TypeError` for fields passed beside the object, which it
+  used to drop. Use `doc.addidfobject(obj)` ([#296](https://github.com/idfkit/idfkit/pull/296),
+  [#297](https://github.com/idfkit/idfkit/pull/297)).
+
+### Fixed
+
+- `idfkit check` kept a version guard when the `if` test rebound the guarded document with `:=`,
+  missing a `C001` in the body ([#321](https://github.com/idfkit/idfkit/pull/321)).
+- `as_version()` given several types matched the release against one and strictness against
+  another, so it could accept a non-strict document as strict or refuse a matching one
+  ([#320](https://github.com/idfkit/idfkit/pull/320)).
+- `SimulationResult` read a previous run's `eplus.err` and `eplusTable.htm` when a run with
+  `output_suffix="L"` or `"D"` reused its `output_dir`, and could take `eplus_perflog.csv` for the CSV;
+  `from_directory()` gained `output_suffix=` ([#319](https://github.com/idfkit/idfkit/pull/319)).
+- `write_idf(doc, path)` and `write_epjson(doc, path)` raised an error naming `save_idf` or `save_epjson`,
+  where they had returned text, written no file and said nothing (or failed with an unrelated `TypeError`).
+  `write_epjson()` and `save_epjson()` take an indent as `json.dumps` does: an int, a whitespace string or `None`.
+  ([#342](https://github.com/idfkit/idfkit/pull/342))
+- `find_energyplus(version=...)` named the installs it found at other versions, and how to proceed, instead of
+  reporting no EnergyPlus at all; searched paths were listed once each.
+  ([#339](https://github.com/idfkit/idfkit/pull/339))
+- **Breaking:** `new_document()`, `get_schema()`, `load_idf(version=)`, `is_supported_version()` and
+  `find_closest_version()` raised `TypeError` naming the tuple for a version string such as `"26.1"`, instead
+  of `UnsupportedVersionError`, a garbled error or `False`; pass a `(major, minor, patch)` tuple.
+  ([#339](https://github.com/idfkit/idfkit/pull/339))
+- **Breaking:** `load_idf()` on epJSON and `load_epjson()` on IDF raised the new `FileFormatError` (a
+  `ValueError`), naming the other loader; `load_epjson()` no longer raised `json.JSONDecodeError` for IDF text.
+  ([#339](https://github.com/idfkit/idfkit/pull/339))
+- **Breaking:** `save_idf()` (and `doc.save()`) raised `ValueError` for a `.epJSON`/`.json` path, and
+  `save_epjson()` for `.idf`, instead of writing the wrong format; write epJSON with `save_epjson()`.
+  Swapped arguments raised `TypeError`. ([#339](https://github.com/idfkit/idfkit/pull/339))
+- `migrate()` renamed output variables, meters and EMS sensors again: the transition tables
+  (`Report Variables X to Y.csv`) were not staged, so every step skipped those renames and still
+  succeeded. A step that cannot find its table now logs a warning.
+  ([#346](https://github.com/idfkit/idfkit/pull/346))
+- `validate_document()` now says a number was expected when text fails a numeric field that also
+  takes `Autocalculate`, instead of listing only the allowed words.
+  ([#345](https://github.com/idfkit/idfkit/pull/345))
+- A lossless rewrite of a CRLF file kept the blank line after an edited object, and an added object
+  followed the last one after a blank line. ([#345](https://github.com/idfkit/idfkit/pull/345))
+- A `Version,x;` inside a `!` comment no longer chose the schema in `load_idf()` and
+  `get_idf_version()`, which misread the file against another release; the real `Version` object does.
+  ([#343](https://github.com/idfkit/idfkit/pull/343))
+- `load_idf()` read UTF-8 files as latin-1, garbling non-ASCII names in lookups and epJSON exports. It
+  now detects UTF-8 (dropping a byte-order mark), else latin-1, takes `encoding=`, and `save_idf()` and
+  `IDFWriter.write_to_file()` write a model back in the encoding it was read in.
+  ([#343](https://github.com/idfkit/idfkit/pull/343))
+- `write_idf()` padded `HVACTemplate:*` and `GroundHeatTransfer:*` objects to their schema `min_fields`
+  with blank fields, so templates built in code expand instead of stopping `ExpandObjects`.
+  ([#333](https://github.com/idfkit/idfkit/pull/333))
+- `expand_objects()`, `doc.expand()`, `run_slab_preprocessor()` and `run_basement_preprocessor()` raised
+  `ExpandObjectsError` when `ExpandObjects` reported a fatal error, instead of returning a partial model.
+  ([#333](https://github.com/idfkit/idfkit/pull/333))
+- `validate_document()` no longer reported `E009` for EnergyPlus's built-in fluids where it resolves them or for
+  references in fields the object's mode leaves unused, and reported a missing `ScheduleTypeLimits`
+  as the warning `W006`, since EnergyPlus runs such models.
+  ([#333](https://github.com/idfkit/idfkit/pull/333))
+- `create_block()`, `ZonedBlock` and `add_shading_block()` reversed a clockwise footprint instead of
+  silently building an inside-out block, and raised `ValueError` for one with no area;
+  `validate_document()` warned (`W005`) about a floor facing up or a roof facing down.
+  ([#332](https://github.com/idfkit/idfkit/pull/332))
+- Renaming an object no longer rewrote references to a same-named object of another type, such as
+  surfaces naming a Construction called like its renamed Material.
+  ([#331](https://github.com/idfkit/idfkit/pull/331))
+- `validate_document()` reported `E009` for a reference to an object of the wrong type, such as a
+  schedule field naming a Zone or a day schedule, or a zone field naming a ZoneList.
+  ([#331](https://github.com/idfkit/idfkit/pull/331))
+- `validate_document()` reported a window whose construction has only opaque layers (`E013`),
+  which EnergyPlus stops on. ([#330](https://github.com/idfkit/idfkit/pull/330))
+- A failed migration step no longer repeated its versions and process output in the error message.
+  ([#330](https://github.com/idfkit/idfkit/pull/330))
+- `Schedule:Compact` keywords written without a colon (`Through 12/31`, `Until 24:00`) were read.
+  ([#329](https://github.com/idfkit/idfkit/pull/329))
+- Ctrl-C or an exception in the caller stopped `simulate_batch()` only after every queued job had run;
+  it now cancels queued jobs and kills running EnergyPlus, preprocessor and transition processes, as
+  cancelling an `async_simulate()` task or closing `async_simulate_batch_stream()` now does too.
+  ([#338](https://github.com/idfkit/idfkit/pull/338))
+- `TimeSeriesResult`, `ESOColumn`, `CSVColumn` and `CSVResult` printed every value in their repr
+  (about 500 KB for an hourly annual series); they now print a one-line summary.
+  ([#338](https://github.com/idfkit/idfkit/pull/338))
+- `simulate()` and `async_simulate()` with `fs=` deleted their local temp directory after uploading,
+  and no longer uploaded the copy of the weather file.
+  ([#337](https://github.com/idfkit/idfkit/pull/337))
+- `simulate()` and `async_simulate()` copied a cache hit into `output_dir`, as a fresh run fills it;
+  a hit had ignored `output_dir` and returned the cache entry as `run_dir`.
+  ([#336](https://github.com/idfkit/idfkit/pull/336))
+- Progress events carried `percent` on EnergyPlus releases that omit the period's end date (26.1),
+  and the `"complete"` phase fired, so `on_progress="tqdm"` no longer sat at 0%.
+  ([#336](https://github.com/idfkit/idfkit/pull/336))
+- `plot_energy_balance()` no longer added the `Water` column (m3) into the energy bars, and labelled
+  the axis with the report's unit (kBtu for IP reports) instead of always GJ.
+  ([#336](https://github.com/idfkit/idfkit/pull/336))
+- `simulate(fs=LocalFileSystem(), output_dir=...)` and its async counterpart failed after the run
+  when `output_dir` did not exist; local file systems created parent directories, as S3 needs none.
+  ([#335](https://github.com/idfkit/idfkit/pull/335))
+- `simulate()` and `async_simulate()` with both `cache=` and `fs=` uploaded a cache hit to
+  `output_dir` and cached a miss; a hit had uploaded nothing, and a miss was never stored.
+  ([#334](https://github.com/idfkit/idfkit/pull/334))
+- `doc[obj_type].remove(obj)` removed the object from the document as `removeidfobject()` does;
+  it had left the object in the reference graph, so `get_referencing()` still reported it.
+  ([#328](https://github.com/idfkit/idfkit/pull/328))
+- `simulate(annual=True)` and `async_simulate(annual=True)` raised `SimulationError` for a model
+  with no `RunPeriod`, where EnergyPlus simulated nothing and reported success; `get_timeseries()`
+  raised `ResultLookupError` for such a run instead of returning an empty series.
+  ([#327](https://github.com/idfkit/idfkit/pull/327))
+- `DesignDayManager.from_station(dataset=...)` downloaded the dataset named (`"2009-2023"`), and
+  raised `ValueError` listing the station's datasets, instead of ignoring it.
+  ([#326](https://github.com/idfkit/idfkit/pull/326))
+- `SQLResult.list_variables()` gave a meter's key as `""`, not `"None"`, so its entries could be
+  passed back to `get_timeseries()`. ([#326](https://github.com/idfkit/idfkit/pull/326))
+- `str()` of an `UnknownObjectTypeError` showed the quoted `KeyError` repr, with a literal `\n`,
+  instead of the message; `ValidationFailedError`'s header counted warnings as errors.
+  ([#324](https://github.com/idfkit/idfkit/pull/324))
+- An object missing its `;` before the next object, which loaded with that object inside a field,
+  was logged as a warning and returned by `load_idf_with_diagnostics()` as a `ParseError` finding.
+  ([#324](https://github.com/idfkit/idfkit/pull/324))
+- The bundled `developing-with-idfkit` reference's ceiling-height examples treated a whole-number
+  height such as `3`, stored as an `int`, as missing; they accepted any number
+  ([#311](https://github.com/idfkit/idfkit/pull/311)).
+- `SimulationResult.errors` came back empty for runs that had failed with severe errors when the model had
+  `Output:SQLite`, because it could read `eplusSqlite.err` instead of `eplus.err`; `csv` could likewise read
+  `eplusMeter.csv`. The lookup came to find each output by name in every `output_suffix` style
+  ([#314](https://github.com/idfkit/idfkit/pull/314)).
+- `add()` and `load_epjson()` stored a blank value (`""`, epJSON `null`) as set instead of leaving
+  the field unset, as the IDF parser did ([#183](https://github.com/idfkit/idfkit/issues/183),
+  [#303](https://github.com/idfkit/idfkit/pull/303)).
+- `IDFDocument.get_zone_surfaces()` returned every object naming the zone, not only the zone's own
+  heat-transfer surfaces; `get_referencing()` still returns them all ([#289](https://github.com/idfkit/idfkit/pull/289)).
+- Documents returned by `migrate()`, `expand_objects()` and the preprocessors pointed `filepath` at
+  a deleted scratch file; they came to have none, so save them to an explicit path
+  ([#293](https://github.com/idfkit/idfkit/pull/293)).
+- `migrate()`, `async_migrate()`, `plan_migration_chain()` and `simulate(auto_migrate=True)`
+  failed on a `Version, 9.0;` model instead of resolving 9.0 to 9.0.1 ([#292](https://github.com/idfkit/idfkit/pull/292)).
+- A migrated document lost the source's `strict=False` setting ([#285](https://github.com/idfkit/idfkit/pull/285)).
+- `IDFDocument.addidfobject` left an object it refused as a duplicate linked to the document
+  ([#296](https://github.com/idfkit/idfkit/pull/296)).
+- `load_idf()`, `load_idf_with_diagnostics()` and `load_epjson()` were typed to reject a `Path`
+  they accept at run time ([#299](https://github.com/idfkit/idfkit/pull/299)).
+- pyright narrowed a document wrongly on `"Space" in doc` and skipped the body of
+  `if "Zone" not in doc:` ([#286](https://github.com/idfkit/idfkit/pull/286)).
+- Type checkers missed a document's own methods: mypy reported `doc.add` and `doc.zones` as
+  missing, the eppy `doc.update({...})` failed to type-check, and `dict` methods that raise
+  (`doc.get`, `pop`, `|`) went unreported ([#286](https://github.com/idfkit/idfkit/pull/286)).
+- `idfkit check --sarif` reported the wrong tool version ([#287](https://github.com/idfkit/idfkit/pull/287)).
+- The bundled agent reference narrowed to 22.2+ with the tuple pattern it warns against instead
+  of `as_version(doc, since="22.2")` ([#296](https://github.com/idfkit/idfkit/pull/296)).
+
+## [1.3.0-rc.1] - 2026-11-14
+
+### Added
+
 - The README opens with the idfkit identity header at `identity-2026.5`: the mark, the
   repository's one sentence, the family links and the badge row. The `Identity` workflow
   (`.github/workflows/check-identity.yml`) holds the header to that tag on every pull request.
@@ -22,20 +536,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call that gave both spellings of one field, even with one of them blank. The typed `update()`
   stubs name only the schema's key. ([60c47cc](https://github.com/idfkit/idfkit/commit/60c47cc),
   [9b208de](https://github.com/idfkit/idfkit/commit/9b208de))
-- `IDFDocument.revision`, a counter bumped exactly once by every change to a document's objects
-  (add, remove, field write, rename, extensible-group edit) and never by a read. Derived views such
-  as the coming HVAC topology use it to know when a cached copy is stale.
-- `SQLResult.component_sizes()`, `errors()`, `zones()` and `report_keys()` read the sizing rows,
-  the simulation messages with their counts, the zones with their multipliers and the output
-  variable keys from EnergyPlus's SQLite output, one query per table. `report_keys()` never reads
-  the timeseries table. `SQLResult` now also sets `PRAGMA query_only`.
+- Python 3.14 became a supported version: CI runs the test suite and type check on it, and the package declares the 3.14 classifier ([#253](https://github.com/idfkit/idfkit/pull/253)).
+- Free-threaded CPython 3.14 (`python3.14t`, GIL disabled) became a tested build: a CI job runs the test suite on it with the GIL off and fails if importing any idfkit module re-enables the GIL, and the package declares the `Free Threading :: 2 - Beta` classifier. The threading contract is now stated in the bundled agent references (`threading.md`): the schema manager and module-level caches are safe from any number of threads, separate documents are independent, and one document may be read from many threads but must not be mutated by several at once. Of the optional extras, only `pandas` before 3.0 re-enables the GIL on import. `benchmarks/bench_free_threading.py` measures thread scaling: on 4 CPUs, four threads parse IDF files 2.6 times faster than one thread on the regular build, and other workloads gain 1.0 to 1.6 times ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- `idfkit.weather.designday.sanitize_ddy_bytes()`, the in-memory form of `sanitize_ddy_file()`, which blanks placeholder values in DDY content before it is written anywhere ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- **A document became typeable for the EnergyPlus release it was written for, not only the
+  latest one.** `idfkit.versioned` gained one type per supported release,
+  `IDFDocumentV<major>_<minor>` from `IDFDocumentV8_9` to `IDFDocumentV26_2` (which is
+  `IDFDocument`), and `as_version(doc, IDFDocumentV9_4)`, which returns the document under that
+  type after checking its release at run time. Given a tuple of those types, as `isinstance`
+  takes one, `as_version` accepts a document of any of them and types it as their union (mypy reduces
+  the union to what those releases share), which
+  narrows a model of unknown release into a range such as the releases that have `Space`. Such a document is indexed, completed and checked
+  with that release's object types, field value types and choices, accessors and `update()`
+  keywords: on a 9.4 model `doc["Space"]` is a type error and `People` has
+  `zone_or_zonelist_name`. Documents stay typed for the latest release unless their version is
+  stated this way. The stubs encode each object type's declaration once per contiguous range of
+  releases that share it, and `python -m idfkit.codegen.generate_stubs` now checks what it wrote
+  against every bundled schema before finishing, so adopting a release needs no hand edit of
+  the stubs, and a regeneration that would misdescribe a release fails ([#194](https://github.com/idfkit/idfkit/issues/194), [#251](https://github.com/idfkit/idfkit/pull/251)).
+- `AnyIDFDocument` (in `idfkit.versioned` and `idfkit.document`) was added. It accepts a
+  document of any supported release and, through it, offers what every release has: the object
+  types present in all of them. A field whose value type changed between releases reads as any
+  release's value and, through assignment and `update()`, accepts only a value every release
+  accepts: `heater_fuel_type` can be set to `"NaturalGas"` but not to `"DistrictHeatingWater"`,
+  which 9.3 to 23.1 reject. idfkit's own
+  functions were retyped to take it, so `save_idf`, `simulate`, the geometry and zoning helpers
+  and the rest accept a document typed for any release; `expand_objects` and the ground
+  heat-transfer preprocessors return the type they were given. An object type or accessor that
+  some release lacks is reported against the type that lacks it, for example
+  `"Space" is not a defined key in "IDFDocumentV9_4[bool]"`, and through `AnyIDFDocument` as
+  `"Space" is not a defined key in "IDFDocumentAllVersions[bool]"`. Naming one release's type costs
+  pyright about what naming `IDFDocument` does, 2 to 3 seconds for a file; a file naming every
+  release's type takes about 7 seconds
+  ([#194](https://github.com/idfkit/idfkit/issues/194), [#251](https://github.com/idfkit/idfkit/pull/251)).
+- Every object type of the latest release gained an `Any<Class>` type, importable from `idfkit.document` inside
+  `if TYPE_CHECKING:`, for annotating code that takes an object of any supported release:
+  `def floor_area(zone: AnyZone)` accepts a latest-release zone, a 9.4 zone and a zone reached
+  through `AnyIDFDocument`, where `Zone` accepts only the first. Through it, fields follow the
+  `AnyIDFDocument` rules, extensible groups included, so `AnyBuildingSurfaceDetailed.vertices` is
+  typed. For a type no release changed, `Any<Class>` is the latest class itself (`AnyZoneList` is
+  `ZoneList`). For a type that arrived after 8.9, it covers the releases that have it:
+  `AnySpace` accepts a `Space` of any release from 9.6, and its docstring says so. A type that
+  a release before the latest removed, such as `DistrictHeating`, has none: its classes are
+  named for the releases that have it (`DistrictHeating_v8_9_to_v23_1`). `Any<Class>` covers the
+  releases idfkit supports, so adopting a release that drops or renames a field removes that
+  field from it
+  ([#194](https://github.com/idfkit/idfkit/issues/194), [#251](https://github.com/idfkit/idfkit/pull/251)).
 
 ### Changed
 
-- `validate_document` still reports a sizing keyword the field's schema does not name as `E004`, but the
-  message now says that EnergyPlus accepts either keyword from IDF, so the value is not an input error, and
-  names the keyword `write_epjson` writes. On `5ZoneAirCooled` the ten `AUTOCALCULATE` findings read as
-  defects to fix before this change.
 - **Breaking:** for type checking only, an undeclared field name on a typed object is now a type
   error. `material.thermal_resistance = 1.0` on a `Material` taken from `doc["Material"]`, or
   `print(material.bogus)`, used to type-check clean because the catch-all `__getattr__` and
@@ -78,9 +627,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   groups (a string, a list of strings or tuples, or another object's live `vertices` view).
   Validation never looked inside the groups, so these were stored, and `write_idf()` dropped the
   values or crashed. ([b415635](https://github.com/idfkit/idfkit/commit/b415635))
+- `IDFCollection` became covariant in its object type, so `IDFCollection[Zone]` is accepted
+  where `IDFCollection[IDFObject]` is expected. `IDFCollection.remove` now takes any `IDFObject`,
+  and `get(name, default)` returns the object type or the default's type. The usual cost of
+  covariance came with it: a function that takes `IDFCollection[IDFObject]` can `add()` an object of
+  another type to the collection it is given, such as a `Material` to `doc["Zone"]`, without a type
+  error, and `add()` does not check it at run time
+  ([#194](https://github.com/idfkit/idfkit/issues/194), [#251](https://github.com/idfkit/idfkit/pull/251)).
+
+### Removed
+
+- **Breaking:** `SchemaManager.get_schema` is no longer wrapped in `functools.lru_cache`, so `get_schema.cache_clear()`, `get_schema.cache_info()` and `get_schema.cache_parameters()` are gone. The manager's own cache already held every loaded version; call `SchemaManager.clear_cache()` to drop it ([#254](https://github.com/idfkit/idfkit/pull/254)).
 
 ### Fixed
 
+- The bundled agent references described the changes above wrongly or not at all. The HVAC loops
+  reference still called `validate_document` and `get_referencing` the safety net for node wiring,
+  though neither sees node names, and offered renaming a coil as a fix for a mismatched node name.
+  The references now say that typed objects accept only 26.2 snake_case field names, that an empty
+  group-only object such as `Output:Table:SummaryReports` is written to IDF as `Type,;`, and that
+  `prep_outputs` also requests the `AllSummary` tabular report.
+  ([2399407](https://github.com/idfkit/idfkit/commit/2399407))
 - `EpJSONSchema.get_field_names()` dropped the first field of every type, including types without
   a Name field, whose first field is an ordinary one: `get_field_names("Output:Meter")` was
   `['reporting_frequency']`. It now drops the first field only for a named type. As a result
@@ -175,6 +742,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   managers among the objects `get_referencing` returns for a coil, and the node walk under
   "Common mistakes" now finds a node in any field, including branch components and outdoor-air
   mixer streams, so it no longer fails on correct models such as `5ZoneAirCooled`.
+- Threads asking for the same schema version at the same moment each loaded and built their own copy, so a cold start with 16 threads read the schema file 16 times and handed out 16 different `EpJSONSchema` instances. All but one were then pickled by content instead of by version. The manager now loads each version once and gives every thread the same instance, and on a free-threaded build the first calls to `get_schema_manager()` no longer create several managers ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- `ScheduleFileCache.get_values` could raise `KeyError` when another thread cleared or invalidated the cache between its store and its read, and `ScheduleFileCache.invalidate` could raise `RuntimeError: dictionary changed size during iteration` when another thread added an entry while it ran. A read still in flight when another thread called `invalidate` or `clear` also cached what it had read before the call, which silently undid the invalidation; such a read is now returned but not cached ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- `SchemaManager.clear_cache` did not stop a load already in flight from caching its schema afterwards, so the clear was undone and a request made after it could be handed the pre-clear instance. Such a load now returns its schema to its caller without caching it. A logging handler or other code that asks for the version being loaded no longer deadlocks on the new load lock ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- `copy.deepcopy` of a `ScheduleFileCache` or `SchemaManager` that other threads were using could raise `RuntimeError: dictionary changed size during iteration`, and `copy.copy` of a cache returned an alias that shared its entries but not its invalidations. Both now copy a consistent snapshot into an independent object, and instances pickled by idfkit 1.2.0 still load and work ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- `ScheduleFileCache.invalidate` discarded every read in flight, of any file, so a steady stream of invalidations of one file stopped the cache caching the others. It now discards only reads of the file it invalidates. A child forked while another thread was inside `invalidate` or `clear` no longer inherits a half-invalidated cache ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- The weather cache is now safe to share between threads and processes. `WeatherDownloader.download` wrote the archive, the extracted files and the cleaned DDY in place, so callers downloading the same station at once could read a truncated file or raise "Downloaded file is not a valid ZIP archive", and a truncated file could stay in the cache for good; `StationIndex.refresh()` likewise rewrote `stations.json.gz` and its KML sources in place, so a concurrent `StationIndex.load()` raised `EOFError` or moved the half-written index aside. Every weather cache file, the IP-location cache and downloaded schemas are now written under a temporary name and renamed into place, with the permissions an in-place write would have given them. Extracted files carry their archive's modification time and size, so a file left truncated by an older version, or extracted from an archive that has since been replaced, is extracted again, and a corrupt archive is downloaded again on the next call. Threads of one process download a station once. Files inside folders of an archive, such as macOS `__MACOSX` resource forks, are no longer extracted beside the weather files ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- A child process forked while another thread was waiting out the geocoding rate limit hung on its first `geocode()` or `detect_location()` call ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- `simulate` computed the cache key from the caller's model before copying it, so an edit made on another thread in between could store one model's results under another model's key. `async_simulate` read the caller's model on a worker thread after copying it, which raised on a free-threaded build when another coroutine edited the model meanwhile. Both now work only from their copy ([#254](https://github.com/idfkit/idfkit/pull/254)).
+- `expand_objects`, `IDFDocument.expand` and the ground heat-transfer preprocessors returned a
+  strict document for a model opened with `strict=False` whenever a preprocessor ran; only a model
+  with nothing to expand came back as it was. The result now keeps the model's strictness, as
+  `IDFDocument.copy` does ([#194](https://github.com/idfkit/idfkit/issues/194), [#251](https://github.com/idfkit/idfkit/pull/251)).
 
 ## [1.2.0] - 2026-10-28
 
@@ -1146,7 +1725,10 @@ Initial public release.
 - Performance benchmarks comparing idfkit against eppy and opyplus. ([#5](https://github.com/idfkit/idfkit/pull/5))
 - MkDocs Material documentation site with a full API reference, an eppy migration guide, and a getting-started Jupyter notebook. ([#2](https://github.com/idfkit/idfkit/pull/2))
 
-[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.2...v1.3.0
+[1.3.0-rc.2]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.1...v1.3.0-rc.2
+[1.3.0-rc.1]: https://github.com/idfkit/idfkit/compare/v1.2.0...v1.3.0-rc.1
 [1.2.0]: https://github.com/idfkit/idfkit/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/idfkit/idfkit/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/idfkit/idfkit/compare/v1.0.0...v1.1.0

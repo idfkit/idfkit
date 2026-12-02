@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import logging
 import warnings
 from pathlib import Path
 from typing import Any, get_args
 
 import pytest
 
-from idfkit import IDFDocument, new_document, parse_idf, save_epjson, save_idf, write_epjson, write_idf
+from idfkit import IDFDocument, load_epjson, new_document, parse_idf, save_epjson, save_idf, write_epjson, write_idf
 from idfkit.epjson_parser import parse_epjson  # pyright: ignore[reportPrivateUsage]
 from idfkit.writers import (
     EpJSONWriter,
@@ -345,8 +344,17 @@ class TestEpJSONChoiceSpelling:
         assert plant["plant_loop_volume"] == "Autocalculate"
         assert plant["maximum_loop_flow_rate"] == "Autosize"
 
-    def test_idf_output_keeps_the_authors_spelling(self, idf_path: Path) -> None:
+    def test_idf_output_writes_the_schema_spelling(self, idf_path: Path) -> None:
+        """Choices are read in the schema's spelling by default, so the IDF writer emits it too."""
         text = write_idf(parse_idf(idf_path), preserve_formatting=False)
+        assert "Counterclockwise" in text
+        assert "Hourly" in text
+        assert "Normal" in text
+        for authored in ("CounterClockWise", "hourly", "NORMAL", "AUTOCALCULATE"):
+            assert authored not in text
+
+    def test_idf_output_keeps_the_authors_spelling_on_opt_out(self, idf_path: Path) -> None:
+        text = write_idf(parse_idf(idf_path, normalize_choices=False), preserve_formatting=False)
         assert "CounterClockWise" in text
         assert "hourly" in text
         assert "NORMAL" in text
@@ -653,13 +661,35 @@ class TestIDFValueFormattingEdgeCases:
         output = write_idf(doc)
         assert "1, 2, 3" in output
 
-    def test_delimiter_in_string_logs_warning(self, caplog: pytest.LogCaptureFixture) -> None:
-        """String with IDF delimiter characters logs a warning (L416)."""
+    def test_delimiter_in_a_value_raises(self) -> None:
+        """A value holding ``,`` would be written as two fields, so the writer refuses it."""
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "Z1", {"x_origin": "bad,value"}, validate=False)
-        with caplog.at_level(logging.WARNING, logger="idfkit.writers"):
+        with pytest.raises(ValueError, match=r"Zone 'Z1' field 'x_origin' value 'bad,value' contains ','"):
             write_idf(doc)
-        assert any("delimiter" in r.message for r in caplog.records)
+
+    @pytest.mark.parametrize("name", ["Office, North", "A;B", "Lobby!"])
+    def test_delimiter_in_a_name_raises(self, name: str, tmp_path: Path) -> None:
+        """``Office, North; wing!`` used to be written as is, and the file then failed to load."""
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", name)
+        with pytest.raises(ValueError, match="Zone name value"):
+            save_idf(doc, tmp_path / "out.idf")
+        assert not (tmp_path / "out.idf").exists()
+
+    def test_delimiter_in_an_extensible_value_raises(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("ZoneList", "ZL", {"zones": [{"zone_name": "A,B"}]}, validate=False)
+        with pytest.raises(ValueError, match="field 'zone_name'"):
+            write_idf(doc)
+
+    def test_epjson_name_idf_cannot_express_is_not_lost_in_silence(self, tmp_path: Path) -> None:
+        """epJSON allows ``A,B`` as a name; converting it to IDF used to write two fields."""
+        source = tmp_path / "in.epJSON"
+        source.write_text(json.dumps({"Version": {"Version 1": {"version_identifier": "24.1"}}, "Zone": {"A,B": {}}}))
+        doc = load_epjson(source)
+        with pytest.raises(ValueError, match="'A,B'"):
+            write_idf(doc)
 
 
 class TestIDFWriterNocommentMode:
@@ -769,7 +799,7 @@ class TestWriteIdfLossless:
             _write_idf_lossless(doc)
 
     def test_removed_object_skipped_in_lossless_output(self, tmp_path: Path) -> None:
-        """Object removed via collection.remove bypasses CST clearing (L227)."""
+        """An object dropped from its collection alone (not the CST) is not written (L227)."""
         content = """\
 Version, 24.1;
 
@@ -785,11 +815,11 @@ Zone,
         idf_path.write_bytes(content.encode("latin-1"))
         doc = parse_idf(idf_path, preserve_formatting=True)
 
-        # Remove via the collection directly so CST node.obj is NOT cleared.
+        # Drop it from the collection's index only, so CST node.obj is NOT cleared.
         # This means _emit_cst_node will see node.obj set but id not in live_ids (L227).
         zone_remove = doc["Zone"]["ZoneRemove"]
         assert zone_remove is not None
-        doc["Zone"].remove(zone_remove)  # pyright: ignore[reportArgumentType]
+        doc["Zone"]._discard(zone_remove)  # pyright: ignore[reportPrivateUsage]
 
         output = write_idf(doc)
         assert "ZoneKeep" in output
@@ -1238,3 +1268,156 @@ class TestIDFParserBlankOverflow:
 
         with pytest.raises(IDFParseError, match=r"1 extra field\(s\) .*expected at most 1, got 2"):
             parse_idf(path)
+
+
+class TestIDFWriterPadsTemplatesToMinFields:
+    """An HVACTemplate object is written with at least the schema's ``min_fields`` fields.
+
+    EnergyPlus fills a short object with defaults, but ExpandObjects reads the IDF text and stops
+    with a fatal "The number of fields in the IDD do not match the number of fields assumed" on a
+    template shorter than its ``\\min-fields``. The writer trimmed trailing blanks, so every
+    template built in code with a few fields set came out too short to expand.
+    """
+
+    @staticmethod
+    def _object_text(output: str, obj_type: str) -> str:
+        start = output.index(f"{obj_type},")
+        return output[start : output.index(";", start) + 1]
+
+    @staticmethod
+    def _field_count(text: str) -> int:
+        body = "\n".join(line.split("!", 1)[0] for line in text.splitlines())
+        return body.count(",") + body.count(";") - 1
+
+    def test_boiler_is_padded_to_min_fields(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("HVACTemplate:Plant:Boiler", "Boiler 1", boiler_type="HotWaterBoiler", efficiency=0.8)
+        assert doc.schema is not None
+        obj_schema = doc.schema.get_object_schema("HVACTemplate:Plant:Boiler")
+        assert obj_schema is not None
+        min_fields = int(obj_schema["min_fields"])
+
+        text = self._object_text(write_idf(doc), "HVACTemplate:Plant:Boiler")
+
+        assert min_fields == 7
+        assert self._field_count(text) == min_fields
+        assert "!- Fuel Type" in text
+
+    def test_nameless_zone_template_is_padded(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("HVACTemplate:Zone:VAV", zone_name="Office", template_vav_system_name="AHU-1")
+
+        text = self._object_text(write_idf(doc), "HVACTemplate:Zone:VAV")
+
+        assert self._field_count(text) == 32
+
+    def test_round_trip_keeps_the_values(self, tmp_path: Path) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("HVACTemplate:Plant:Boiler", "Boiler 1", boiler_type="HotWaterBoiler", efficiency=0.8)
+        path = tmp_path / "boiler.idf"
+        save_idf(doc, path)
+
+        reread = parse_idf(path)
+        boiler = reread["HVACTemplate:Plant:Boiler"]["Boiler 1"]
+
+        assert boiler.boiler_type == "HotWaterBoiler"
+        assert boiler.efficiency == 0.8
+
+    def test_a_short_template_from_a_file_is_padded_on_an_edit(self, tmp_path: Path) -> None:
+        """The preserving path keeps an author's length, but a short template fails either way."""
+        idf_path = tmp_path / "short.idf"
+        idf_path.write_text(
+            "Version, 24.1;\n\nHVACTemplate:Plant:Boiler, Main Boiler, HotWaterBoiler, autosize, 0.8;\n"
+        )
+        doc = parse_idf(idf_path, preserve_formatting=True)
+        doc["HVACTemplate:Plant:Boiler"]["Main Boiler"].efficiency = 0.85
+
+        text = self._object_text(write_idf(doc), "HVACTemplate:Plant:Boiler")
+
+        assert self._field_count(text) == 7
+
+    def test_other_types_are_still_trimmed(self) -> None:
+        """EnergyPlus reads a short Building with defaults, so it keeps the writer's trimming."""
+        doc = new_document(version=(24, 1, 0))
+
+        text = self._object_text(write_idf(doc), "Building")
+
+        assert self._field_count(text) == 1
+
+
+class TestWriteRefusesAPath:
+    """``write_idf(doc, path)`` and ``write_epjson(doc, path)``, the 0.x way to write a file, raise."""
+
+    @pytest.mark.parametrize("path", ["out.idf", Path("out.idf")])
+    def test_write_idf_names_save_idf(
+        self, empty_doc: IDFDocument, path: str | Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)  # the relative path resolves here, so a file written would show
+        with pytest.raises((TypeError, ValueError), match=r"writes no file; use save_idf\(doc, 'out.idf'\)"):
+            write_idf(empty_doc, path)  # pyright: ignore[reportArgumentType]
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.parametrize("path", ["out.epJSON", Path("out.epJSON")])
+    def test_write_epjson_names_save_epjson(self, empty_doc: IDFDocument, path: str | Path) -> None:
+        with pytest.raises(TypeError, match=r"writes no file, to write a file use save_epjson\(doc, 'out.epJSON'\)"):
+            write_epjson(empty_doc, path)  # pyright: ignore[reportArgumentType]
+
+    def test_unknown_output_type_is_refused(self, empty_doc: IDFDocument) -> None:
+        with pytest.raises(ValueError, match="not one of 'standard', 'nocomment', 'compressed'"):
+            write_idf(empty_doc, "Compressed")  # pyright: ignore[reportArgumentType]
+        with pytest.raises(TypeError, match="output_type must be one of"):
+            write_idf(empty_doc, None)  # pyright: ignore[reportArgumentType]
+
+    def test_save_functions_check_their_own_arguments(self, empty_doc: IDFDocument, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match=r"save_idf\(\) got output_type='bogus'"):
+            save_idf(empty_doc, tmp_path / "a.idf", "latin-1", "bogus")  # pyright: ignore[reportArgumentType]
+        with pytest.raises(TypeError, match=r"save_epjson\(\) indent must be an int") as excinfo:
+            save_epjson(empty_doc, tmp_path / "a.epJSON", "b.epJSON")
+        assert "writes no file" not in str(excinfo.value)
+        assert not list(tmp_path.iterdir())
+
+    def test_bool_indent_is_refused(self, empty_doc: IDFDocument) -> None:
+        with pytest.raises(TypeError, match="indent must be an int"):
+            write_epjson(empty_doc, True)
+
+    @pytest.mark.parametrize("indent", [None, "\t", "  ", 0, 4])
+    def test_indents_json_dumps_takes_are_accepted(self, empty_doc: IDFDocument, indent: int | str | None) -> None:
+        empty_doc.add("Zone", "A")
+        assert write_epjson(empty_doc, indent) == json.dumps(json.loads(write_epjson(empty_doc)), indent=indent)
+
+    def test_none_indent_gives_one_line(self, empty_doc: IDFDocument, tmp_path: Path) -> None:
+        empty_doc.add("Zone", "A")
+        assert "\n" not in write_epjson(empty_doc, indent=None)
+        save_epjson(empty_doc, tmp_path / "a.epJSON", None)
+        assert "\n" not in (tmp_path / "a.epJSON").read_text()
+
+    def test_swapped_arguments_name_the_order(self, empty_doc: IDFDocument) -> None:
+        with pytest.raises(TypeError, match="the document comes first"):
+            write_idf("out.idf", empty_doc)  # pyright: ignore[reportArgumentType]
+
+
+class TestExtensibleGroupComments:
+    """Each extensible group's ``!-`` comments carry the group's number once."""
+
+    def test_keys_numbered_by_the_schema_take_the_group_number_in_its_place(self) -> None:
+        # The 8.9 to 9.1 schemas name the group's keys after the IDD's first group (X Value #1).
+        doc = new_document(version=(9, 1, 0))
+        obj = doc.add(
+            "Table:TwoIndependentVariables",
+            "T",
+            curve_type="BiQuadratic",
+            values=[
+                {"x_value_1": 0.0, "y_value_1": 1.0, "output_value_1": 2.0},
+                {"x_value_1": 3.0, "y_value_1": 4.0, "output_value_1": 5.0},
+            ],
+        )
+        comments = [line.split("!- ")[1] for line in IDFWriter(doc).format_object(obj).splitlines()[-6:]]
+        assert comments == ["X Value 1", "Y Value 1", "Output Value 1", "X Value 2", "Y Value 2", "Output Value 2"]
+
+    def test_unnumbered_keys_keep_their_label_and_the_group_number(self) -> None:
+        doc = new_document()
+        obj = doc.add(
+            "ZoneList", "L", zones=[{"zone_name": "A"}, {"zone_name": "B"}, {"zone_name": "C"}], validate=False
+        )
+        comments = [line.split("!- ")[1] for line in IDFWriter(doc).format_object(obj).splitlines()[-3:]]
+        assert comments == ["Zone Name", "Zone Name 2", "Zone Name 3"]

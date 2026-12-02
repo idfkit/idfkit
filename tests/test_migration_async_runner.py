@@ -12,12 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from idfkit import new_document
+from idfkit import IDFDocument, load_idf, new_document
 from idfkit.exceptions import MigrationError, UnsupportedVersionError
 from idfkit.migration.async_runner import async_migrate
 from idfkit.migration.progress import MigrationProgress
 from idfkit.migration.protocol import MigrationStepResult
 from idfkit.migration.report import MigrationReport
+from idfkit.versioned import IDFDocumentV9_0, IDFDocumentV24_2, as_version
+from idfkit.versions import LATEST_VERSION
 
 
 class _AsyncStubMigrator:
@@ -60,7 +62,10 @@ async def test_noop_returns_trivial_report() -> None:
     report = await async_migrate(doc, target_version=(24, 1, 0), migrator=_AsyncStubMigrator([]))
     assert report.success is True
     assert report.steps == ()
-    assert report.migrated_model is None
+    # The no-op result is a document, a copy of the input with no filepath, never None.
+    assert report.migrated_model is not doc
+    assert report.migrated_model.version == (24, 1, 0)
+    assert report.migrated_model.filepath is None
 
 
 @pytest.mark.asyncio
@@ -88,10 +93,73 @@ async def test_target_accepts_string() -> None:
 
 
 @pytest.mark.asyncio
+async def test_target_accepts_document_type() -> None:
+    doc = new_document(version=(24, 1, 0))
+    report = await async_migrate(doc, target_version=IDFDocumentV24_2, migrator=_AsyncStubMigrator([(24, 2, 0)]))
+    assert report.target_version == (24, 2, 0)
+    assert report.migrated_model is not None
+    assert as_version(report.migrated_model, IDFDocumentV24_2) is report.migrated_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [True, False])
+async def test_migrated_model_keeps_the_source_strictness(strict: bool) -> None:
+    doc = new_document(version=(24, 1, 0), strict=strict)
+    report = await async_migrate(doc, target_version=(24, 2, 0), migrator=_AsyncStubMigrator([(24, 2, 0)]))
+    assert report.migrated_model is not None
+    assert report.migrated_model.strict is strict
+
+
+@pytest.mark.asyncio
 async def test_unsupported_target_raises() -> None:
     doc = new_document(version=(24, 1, 0))
     with pytest.raises(UnsupportedVersionError):
         await async_migrate(doc, target_version=(99, 0, 0), migrator=_AsyncStubMigrator([]))
+
+
+def _load_two_component_9_0(tmp_path: Path) -> IDFDocumentV9_0:
+    """A document loaded from a file headed ``Version, 9.0;``: it reads as 9.0.0, the release is 9.0.1."""
+    path = tmp_path / "v9_0.idf"
+    path.write_text("Version,\n  9.0;\n", encoding="latin-1")
+    doc = load_idf(path, as_type=IDFDocumentV9_0)
+    assert doc.version == (9, 0, 0)
+    return doc
+
+
+@pytest.mark.asyncio
+async def test_two_component_source_to_its_own_release_is_a_noop(tmp_path: Path) -> None:
+    doc = _load_two_component_9_0(tmp_path)
+    migrator = _AsyncStubMigrator([])
+    report = await async_migrate(doc, IDFDocumentV9_0, migrator=migrator)
+
+    assert migrator.calls == []
+    assert report.source_version == report.target_version == (9, 0, 1)
+    # The copy carries the release, as a migrated document would; the input keeps what it read.
+    assert report.migrated_model.version == report.target_version
+    assert doc.version == (9, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_two_component_source_migrates_from_its_release(tmp_path: Path) -> None:
+    doc = _load_two_component_9_0(tmp_path)
+    migrator = _AsyncStubMigrator([(9, 1, 0), (9, 2, 0)])
+    report = await async_migrate(doc, target_version=(9, 2, 0), migrator=migrator)
+
+    assert migrator.calls == [((9, 0, 1), (9, 1, 0)), ((9, 1, 0), (9, 2, 0))]
+    assert report.source_version == (9, 0, 1)
+    assert report.migrated_model is not None
+    assert report.migrated_model.version == (9, 2, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [(8, 8, 0), (27, 1, 0)], ids=["older-than-all", "newer-than-all"])
+async def test_unsupported_source_raises(version: tuple[int, int, int]) -> None:
+    doc = IDFDocument(version=version)
+    migrator = _AsyncStubMigrator([])
+    with pytest.raises(UnsupportedVersionError) as exc_info:
+        await async_migrate(doc, target_version=LATEST_VERSION, migrator=migrator)
+    assert exc_info.value.version == version
+    assert migrator.calls == []
 
 
 @pytest.mark.asyncio
@@ -128,6 +196,29 @@ async def test_step_failure_records_prior_successes() -> None:
         await async_migrate(doc, target_version=(25, 1, 0), migrator=_FailingAsyncMigrator())
 
     assert exc_info.value.completed_steps == (((24, 1, 0), (24, 2, 0)),)
+    assert str(exc_info.value).count("(24.2.0 -> 25.1.0)") == 1
+
+
+class _PartialInstallAsyncMigrator(_AsyncStubMigrator):
+    """An async migrator whose installation ships transitions only up to 24.2.0."""
+
+    def locate_binary(self, from_version: tuple[int, int, int], to_version: tuple[int, int, int]) -> Path:
+        if to_version > (24, 2, 0):
+            msg = "No transition binary found. Tried: Transition-V24-2-0-to-V25-1-0"
+            raise MigrationError(msg, from_version=from_version, to_version=to_version)
+        return Path(f"Transition-{from_version}-{to_version}")
+
+
+@pytest.mark.asyncio
+async def test_missing_transition_binary_fails_before_any_step_runs() -> None:
+    migrator = _PartialInstallAsyncMigrator([(24, 2, 0), (25, 1, 0)])
+    doc = new_document(version=(24, 1, 0))
+    with pytest.raises(MigrationError) as exc_info:
+        await async_migrate(doc, target_version=(25, 1, 0), migrator=migrator)
+
+    assert migrator.calls == []
+    assert exc_info.value.completed_steps == ()
+    assert (exc_info.value.from_version, exc_info.value.to_version) == ((24, 2, 0), (25, 1, 0))
 
 
 @pytest.mark.asyncio
@@ -266,3 +357,28 @@ async def test_returns_migration_report() -> None:
         migrator=_AsyncStubMigrator([(24, 2, 0)]),
     )
     assert isinstance(report, MigrationReport)
+
+
+@pytest.mark.asyncio
+async def test_migrated_model_has_no_filepath(tmp_path: Path) -> None:
+    """The migrated document is not tied to the deleted scratch file, nor to the source's path."""
+    doc = new_document(version=(24, 1, 0))
+    doc.filepath = tmp_path / "source.idf"
+    report = await async_migrate(doc, target_version=(24, 2, 0), migrator=_AsyncStubMigrator([(24, 2, 0)]))
+    assert report.migrated_model is not None
+    assert report.migrated_model.filepath is None
+    with pytest.raises(ValueError, match="No filepath set"):
+        report.migrated_model.save()
+
+
+@pytest.mark.asyncio
+async def test_migrated_model_has_no_filepath_with_custom_work_dir(tmp_path: Path) -> None:
+    doc = new_document(version=(24, 1, 0))
+    report = await async_migrate(
+        doc,
+        target_version=(24, 2, 0),
+        migrator=_AsyncStubMigrator([(24, 2, 0)]),
+        work_dir=tmp_path / "work",
+    )
+    assert report.migrated_model is not None
+    assert report.migrated_model.filepath is None

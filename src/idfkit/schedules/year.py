@@ -11,8 +11,12 @@ from typing import TYPE_CHECKING, Any, cast
 from idfkit.schedules.types import DayType, Interpolation
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.objects import IDFObject
+
+__all__ = [
+    "evaluate_year",
+]
 
 
 def _parse_month_day(month_str: str, day_str: str) -> tuple[int, int]:
@@ -51,12 +55,13 @@ def _parse_month_day(month_str: str, day_str: str) -> tuple[int, int]:
 def evaluate_year(
     obj: IDFObject,
     dt: datetime,
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     day_type: DayType = DayType.NORMAL,
     holidays: set[date] | None = None,
     custom_day_1: set[date] | None = None,
     custom_day_2: set[date] | None = None,
     interpolation: Interpolation = Interpolation.NO,
+    interval_minutes: float = 0.0,
 ) -> float:
     """Evaluate a Schedule:Year at a specific datetime.
 
@@ -71,6 +76,8 @@ def evaluate_year(
         custom_day_1: Set of CustomDay1 dates.
         custom_day_2: Set of CustomDay2 dates.
         interpolation: Interpolation mode.
+        interval_minutes: Length of the timestep starting at ``dt``; the value is then EnergyPlus's
+            for that timestep. 0 (the default) gives the value of the minute containing ``dt``.
 
     Returns:
         The schedule value.
@@ -102,6 +109,7 @@ def evaluate_year(
             custom_day_1,
             custom_day_2,
             interpolation,
+            interval_minutes,
         )
     elif week_type == "Schedule:Week:Compact":
         return evaluate_week_compact(
@@ -113,6 +121,7 @@ def evaluate_year(
             custom_day_1,
             custom_day_2,
             interpolation,
+            interval_minutes,
         )
     else:
         msg = f"Unsupported week schedule type: {week_type}"
@@ -123,7 +132,7 @@ def _find_week_for_date(
     obj: IDFObject,
     d: date,
     year: int,
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
 ) -> tuple[str, IDFObject | None]:
     """Find the week schedule that covers a specific date.
 
@@ -182,7 +191,7 @@ def _find_week_for_date(
     return "", None
 
 
-def _find_week_schedule(doc: IDFDocument, name: str) -> IDFObject | None:
+def _find_week_schedule(doc: AnyIDFDocument, name: str) -> IDFObject | None:
     """Find a week schedule by name in the document.
 
     Args:
@@ -192,11 +201,11 @@ def _find_week_schedule(doc: IDFDocument, name: str) -> IDFObject | None:
     Returns:
         The week schedule object, or None if not found.
     """
-    week_types = ["Schedule:Week:Daily", "Schedule:Week:Compact"]
+    week_types = ("Schedule:Week:Daily", "Schedule:Week:Compact")
 
     name_upper = name.upper()
     for sched_type in week_types:
-        for obj in doc.get_collection(sched_type):
+        for obj in doc[sched_type]:
             if obj.name and obj.name.upper() == name_upper:
                 return obj
 

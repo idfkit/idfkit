@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from idfkit.exceptions import ResultLookupError
 from idfkit.simulation.parsers.csv import CSVResult
 
 FIXTURES = Path(__file__).parent / "fixtures" / "simulation"
@@ -87,13 +88,57 @@ class TestGetColumn:
 
     def test_find_by_name_wrong_key(self) -> None:
         result = CSVResult.from_file(FIXTURES / "sample.csv")
-        col = result.get_column("Zone Mean Air Temperature", "NONEXISTENT")
-        assert col is None
+        with pytest.raises(ResultLookupError, match="has no key 'NONEXISTENT'") as exc:
+            result.get_column("Zone Mean Air Temperature", "NONEXISTENT")
+        assert exc.value.available == ("THERMAL ZONE 1",)
 
-    def test_not_found(self) -> None:
+    def test_not_found_suggests_closest(self) -> None:
         result = CSVResult.from_file(FIXTURES / "sample.csv")
-        col = result.get_column("Nonexistent Variable")
-        assert col is None
+        with pytest.raises(ResultLookupError, match="Did you mean 'Zone Mean Air Temperature'") as exc:
+            result.get_column("Zone Mean Air Temprature")
+        assert exc.value.suggestions == ("Zone Mean Air Temperature",)
+
+    def test_several_keys_refused(self) -> None:
+        text = (
+            "Date/Time,ZONE A:Zone Mean Air Temperature [C](Hourly),ZONE B:Zone Mean Air Temperature [C](Hourly)\n"
+            " 01/01  01:00:00,20.0,22.0\n"
+        )
+        result = CSVResult.from_string(text)
+        with pytest.raises(ResultLookupError, match=r"2 keys \(ZONE A, ZONE B\); pass key_value=") as exc:
+            result.get_column("Zone Mean Air Temperature")
+        assert exc.value.available == ("ZONE A", "ZONE B")
+        assert result.get_column("Zone Mean Air Temperature", "zone b").values == (22.0,)
+
+    def test_several_frequencies_refused(self) -> None:
+        text = "Date/Time,Env:Var [C](Hourly),Env:Var [C](Daily)\n 01/01  01:00:00,1.0,2.0\n"
+        result = CSVResult.from_string(text)
+        with pytest.raises(ResultLookupError, match="pass frequency="):
+            result.get_column("Var")
+        col = result.get_column("Var", frequency="daily")
+        assert col.frequency == "Daily"
+        assert col.values == (2.0,)
+
+    def test_meter_by_full_name(self) -> None:
+        text = (
+            "Date/Time,Electricity:Facility [J](Hourly),NaturalGas:Facility [J](Hourly),"
+            "InteriorLights:Electricity:Zone:SPACE1-1 [J](Hourly)\n"
+            " 01/01  01:00:00,1.0,2.0,3.0\n"
+        )
+        result = CSVResult.from_string(text)
+        col = result.get_column("Electricity:Facility")
+        assert col.values == (1.0,)
+        assert col.units == "J"
+        assert result.get_column("naturalgas:facility", frequency="Hourly").values == (2.0,)
+        assert result.get_column("InteriorLights:Electricity:Zone:SPACE1-1").values == (3.0,)
+
+    def test_meter_typo_suggests_full_name(self) -> None:
+        text = "Date/Time,Electricity:Facility [J](Hourly)\n 01/01  01:00:00,1.0\n"
+        result = CSVResult.from_string(text)
+        with pytest.raises(ResultLookupError, match="Did you mean 'Electricity:Facility'") as exc:
+            result.get_column("Electricity:Facilty")
+        assert exc.value.suggestions == ("Electricity:Facility",)
+        with pytest.raises(ResultLookupError, match="reported with no key"):
+            result.get_column("Electricity:Facility", "Building")
 
 
 class TestFrozen:
@@ -108,6 +153,18 @@ class TestFrozen:
         result = CSVResult.from_file(FIXTURES / "sample.csv")
         with pytest.raises(AttributeError):
             result.columns[0].header = "changed"  # type: ignore[misc]
+
+
+class TestRepr:
+    """A repr summarizes the data instead of listing it."""
+
+    def test_csv_result_repr(self) -> None:
+        result = CSVResult.from_file(FIXTURES / "sample.csv")
+        assert repr(result).startswith(f"CSVResult({len(result.timestamps)} rows, {len(result.columns)} columns, ")
+
+    def test_csv_column_repr(self) -> None:
+        column = CSVResult.from_file(FIXTURES / "sample.csv").columns[0]
+        assert repr(column).startswith(f"CSVColumn({column.header!r}, {len(column.values)} points")
 
 
 class TestEdgeCases:
@@ -133,3 +190,30 @@ class TestEdgeCases:
         assert result.columns[0].values == (1.5,)
         # ColB has no value in the short row — should be padded with 0.0
         assert result.columns[1].values == (0.0,)
+
+
+class TestEnvironmentsJoined:
+    """A CSV has no environment markers, so a series spans every environment (documented behaviour)."""
+
+    def test_design_day_and_run_period_rows_form_one_series(self) -> None:
+        # ReadVarsESO output for a run with one summer design day (07/21) and a
+        # run period starting 01/01: nothing in the file separates the two.
+        text = (
+            "Date/Time,Environment:Site Outdoor Air Drybulb Temperature [C](Hourly)\n"
+            " 07/21  01:00:00,30.0\n"
+            " 07/21  02:00:00,31.0\n"
+            " 01/01  01:00:00,-5.0\n"
+            " 01/01  02:00:00,-6.0\n"
+        )
+        result = CSVResult.from_string(text)
+        col = result.get_column("Site Outdoor Air Drybulb Temperature")
+        assert col.values == (30.0, 31.0, -5.0, -6.0)
+        assert result.timestamps == ("07/21  01:00:00", "07/21  02:00:00", "01/01  01:00:00", "01/01  02:00:00")
+
+    def test_docstrings_point_to_single_environment_readers(self) -> None:
+        for raw in (CSVResult.__doc__, CSVResult.get_column.__doc__):
+            assert raw is not None
+            doc = " ".join(raw.replace("*", "").split())
+            assert "every environment" in doc
+            assert "environment_index" in doc
+            assert "run period" in doc

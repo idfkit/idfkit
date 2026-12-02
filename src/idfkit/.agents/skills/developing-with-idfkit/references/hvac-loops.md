@@ -64,14 +64,14 @@ The branch/branch-list graph is what most loop authoring boils down to. Use the 
 
 ```python
 # All branches in the model
-for branch in doc.get_collection("Branch"):
+for branch in doc["Branch"]:
     print(branch.name)
     # Each Branch has an extensible list of components
     for comp in branch.components:
         print("  ", comp.component_object_type, comp.component_name)
 
 # All BranchLists, and which branches they reference
-for bl in doc.get_collection("BranchList"):
+for bl in doc["BranchList"]:
     print(bl.name)
     for branch_name in doc.get_references(bl):
         print("  branch:", branch_name)
@@ -84,13 +84,11 @@ A loop with a missing branch-list entry simulates and produces silently wrong re
 Splitter/mixer pairs define the parallel paths in an air or water loop. Each names branches via extensible fields:
 
 ```python
-splitter = doc.add("Connector:Splitter", "CHW Loop Splitter")
-splitter.inlet_branch_name = "CHW Loop Supply Inlet Branch"
+splitter = doc.connector_splitters.add("CHW Loop Splitter", inlet_branch_name="CHW Loop Supply Inlet Branch")
 splitter.branches.append(outlet_branch_name="Chiller 1 Branch")
 splitter.branches.append(outlet_branch_name="Chiller 2 Branch")
 
-mixer = doc.add("Connector:Mixer", "CHW Loop Mixer")
-mixer.outlet_branch_name = "CHW Loop Supply Outlet Branch"
+mixer = doc.connector_mixers.add("CHW Loop Mixer", outlet_branch_name="CHW Loop Supply Outlet Branch")
 mixer.branches.append(inlet_branch_name="Chiller 1 Branch")
 mixer.branches.append(inlet_branch_name="Chiller 2 Branch")
 ```
@@ -101,12 +99,11 @@ Validation checks that every branch name in the splitter/mixer exists as a `Bran
 
 EnergyPlus loops are wired by string-typed *node names*, not by object references. A coil declares `air_inlet_node_name` and `air_outlet_node_name`; the adjacent branch component declares the same node names on its own side. **idfkit's schema-driven validation enforces that node names are real strings, not that two objects share the right one.**
 
-The safety net is `get_referencing` plus a final `validate_document` call. There's no idfkit feature that "wires" two nodes for you — that's still your responsibility.
+Neither `validate_document` nor `get_referencing` sees node names, so neither is a safety net for node wiring: `validate_document` reports dangling object-name references (`E009`) only. There's no idfkit feature that "wires" two nodes for you — that's still your responsibility. Check node names with the node-mention walk in [Common mistakes](#common-mistakes).
 
 ```python
 # Coil names node A and node B
-coil = doc.add(
-    "Coil:Cooling:Water",
+coil = doc.coil_cooling_waters.add(
     "AHU-1 Cooling Coil",
     availability_schedule_name="Always On",
     water_inlet_node_name="CHW Inlet Node",
@@ -116,16 +113,16 @@ coil = doc.add(
     # ...
 )
 # Adjacent component must declare the same air outlet name as its inlet
-fan = doc.add(
-    "Fan:VariableVolume",
+fan = doc.fan_variable_volumes.add(
     "AHU-1 Fan",
+    pressure_rise=600.0,
     air_inlet_node_name="AHU-1 Cooling Coil Outlet Node",  # MATCHES coil.air_outlet_node_name
     air_outlet_node_name="AHU-1 Supply Outlet Node",
     # ...
 )
 ```
 
-If the strings don't match exactly (case-sensitive), the loop is broken. EnergyPlus will only tell you at simulation time. **Always lint with `validate_document` and a `get_referencing` spot-check before simulating.**
+EnergyPlus matches node names case-insensitively, but any other difference in spelling breaks the loop, and EnergyPlus will only tell you at simulation time. **Before simulating, run `validate_document` for object-name references and the node-mention walk in [Common mistakes](#common-mistakes) for node names.**
 
 ## Common mistakes
 
@@ -136,7 +133,7 @@ If the strings don't match exactly (case-sensitive), the loop is broken. EnergyP
     # fan.air_inlet_node_name still says "AHU-1 Cooling Coil Outlet Node" — broken
     ```
 
-!!! success "set both ends, or rename the coil"
+!!! success "set both ends"
 
     ```python
     coil.air_outlet_node_name = "AHU-1 Coil Out"
@@ -191,7 +188,7 @@ If the strings don't match exactly (case-sensitive), the loop is broken. EnergyP
         for text in set(strings(obj.to_dict())):
             mentions.setdefault(text, []).append(obj)
 
-    for coil in doc.get_collection("Coil:Cooling:Water"):
+    for coil in doc["Coil:Cooling:Water"]:
         for node in (coil.air_inlet_node_name, coil.air_outlet_node_name):
             others = [o for o in mentions.get(str(node).upper(), []) if o is not coil]
             assert others, f"Coil {coil.name}: no other object names node {node!r}"

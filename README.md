@@ -19,16 +19,8 @@ An EnergyPlus IDF and epJSON toolkit for Python, with no third-party dependencie
 > [!NOTE]
 > **Upgrading from 0.x.** Since 1.0.0, writing a model to disk uses
 > `save_idf(doc, path)` and `save_epjson(doc, path)`. `write_idf` and
-> `write_epjson` only return a string.
->
-> Code that still calls `write_*` with a path fails without naming the cause:
-> `write_epjson(doc, path)` raises `TypeError: can't multiply sequence by
-> non-int of type 'PosixPath'`, and `write_idf(doc, path)` takes the path as
-> its `output_type` argument, returns the IDF text, and writes no file, so the
-> failure surfaces only when the file is next read.
->
-> Search for `write_idf(` and `write_epjson(` called with two positional
-> arguments, or run a type checker, which rejects both. Full notes are in the
+> `write_epjson` only return a string, and raise an error naming the `save_*`
+> call if they are given a path. Full notes are in the
 > [changelog](CHANGELOG.md#migration).
 
 > [!NOTE]
@@ -122,7 +114,8 @@ uv add idfkit
 ```python
 from idfkit import load_idf, save_idf
 
-# Load an existing IDF file
+# Load an existing IDF file. For pyright to check the fields of the file's release, pass that
+# release's class, e.g. as_type=IDFDocumentV24_1 from idfkit.versioned (TypeError for another release).
 doc = load_idf("in.idf")
 
 # Query objects with O(1) lookups
@@ -151,7 +144,9 @@ save_idf(doc, "out.idf")
 ```python
 from idfkit import new_document, save_idf
 
-doc = new_document()
+doc = new_document()  # the latest release; simulate() needs the model's release installed
+# To match an older EnergyPlus you have, name its release's type, so pyright checks that release:
+# from idfkit.versioned import IDFDocumentV26_1; doc = new_document(IDFDocumentV26_1)
 doc.add("Zone", "Office", x_origin=0.0, y_origin=0.0)
 save_idf(doc, "new_building.idf")
 ```
@@ -161,19 +156,30 @@ save_idf(doc, "new_building.idf")
 ```python
 from idfkit.simulation import simulate
 
-result = simulate(doc, "weather.epw", design_day=True)
-
-# Query results from the SQLite output
-ts = result.sql.get_timeseries(
-    variable_name="Zone Mean Air Temperature",
-    key_value="Office",
-)
+# Without output_dir, EnergyPlus runs in a temp directory that the with block deletes on exit
+with simulate(doc, "weather.epw", design_day=True) as result:
+    # Query results from the SQLite output
+    ts = result.sql.get_timeseries(
+        variable_name="Zone Mean Air Temperature",
+        key_value="Office",
+    )
 print(f"Max temp: {max(ts.values):.1f}°C")
 ```
 
-> **Note:** `result.sql` requires EnergyPlus to produce SQLite output (the
-> default). See the [Simulation Guide](https://developers.idfkit.com/simulation/)
-> for details on output configuration.
+> **Note:** The result reads its output files lazily from `result.run_dir`, so the
+> temporary directory `simulate()` creates when no `output_dir` is given stays on disk
+> until the `with` block ends or you call `result.cleanup()`. A directory you pass as
+> `output_dir` is never deleted. With `fs=` (S3 and other remote storage), the outputs are
+> uploaded and the result reads them back from there: the first read of each file is a
+> download.
+
+> **Note:** `simulate()` adds an `Output:SQLite` object when the model has none, so
+> `result.sql` is written by a successful run unless an `OutputControl:Files` object
+> turns SQLite off. The parsed outputs (`result.sql`, `.csv`, `.eso`,
+> `.html`, ...) are never `None`: a missing file raises `OutputNotFoundError` naming
+> the output object to add. Test for a file with its path (`result.csv_path is None`).
+> See the [Simulation Guide](https://developers.idfkit.com/simulation/) for details
+> on output configuration.
 
 ## Weather
 
@@ -183,6 +189,10 @@ from idfkit.weather import StationIndex, geocode
 index = StationIndex.load()
 results = index.nearest(*geocode("Chicago, IL"))
 print(results[0].station.display_name)
+
+# By name: a country or state code narrows the match, as does country=
+print(index.search("London, GBR")[0].station.display_name)  # London City AP, ENG, GBR
+print(index.search("London", country="GBR")[0].station.display_name)
 ```
 
 ## CLI

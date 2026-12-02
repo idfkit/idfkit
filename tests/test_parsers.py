@@ -12,7 +12,7 @@ import pytest
 from idfkit import LATEST_VERSION, get_schema, load_epjson, load_idf, load_idf_with_diagnostics
 from idfkit.epjson_parser import get_epjson_version, parse_epjson
 from idfkit.epjson_parser import load_epjson as raw_load_epjson
-from idfkit.exceptions import IDFParseError, VersionNotFoundError
+from idfkit.exceptions import IDFParseError, ParseDiagnostic, VersionNotFoundError
 from idfkit.idf_parser import get_idf_version, iter_idf_objects, parse_idf
 
 # ---------------------------------------------------------------------------
@@ -302,6 +302,45 @@ class TestHighLevelLoad:
         assert doc.version == (24, 1, 0)
         assert len(doc["Zone"]) == 1
 
+    def test_load_idf_accepts_path(self, idf_file: Path) -> None:
+        doc = load_idf(idf_file)
+        assert doc.version == (24, 1, 0)
+        assert len(doc["Zone"]) == 1
+
+    def test_load_idf_with_diagnostics_accepts_path(self, idf_file: Path) -> None:
+        result = load_idf_with_diagnostics(idf_file)
+        assert len(result.document["Zone"]) == 1
+
+    def test_load_epjson_accepts_path(self, epjson_file: Path) -> None:
+        doc = load_epjson(epjson_file)
+        assert doc.version == (24, 1, 0)
+        assert len(doc["Zone"]) == 1
+
+    def test_load_epjson_unknown_type_raises_like_load_idf(self, tmp_path: Path) -> None:
+        """The same misspelt type stops both loaders, with the same diagnostic code."""
+        from idfkit.exceptions import IDFParseError
+
+        epjson_path = tmp_path / "bad.epJSON"
+        epjson_path.write_text(
+            json.dumps({
+                "Version": {"Version 1": {"version_identifier": "24.1"}},
+                "Zonee": {"A": {}},
+                "Zone": {"Z": {}},
+            })
+        )
+        idf_path = tmp_path / "bad.idf"
+        idf_path.write_text("Version, 24.1;\nZonee, A;\nZone, Z;\n")
+
+        with pytest.raises(IDFParseError, match="Did you mean 'Zone'") as from_epjson:
+            load_epjson(epjson_path)
+        with pytest.raises(IDFParseError) as from_idf:
+            load_idf(idf_path)
+        assert from_epjson.value.diagnostics[0].code == from_idf.value.diagnostics[0].code == "UnknownObjectType"
+
+        lenient = load_epjson(epjson_path, strict_parsing=False)
+        assert "Zonee" not in lenient.collections
+        assert len(lenient["Zone"]) == 1
+
 
 # ---------------------------------------------------------------------------
 # Edge cases
@@ -498,22 +537,122 @@ class TestEpJSONParserBranchCoverage:
         parser._parse_objects({"Zone": {"Z1": {}}}, doc, None)  # pyright: ignore[reportPrivateUsage]
         assert len(doc["Zone"]) == 1
 
-    def test_parse_unknown_object_type_with_schema(self, tmp_path: Path) -> None:
-        """198->205: pc is None for unknown object type (schema present but type unrecognised)."""
+    def test_parse_unknown_object_type_with_schema_raises(self, tmp_path: Path) -> None:
+        """An object type the schema does not have stops the parse, as it does in an IDF."""
+        from idfkit.epjson_parser import EpJSONParser
+        from idfkit.exceptions import IDFParseError
+        from idfkit.schema import get_schema
+
+        schema = get_schema((24, 1, 0))
+        data: dict[str, dict[str, dict[str, str]]] = {
+            "Version": {"Version 1": {"version_identifier": "24.1"}},
+            "Zonee": {"A": {}},
+            "Zone": {"Z": {}},
+        }
+        filepath = tmp_path / "unknown_type.epJSON"
+        filepath.write_text(json.dumps(data))
+        with pytest.raises(IDFParseError, match=r"Unknown object type 'Zonee'\. Did you mean 'Zone'\?") as info:
+            EpJSONParser(filepath, schema).parse((24, 1, 0))
+        (diagnostic,) = info.value.diagnostics
+        assert diagnostic.code == "UnknownObjectType"
+        assert diagnostic.obj_type == "Zonee"
+        assert diagnostic.obj_name == "A"
+        assert diagnostic.filepath == str(filepath)
+
+    def test_parse_unknown_object_type_skipped_without_strict_parsing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``strict_parsing=False`` skips the unknown type, logging it, and keeps the rest."""
         from idfkit.epjson_parser import EpJSONParser
         from idfkit.schema import get_schema
 
         schema = get_schema((24, 1, 0))
-        data = {
+        data: dict[str, dict[str, dict[str, str]]] = {
             "Version": {"Version 1": {"version_identifier": "24.1"}},
             "Totally:UnknownType": {"Obj1": {"field": "value"}},
+            "Zone": {"Z": {}},
         }
         filepath = tmp_path / "unknown_type.epJSON"
         filepath.write_text(json.dumps(data))
-        parser = EpJSONParser(filepath, schema)
-        doc = parser.parse((24, 1, 0), strict=False)
-        # Unknown type parsed without schema cache
-        assert len(doc) >= 1
+        with caplog.at_level("WARNING", logger="idfkit.epjson_parser"):
+            doc = EpJSONParser(filepath, schema).parse((24, 1, 0), strict_parsing=False)
+        assert "Totally:UnknownType" not in doc.collections
+        assert len(doc["Zone"]) == 1
+        assert "Unknown object type 'Totally:UnknownType'" in caplog.text
+
+    def test_parse_unknown_field_raises_with_suggestion(self, tmp_path: Path) -> None:
+        """A key no release ever had stops the parse: EnergyPlus would silently ignore its value."""
+        data = {
+            "Version": {"Version 1": {"version_identifier": "24.1"}},
+            "Zone": {"Z1": {"ceiling_hieght": 3.0}},
+        }
+        filepath = tmp_path / "unknown_field.epJSON"
+        filepath.write_text(json.dumps(data))
+        with pytest.raises(
+            IDFParseError, match=r"Unknown field 'ceiling_hieght' for Zone\. Did you mean 'ceiling_height'\?"
+        ) as info:
+            load_epjson(filepath)
+        (diagnostic,) = info.value.diagnostics
+        assert diagnostic.code == "InvalidField"
+        assert diagnostic.obj_type == "Zone"
+        assert diagnostic.obj_name == "Z1"
+
+    def test_parse_unknown_fields_reported_together(self, tmp_path: Path) -> None:
+        """Every unknown key in the file is a diagnostic of the one error."""
+        data = {
+            "Version": {"Version 1": {"version_identifier": "24.1"}},
+            "Zone": {"Z1": {"ceiling_hieght": 3.0}, "Z2": {"x_orgin": 1.0}},
+        }
+        filepath = tmp_path / "unknown_fields.epJSON"
+        filepath.write_text(json.dumps(data))
+        with pytest.raises(IDFParseError) as info:
+            load_epjson(filepath)
+        assert [d.obj_name for d in info.value.diagnostics] == ["Z1", "Z2"]
+
+    def test_parse_name_repeated_in_body_is_dropped(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """A ``name`` key repeated inside a named object's body loads; the object's key is its name."""
+        data = {
+            "Version": {"Version 1": {"version_identifier": "24.1"}},
+            "Zone": {"Z1": {"name": "Z1", "x_origin": 1.0}, "Z2": {"name": "Other"}},
+        }
+        filepath = tmp_path / "body_name.epJSON"
+        filepath.write_text(json.dumps(data))
+        with caplog.at_level("WARNING", logger="idfkit.epjson_parser"):
+            doc = load_epjson(filepath)
+        assert doc["Zone"]["Z1"].data == {"x_origin": 1.0}
+        assert doc["Zone"]["Z2"].data == {}
+        assert "Zone 'Z1'" not in caplog.text
+        assert "Zone 'Z2'" in caplog.text
+        assert "'Other'" in caplog.text
+
+    def test_parse_unknown_field_kept_without_strict_parsing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``strict_parsing=False`` keeps the key, as before, and logs it with the suggestion."""
+        data = {
+            "Version": {"Version 1": {"version_identifier": "24.1"}},
+            "Zone": {"Z1": {"ceiling_hieght": 3.0}},
+        }
+        filepath = tmp_path / "unknown_field.epJSON"
+        filepath.write_text(json.dumps(data))
+        with caplog.at_level("WARNING", logger="idfkit.epjson_parser"):
+            doc = load_epjson(filepath, strict_parsing=False)
+        assert doc["Zone"]["Z1"].data == {"ceiling_hieght": 3.0}
+        assert "Did you mean 'ceiling_height'?" in caplog.text
+
+    def test_parse_field_an_earlier_release_had_is_kept(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """A field a release removed loads, logged: EnergyPlus's own example epJSON carries such keys."""
+        data = {
+            "Version": {"Version 1": {"version_identifier": "26.1"}},
+            "FuelFactors": {"FuelFactors 1": {"existing_fuel_resource_name": "Electricity", "units_of_measure": "kg"}},
+        }
+        filepath = tmp_path / "obsolete_field.epJSON"
+        filepath.write_text(json.dumps(data))
+        with caplog.at_level("WARNING", logger="idfkit.epjson_parser"):
+            doc = load_epjson(filepath)
+        (fuel,) = doc["FuelFactors"]
+        assert fuel.data["units_of_measure"] == "kg"
+        assert "'units_of_measure' of FuelFactors" in caplog.text
 
     def test_build_field_order_none_when_no_base_names(self, tmp_path: Path) -> None:
         """Line 237: _build_field_order returns None when base_field_names is None."""
@@ -696,6 +835,108 @@ Building,
         assert len(parser.diagnostics) == first
 
 
+class TestMissingSemicolonBetweenObjects:
+    """An object missing its ``;`` swallowed the next one: its type was read as part of a value.
+
+    The finding is a diagnostic, never a parse failure, in either mode: a value written across two
+    lines is legal IDF (``My`` then ``Zone,`` is the one name ``"My Zone"``), so the reader cannot
+    tell the two shapes apart and must load both.
+    """
+
+    SWALLOWED = "Version, 24.1;\nZone, A, 0, 0, 0\nMaterial, M;\nZone, B;\n"
+
+    @staticmethod
+    def _write(tmp_path: Path, body: str) -> Path:
+        path = tmp_path / "swallowed.idf"
+        path.write_text(body, encoding="latin-1")
+        return path
+
+    @staticmethod
+    def _strict_findings(path: Path) -> tuple[ParseDiagnostic, ...]:
+        """The findings a strict parse recorded without stopping."""
+        from idfkit.idf_parser import IDFParser
+
+        parser = IDFParser(path, get_schema(LATEST_VERSION), strict_parsing=True)
+        parser.parse()
+        return parser.diagnostics
+
+    def test_strict_parse_loads_and_records_the_finding_at_the_value(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = self._write(tmp_path, self.SWALLOWED)
+
+        with caplog.at_level(logging.WARNING, logger="idfkit.idf_parser"):
+            doc = load_idf(path)
+
+        # The object is kept as read: the Material is inside the Zone's y origin.
+        assert sorted(z.name for z in doc["Zone"]) == ["A", "B"]
+        assert "Material" not in doc
+        assert any("missing ';'" in r.getMessage() for r in caplog.records)
+        (diagnostic,) = self._strict_findings(path)
+        assert (diagnostic.code, diagnostic.line, diagnostic.obj_type, diagnostic.obj_name) == (
+            "ParseError",
+            2,
+            "Zone",
+            "A",
+        )
+        assert "'y_origin'" in diagnostic.message
+        assert "before 'Material'" in diagnostic.message
+
+    def test_with_comments_and_one_field_per_line(self, tmp_path: Path) -> None:
+        body = "Version, 24.1;\nZone,\n  A,  !- Name\n  0  !- Direction\nMaterial:NoMass, M, Rough, 1;\n"
+
+        result = load_idf_with_diagnostics(str(self._write(tmp_path, body)))
+
+        (diagnostic,) = result.diagnostics
+        assert diagnostic.line == 4
+        assert "before 'Material:NoMass'" in diagnostic.message
+
+    def test_returning_path_reports(self, tmp_path: Path) -> None:
+        result = load_idf_with_diagnostics(str(self._write(tmp_path, self.SWALLOWED)))
+
+        # One finding for one defect: the values read from the lost object are not also reported
+        # as InvalidField, though they are not numbers.
+        assert [(d.code, d.line, d.column, d.obj_type) for d in result.diagnostics] == [("ParseError", 2, 16, "Zone")]
+
+    def test_extensible_field_is_named(self, tmp_path: Path) -> None:
+        body = (
+            "Version, 24.1;\nBuildingSurface:Detailed, W, Wall, C, Z, , Outdoors, , SunExposed, WindExposed, , 4,"
+            " 0,0,0, 1,0,0, 1,1,0, 0,1,0\nZone, A;\n"
+        )
+
+        (diagnostic,) = self._strict_findings(self._write(tmp_path, body))
+
+        assert "'vertex_z_coordinate (vertices item 4)'" in diagnostic.message
+
+    def test_swallowed_name_reports_the_name_before_the_line_break(self, tmp_path: Path) -> None:
+        result = load_idf_with_diagnostics(str(self._write(tmp_path, "Version, 24.1;\nZone, A\nMaterial, M;\n")))
+
+        (diagnostic,) = result.diagnostics
+        assert diagnostic.message.startswith("Field 'name' runs onto")
+        assert diagnostic.obj_name == "A"
+        assert "\n" not in diagnostic.message
+
+    def test_a_value_across_two_lines_loads_in_both_modes(self, tmp_path: Path) -> None:
+        """``My`` then ``Zone,`` is one legal name; strict parsing must not refuse it."""
+        path = self._write(tmp_path, "Version, 24.1;\nZone,\n  My\n  Zone,\n  0.0;\n")
+
+        assert len(load_idf(path)["Zone"]) == 1
+        assert len(load_idf(path, strict_parsing=False)["Zone"]) == 1
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Version, 24.1;\nZone,\n  A\n  ,0;\n",  # comma at the start of the next line
+            "Version, 24.1;\nZone,\n  A,\n  0\n  ;\n",  # semicolon on its own line
+            "Version, 24.1;\nZone, A, 0\n  Office;\n",  # a line break, but no object type after it
+        ],
+    )
+    def test_line_breaks_that_swallow_no_object_are_not_flagged(self, tmp_path: Path, body: str) -> None:
+        result = load_idf_with_diagnostics(str(self._write(tmp_path, body)))
+
+        assert not [d for d in result.diagnostics if "missing ';'" in d.message]
+
+
 class TestUnterminatedObject:
     """A file that ends inside its last object, with no closing ``;`` (idfkit#187).
 
@@ -876,6 +1117,71 @@ Timestep,
 
         assert parse_idf(path) is not None
 
+    def test_a_typo_in_a_number_loads_as_read_and_is_reported(self, tmp_path: Path) -> None:
+        """``0.1O`` loads as the str ``"0.1O"`` in both modes; the finding says where it is."""
+        path = self._write(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n")
+
+        assert parse_idf(path)["Material"]["Brick"].thickness == "0.1O"
+        assert parse_idf(path, strict_parsing=False)["Material"]["Brick"].thickness == "0.1O"
+        (diagnostic,) = load_idf_with_diagnostics(str(path)).diagnostics
+        assert (diagnostic.code, diagnostic.line, diagnostic.column) == ("InvalidField", 2, 22)
+        assert diagnostic.message == "Field 'thickness' expects a number, got '0.1O'"
+
+    def test_validation_reports_the_value_a_strict_load_kept(self, tmp_path: Path) -> None:
+        from idfkit.validation import validate_document
+
+        doc = parse_idf(self._write(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n"))
+
+        result = validate_document(doc)
+
+        assert [e.field for e in result.errors if e.obj_type == "Material"] == ["thickness"]
+
+    def test_a_field_that_also_takes_a_sentinel_still_reports_text(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "Version,24.1;\nZone,Z,0,0,0,0,1,1,abc;\n")
+
+        (diagnostic,) = load_idf_with_diagnostics(str(path)).diagnostics
+
+        assert diagnostic.message == "Field 'ceiling_height' expects a number, got 'abc'"
+
+    def test_an_extensible_value_is_not_a_finding(self, tmp_path: Path) -> None:
+        """Only fixed fields are diagnosed on load, as in the TypeScript library: the example-file sweep
+        holds the two to the same per-release counts. The value still loads as read, in strict mode too.
+        """
+        path = self._write(tmp_path, "Version,24.1;\nShading:Site:Detailed,S,,4,0,0,0,1,0,0,1,1,0,0,1.O,0;\n")
+
+        assert load_idf_with_diagnostics(str(path)).diagnostics == ()
+        doc = parse_idf(path)
+        assert doc["Shading:Site:Detailed"]["S"].vertices[3]["vertex_y_coordinate"] == "1.O"
+
+    def test_internal_reparses_keep_a_leniently_loaded_value(self, tmp_path: Path) -> None:
+        """expand(), migrate() and DesignDayManager re-parse a file idfkit wrote from the user's document."""
+        from idfkit.migration._reparse import parse_migrated_idf
+        from idfkit.simulation.expand import _parse_expanded
+        from idfkit.weather.designday import DesignDayManager
+        from idfkit.writers import save_idf
+
+        source = self._write(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n")
+        doc = parse_idf(source, strict_parsing=False)
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        save_idf(doc, run_dir / "expanded.idf")
+
+        expanded = _parse_expanded(run_dir, doc)
+        migrated = parse_migrated_idf(run_dir / "expanded.idf", version=(24, 1, 0), strict=True)
+        DesignDayManager(run_dir / "expanded.idf", version=(24, 1, 0))
+
+        assert expanded["Material"]["Brick"].thickness == "0.1O"
+        assert migrated["Material"]["Brick"].thickness == "0.1O"
+
+    def test_a_parametric_expression_is_reported_and_loads_as_read(self, tmp_path: Path) -> None:
+        """``=$name`` is not a number until ParametricPreprocessor runs, so it is a finding, and not fatal."""
+        path = self._write(tmp_path, "Version,24.1;\nMaterial,M,Rough,=$insDepth * 2,0.9,1920,790;\n")
+
+        (diagnostic,) = load_idf_with_diagnostics(str(path)).diagnostics
+
+        assert diagnostic.message == "Field 'thickness' expects a number, got '=$insDepth * 2'"
+        assert parse_idf(path)["Material"]["M"].thickness == "=$insDepth * 2"
+
     def test_a_sizing_sentinel_is_not_a_finding(self, tmp_path: Path) -> None:
         """The check that keeps this diagnostic worth reading.
 
@@ -906,3 +1212,13 @@ Timestep,
 
         assert _string_is_legal(schema.obj_schema, "plant_loop_volume", "Autocalculate")
         assert not _string_is_legal(schema.obj_schema, "plant_loop_volume", "Timestep")
+
+
+def test_parse_result_is_constructible_through_its_subscripted_alias() -> None:
+    """Python 3.10 cannot build a frozen, slotted generic dataclass through ``ParseResult[X](...)``."""
+    from idfkit import new_document
+    from idfkit.document import IDFDocument
+    from idfkit.idf_parser import ParseResult
+
+    doc = new_document()
+    assert ParseResult[IDFDocument](document=doc, diagnostics=()).document is doc

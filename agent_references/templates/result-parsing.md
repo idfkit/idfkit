@@ -20,15 +20,15 @@
 | Accessor | Returns | Lazy? |
 |---|---|---|
 | `result.errors` | `ErrorReport` (always available) | Eager (parsed on construction). |
-| `result.sql` | `SQLResult | None` | Lazy — opens the SQLite file on first access. |
-| `result.csv` | `CSVResult | None` | Lazy. |
-| `result.eso` / `result.mtr` | `ESOResult | None` | Lazy — dictionary parsed on access, variable data on `get_column`. |
-| `result.html` | `HTMLResult | None` | Lazy. |
-| `result.variables` | `OutputVariableIndex | None` | Lazy — parses `.rdd`/`.mdd`. |
+| `result.sql` | `SQLResult` | Lazy — opens the SQLite file on first access. |
+| `result.csv` | `CSVResult` | Lazy. |
+| `result.eso` / `result.mtr` | `ESOResult` | Lazy — dictionary parsed on access, variable data on `get_column`. |
+| `result.html` | `HTMLResult` | Lazy. |
+| `result.variables` | `OutputVariableIndex` | Lazy — parses `.rdd`/`.mdd`. |
 | `result.sql_path` / `.err_path` / `.eso_path` / `.mtr_path` / `.csv_path` / `.html_path` / `.rdd_path` / `.mdd_path` | `Path | None` | Direct file paths. |
 | `result.migration_report` | `MigrationReport | None` | Set if `auto_migrate=True`. |
 
-All `None` returns mean "the file doesn't exist" — EnergyPlus may not produce CSV/HTML unless you asked for them in the IDF (`Output:Variable`, `Output:Table:SummaryReports`).
+The parsed accessors (and their `async_*` counterparts) never return `None`. When the file doesn't exist they raise `OutputNotFoundError` (a `FileNotFoundError`), whose message names the output object to add (`Output:SQLite`, `Output:VariableDictionary`, `readvars=True` for CSV, ...) or, for a failed run, points to `raise_for_status()` and the `.err` file. To test for a file without raising, check its path: `result.csv_path is None`. EnergyPlus may not produce CSV/HTML unless you asked for them in the IDF (`Output:Variable`, `Output:Table:SummaryReports`).
 
 ## Errors (always check first)
 
@@ -36,7 +36,7 @@ All `None` returns mean "the file doesn't exist" — EnergyPlus may not produce 
 --8<-- "agent_references/snippets/result-parsing.py:errors"
 ```
 
-`severe()` includes both `Severe` and `Fatal`. Always treat a non-empty `severe()` as a simulation failure even if EnergyPlus exited zero — many corrupt-output cases leave the file present but unreadable.
+`simulate()` does not raise when EnergyPlus fails: the result has `success=False`, and `result.sql` may still open a partial database. `result.raise_for_status()` raises `SimulationError` for a failed run (the fatal and first severe messages and the `.err` path in its message, the result in `.result`) and returns the result otherwise; `await result.async_raise_for_status()` for an `async_fs` result. `errs.severe` and `errs.fatal` are separate tuples (properties, not methods). Treat a non-empty `errs.severe` as suspect even if EnergyPlus exited zero — many corrupt-output cases leave the file present but unreadable.
 
 ## Time series from SQLite
 
@@ -44,15 +44,25 @@ All `None` returns mean "the file doesn't exist" — EnergyPlus may not produce 
 --8<-- "agent_references/snippets/result-parsing.py:timeseries"
 ```
 
-`get_timeseries` is case-insensitive on key value and raises `KeyError` if the variable isn't in the database (typically because you didn't add an `Output:Variable` for it in the IDF — see [Output variable discovery](#output-variable-discovery)).
+`get_timeseries` matches the variable name, key value and frequency case-insensitively. It must resolve to exactly one reported series, so the default `key_value="*"` works only for a variable reported for a single key (site `Environment` variables, a meter): for a per-zone variable it raises, listing the keys, rather than returning one zone at random. Pass `frequency` when the variable is reported at several (e.g. `"Hourly"` and `"Monthly"`); the error lists them. By default (`environment=None`) it reads the weather-file run period, falling back to the design days only when the run has no run period, so an annual run never mixes 48 design-day hours into its 8760. Pass `"sizing"` for the design days or `"all"` for both in run order; asking for an environment the variable has no data in raises `ResultLookupError`.
 
-Use `frequency` to disambiguate when the same variable is reported at multiple frequencies (e.g. `"Hourly"`, `"Daily"`, `"Monthly"`). Use `environment="annual"` to skip design-day data when both ran.
+EnergyPlus does not index `ReportData` by variable, so every `get_timeseries` call scans the whole table (over a million rows for a one-zone annual run, much more for a large model). To read more than one or two series, use `sql.get_timeseries_many(series, environment=None)`: it resolves each item as `get_timeseries` would and reads them all in one scan, returning the results in order. `eso.get_columns(series, environment_index=None)` does the same for `.eso`/`.mtr` files.
+
+Printing a series is safe: the repr of a `TimeSeriesResult` (and of an `ESOColumn`, `CSVColumn` or `CSVResult`) is a one-line summary, e.g. `TimeSeriesResult('Zone Air Temperature', 'SPACE1-1', units='C', frequency='Hourly', 8760 points, 2017-01-01 01:00 .. 2018-01-01 00:00, min 12.1, max 26.3)`. Read `.timestamps` and `.values` for the data.
+
+Every lookup failure raises `ResultLookupError`, a `KeyError` subclass whose message names the closest variable, key or report spelling ("Did you mean ...?") and the keys reported. A variable missing from the database usually means you didn't add an `Output:Variable` for it in the IDF — see [Output variable discovery](#output-variable-discovery). `get_tabular_value` and `get_tabular_data` raise it too, naming the first of report, `report_for`, table, row and column that matches nothing (`get_tabular_data` called with no filter returns every row instead). When the database holds no tabular report at all, the message says so: EnergyPlus writes them only for a model with `Output:Table:SummaryReports` (`doc.add("Output:Table:SummaryReports", reports=[{"report_name": "AllSummary"}])`, or `prep_outputs(doc)`), and `list_reports()` is then `[]`. `get_timeseries` also raises it when EnergyPlus simulated no environment at all (`sql.list_environments() == []`), rather than returning an empty series.
+
+```python
+--8<-- "agent_references/snippets/result-parsing.py:lookup-errors"
+```
 
 ## Tabular reports
 
 ```python
 --8<-- "agent_references/snippets/result-parsing.py:tabular"
 ```
+
+Cell values are typed `str`, with the whitespace EnergyPlus pads them with stripped. For a number use `TabularRow.as_float()` or `get_tabular_float(...)` (same arguments as `get_tabular_value`), not `float(...)` by hand: both raise `ValueError` naming the cell and quoting its text when the cell is not numeric (a date, a zone name, or empty), and `get_tabular_float` raises `ResultLookupError` for a lookup that matches no row or several, as `get_tabular_value` does.
 
 `get_tabular_data` returns `list[TabularRow]`; there is no direct tabular-to-DataFrame helper. If you need a DataFrame, build one yourself: `pd.DataFrame([dataclasses.asdict(r) for r in rows])`. `SQLResult.to_dataframe` is for time-series variables only (see above).
 
@@ -80,13 +90,15 @@ The EnergyPlus SQLite schema is documented at [bigladdersoftware.com/epx/docs/](
 
 Prefer SQL — CSV is one shot per `Output:Variable`, while SQL is queryable.
 
+**A CSV series spans every environment.** The CSV file carries no environment markers, so `get_column` returns the sizing design days *and* the run period joined end to end, in run order, and there is no argument to pick one. An annual sum, a peak, or a row-index-to-date mapping over `col.values` silently includes the design days. For a single environment, read `result.sql.get_timeseries(...)` (the run period by default; `environment="sizing"` for the design days) or `result.eso.get_column(..., environment_index=...)` (the last environment, normally the run period, by default).
+
 ## HTML tabular
 
 ```python
 --8<-- "agent_references/snippets/result-parsing.py:html"
 ```
 
-The HTML parser is mostly useful for surfacing reports that aren't in SQLite (rare in modern EnergyPlus).
+The HTML parser is mostly useful for surfacing reports that aren't in SQLite (rare in modern EnergyPlus). EnergyPlus writes column headers as `<td>`, so a table's first row becomes `header` and `rows` holds only data; `to_dict()` keys each row by its first cell.
 
 ## ESO / MTR time series
 
@@ -108,7 +120,7 @@ If you want to know what variables you *could* report before adding `Output:Vari
 --8<-- "agent_references/snippets/result-parsing.py:output-discovery"
 ```
 
-To produce RDD/MDD, the IDF needs `Output:VariableDictionary, IDF;` (or `regular`). The `idfkit.simulation.prep_outputs` helper adds it for you:
+To produce RDD/MDD, the IDF needs `Output:VariableDictionary, IDF;` (or `regular`). The `idfkit.simulation.prep_outputs` helper adds it for you, together with `Output:SQLite` and an `Output:Table:SummaryReports` requesting `AllSummary`, so `result.sql` and `result.html` are populated too. It skips any of the three the model already has:
 
 ```python
 --8<-- "agent_references/snippets/result-parsing.py:prep-outputs"
@@ -122,17 +134,15 @@ If you've simulated outside Python (or cached the outputs), rebuild a `Simulatio
 --8<-- "agent_references/snippets/result-parsing.py:from-directory"
 ```
 
-## Releasing file handles (`close` / context manager)
+## Cleaning up (`cleanup` / `close` / context manager)
 
-`result.sql` opens a SQLite connection on first access and caches it. That connection holds an OS-level lock on `eplus.sql`. On **Windows**, the lock blocks deleting the run directory — `shutil.rmtree` / `TemporaryDirectory` cleanup fails with `PermissionError [WinError 32]: the process cannot access the file because it is being used by another process`. POSIX doesn't lock on open, so this only bites Windows users.
-
-Close the result — or use it as a context manager — before the run directory is removed:
+`simulate()` without an `output_dir` runs EnergyPlus in a new temporary directory, and nothing deletes it on its own: the accessors read their files from `run_dir` lazily. Use the result as a context manager, or call `result.cleanup()`, once you have read what you need:
 
 ```python
 --8<-- "agent_references/snippets/result-parsing.py:closing"
 ```
 
-`close()` is idempotent and resets the cached connection, so touching `result.sql` afterwards transparently reopens it. The other accessors (`errors`, `csv`, `eso`, `html`, `variables`) read their files eagerly and hold no handles, so they need no cleanup.
+`cleanup()` deletes `run_dir` only when idfkit created it (`result.owns_run_dir`); a caller's `output_dir`, a remote `fs=` directory and a cache entry are never touched. It first calls `close()`: `result.sql` holds an open SQLite connection, which on **Windows** locks `eplus.sql` and makes deleting the directory fail with `PermissionError [WinError 32]`. Both are idempotent. `close()` alone releases the connection and keeps the files; touching `result.sql` afterwards reopens it. The other accessors (`errors`, `csv`, `eso`, `html`, `variables`) read their files eagerly and hold no handles; an output not read before `cleanup()` can no longer be read. Async results support `async with` and `await result.async_cleanup()`.
 
 ## Plotting helpers
 
@@ -142,16 +152,18 @@ Close the result — or use it as a context manager — before the run directory
 
 Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `idfkit[plotly]`). Pick with `get_default_backend(...)` or pass `backend=` explicitly.
 
+`plot_energy_balance` sums each end use's energy columns only (the `Water` volume column is left out) and labels the axis with the report's unit: `GJ` for SI, `kBtu` for IP. A report mixing kWh and kBtu is converted to the unit most cells use. A database without that report (no `Output:Table:SummaryReports`, or `Output:SQLite` not `SimpleAndTabular`) raises `ResultLookupError` saying how to add it, rather than drawing an empty chart.
+
 ## Common mistakes
 
-!!! failure "accessing `result.sql` without a None check"
+!!! failure "guarding a parsed output with a None check"
 
     ```python
-    df = result.sql.to_dataframe("Zone Mean Air Temperature", "Office")
-    # AttributeError if SQL output was disabled
+    if result.sql:                             # never None: raises OutputNotFoundError when there is no .sql
+        df = result.sql.to_dataframe("Zone Mean Air Temperature", "Office")
     ```
 
-!!! success "check or trust the runner's auto-injection"
+!!! success "trust the runner's auto-injection, or test the path"
 
     ```python
     --8<-- "agent_references/snippets/result-parsing.py:mistake-sql-good"
@@ -170,7 +182,7 @@ Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `id
     --8<-- "agent_references/snippets/result-parsing.py:mistake-variable-good"
     ```
 
-!!! failure "ignoring `result.errors.has_severe()`"
+!!! failure "ignoring a failed run"
 
     ```python
     df = result.sql.to_dataframe("Zone Mean Air Temperature", "Office")

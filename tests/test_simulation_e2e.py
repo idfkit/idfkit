@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from idfkit import IDFDocument, load_idf
+from idfkit.document import AnyIDFDocument
 from idfkit.exceptions import EnergyPlusNotFoundError
 from idfkit.simulation import SimulationResult, find_energyplus
 from idfkit.simulation.config import EnergyPlusConfig
@@ -155,7 +156,6 @@ class TestDesignDaySimulation:
 
     def test_sql_has_variables(self, design_day_result: SimulationResult) -> None:
         sql = design_day_result.sql
-        assert sql is not None
         variables = sql.list_variables()
         assert len(variables) > 0
 
@@ -178,7 +178,6 @@ class TestAnnualSimulation:
 
     def test_sql_timeseries(self, annual_result: SimulationResult) -> None:
         sql = annual_result.sql
-        assert sql is not None
         # Filter for annual data only (excludes design days)
         ts = sql.get_timeseries("Zone Mean Air Temperature", environment="annual")
         # 8760 hourly values for a full year
@@ -190,14 +189,12 @@ class TestAnnualSimulation:
 
     def test_sql_outdoor_temperature(self, annual_result: SimulationResult) -> None:
         sql = annual_result.sql
-        assert sql is not None
         # Filter for annual data only (excludes design days)
         ts = sql.get_timeseries("Site Outdoor Air Drybulb Temperature", environment="annual")
         assert len(ts.values) == 8760
 
     def test_sql_tabular_data(self, annual_result: SimulationResult) -> None:
         sql = annual_result.sql
-        assert sql is not None
         rows = sql.get_tabular_data(
             report_name="AnnualBuildingUtilityPerformanceSummary",
             table_name="End Uses",
@@ -206,13 +203,11 @@ class TestAnnualSimulation:
 
     def test_csv_output(self, annual_result: SimulationResult) -> None:
         csv = annual_result.csv
-        assert csv is not None
         assert len(csv.timestamps) > 0
         assert len(csv.columns) > 0
 
     def test_eso_output(self, annual_result: SimulationResult) -> None:
         eso = annual_result.eso
-        assert eso is not None
         col = eso.get_column("Site Outdoor Air Drybulb Temperature")
         assert col is not None
         assert len(col.values) == 8760
@@ -221,8 +216,6 @@ class TestAnnualSimulation:
         """The ESO reader must agree with the trusted SQL output."""
         eso = annual_result.eso
         sql = annual_result.sql
-        assert eso is not None
-        assert sql is not None
         for name in ("Site Outdoor Air Drybulb Temperature", "Zone Mean Air Temperature"):
             ecol = eso.get_column(name)
             sts = sql.get_timeseries(name, environment="annual")
@@ -345,7 +338,7 @@ class TestGroundHeatTransferControlWithoutWeather:
     """R3 follows GroundHeatTransfer:Control in the shipped slab example."""
 
     @pytest.fixture
-    def slab_model(self, energyplus: EnergyPlusConfig) -> IDFDocument:
+    def slab_model(self, energyplus: EnergyPlusConfig) -> AnyIDFDocument:
         return load_idf(str(energyplus.install_dir / "ExampleFiles" / "5ZoneAirCooledWithSlab.idf"))
 
     def test_enabled_slab_refused(self, slab_model: IDFDocument, energyplus: EnergyPlusConfig, tmp_path: Path) -> None:
@@ -371,3 +364,44 @@ class TestGroundHeatTransferControlWithoutWeather:
         assert list(result.run_dir.glob("*.epw")) == []
         messages = [" ".join((e.message, *e.details)) for e in result.errors.severe]
         assert any("the Slab preprocessor was not run" in m for m in messages)
+
+
+class TestExpandTemplatesBuiltInCode:
+    """HVACTemplate objects built with a few fields set, as the agent reference shows them."""
+
+    @staticmethod
+    def _vav(energyplus: EnergyPlusConfig, system_name: str) -> IDFDocument:
+        from idfkit import new_document
+
+        doc = new_document(version=energyplus.version)
+        doc.add("Zone", "Office")
+        doc.add("HVACTemplate:Thermostat", "T", constant_heating_setpoint=20.0, constant_cooling_setpoint=24.0)
+        doc.add(
+            "HVACTemplate:Zone:VAV",
+            zone_name="Office",
+            template_vav_system_name=system_name,
+            template_thermostat_name="T",
+        )
+        doc.add("HVACTemplate:System:VAV", "AHU-1", cooling_coil_type="ChilledWater", heating_coil_type="HotWater")
+        doc.add("HVACTemplate:Plant:ChilledWaterLoop", "CHW Loop")
+        doc.add("HVACTemplate:Plant:Chiller", "Chiller 1", chiller_type="ElectricCentrifugalChiller", nominal_cop=6.1)
+        doc.add("HVACTemplate:Plant:Tower", "CT-1", tower_type="SingleSpeed")
+        doc.add("HVACTemplate:Plant:HotWaterLoop", "HW Loop")
+        doc.add("HVACTemplate:Plant:Boiler", "Boiler 1", boiler_type="HotWaterBoiler", efficiency=0.9)
+        return doc
+
+    def test_short_templates_expand(self, energyplus: EnergyPlusConfig) -> None:
+        """ExpandObjects stopped on every template shorter than its \\min-fields."""
+        from idfkit.simulation import expand_objects
+
+        expanded = expand_objects(self._vav(energyplus, "AHU-1"), energyplus=energyplus)
+
+        assert len(expanded["PlantLoop"]) == 2
+        assert len(expanded["CondenserLoop"]) == 1
+
+    def test_a_fatal_preprocessor_message_raises(self, energyplus: EnergyPlusConfig) -> None:
+        from idfkit.exceptions import ExpandObjectsError
+        from idfkit.simulation import expand_objects
+
+        with pytest.raises(ExpandObjectsError, match="Could not find air handler name"):
+            expand_objects(self._vav(energyplus, "No Such AHU"), energyplus=energyplus)

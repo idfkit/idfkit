@@ -10,6 +10,40 @@ from datetime import date, time
 from enum import Enum
 from typing import Literal
 
+__all__ = [
+    "DAY_TYPE_ALLDAYS",
+    "DAY_TYPE_ALL_OTHER_DAYS",
+    "DAY_TYPE_CUSTOM_DAY_1",
+    "DAY_TYPE_CUSTOM_DAY_2",
+    "DAY_TYPE_FRIDAY",
+    "DAY_TYPE_HOLIDAY",
+    "DAY_TYPE_MONDAY",
+    "DAY_TYPE_SATURDAY",
+    "DAY_TYPE_SUMMER_DESIGN",
+    "DAY_TYPE_SUNDAY",
+    "DAY_TYPE_THURSDAY",
+    "DAY_TYPE_TUESDAY",
+    "DAY_TYPE_WEDNESDAY",
+    "DAY_TYPE_WEEKDAYS",
+    "DAY_TYPE_WEEKENDS",
+    "DAY_TYPE_WINTER_DESIGN",
+    "WEEKDAY_TO_DAY_TYPE",
+    "WEEKDAY_TYPES",
+    "WEEKEND_TYPES",
+    "CompactDayRule",
+    "CompactPeriod",
+    "DayType",
+    "DayTypeInput",
+    "DayTypeLiteral",
+    "Interpolation",
+    "InterpolationInput",
+    "InterpolationLiteral",
+    "SpecialDay",
+    "TimeValue",
+    "parse_day_type",
+    "parse_interpolation",
+]
+
 
 class DayType(Enum):
     """Special day type for schedule evaluation.
@@ -38,20 +72,26 @@ class DayType(Enum):
 
 
 class Interpolation(Enum):
-    """Interpolation mode for schedule values.
+    """Interpolation mode for schedule values, as EnergyPlus's ``Interpolate`` fields define it.
 
-    Controls how values are computed when the evaluation timestep
-    doesn't align with the schedule's native intervals.
+    EnergyPlus expands a day to one value per minute and gives each timestep a value from its
+    minutes; the modes differ in how.
     """
 
     NO = "no"
-    """Step function - value at each interval applies until next interval."""
+    """Step function: each value holds until the next ``Until:``. A timestep takes its last minute."""
 
     AVERAGE = "average"
-    """Linear interpolation when timestep doesn't align with intervals."""
+    """A timestep takes the mean of its minutes (EnergyPlus's ``Average``; idfkit also reads ``Yes`` as it).
+
+    Equal to the step value wherever the schedule's times fall on timestep boundaries.
+    """
 
     LINEAR = "linear"
-    """Alias for AVERAGE."""
+    """Minutes ramp from the previous ``Until:`` value to the next; a timestep takes its last minute.
+
+    The first interval is flat. A Schedule:Day:List or Schedule:File builds no ramp: it steps.
+    """
 
 
 # Literal types for string parameters - provides IDE autocompletion
@@ -148,6 +188,9 @@ class CompactDayRule:
 
     time_values: list[TimeValue]
     """Time-value pairs defining the schedule for these days."""
+
+    interpolation: Interpolation = Interpolation.NO
+    """The block's ``Interpolate:`` mode. EnergyPlus applies it to this ``For:`` block only."""
 
 
 @dataclass

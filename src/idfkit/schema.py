@@ -15,15 +15,17 @@ import os
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
+from ._eppy_names import eppy_field_aliases
+from ._forksafe import ForkSafeLock
 from .exceptions import SchemaNotFoundError
 from .versions import (
     ENERGYPLUS_VERSIONS,
     find_closest_version,
+    reject_version_string,
     version_dirname,
 )
 
@@ -31,6 +33,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ._accessors import AccessorResolver
+
+__all__ = [
+    "EpJSONSchema",
+    "ParsingCache",
+    "ReferenceKin",
+    "SchemaManager",
+    "get_schema",
+    "get_schema_manager",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +53,9 @@ SIZING_SENTINELS: Final = frozenset({"autosize", "autocalculate"})
 ChoiceSpellings = Mapping[str, str]
 
 _NO_SPELLINGS: Final[Mapping[str, ChoiceSpellings]] = MappingProxyType({})
+
+#: The spelling tables of a type with no choice field; shared and read-only.
+NO_CHOICE_SPELLINGS: Final[Mapping[str, ChoiceSpellings]] = _NO_SPELLINGS
 
 
 def _no_spellings() -> Mapping[str, ChoiceSpellings]:
@@ -89,12 +103,71 @@ def _choice_spellings(field_schema: dict[str, Any]) -> dict[str, str]:
     return table
 
 
+def canonical_choice(spellings: ChoiceSpellings | None, value: Any) -> Any:
+    """*value* in the spelling its field's schema declares, or unchanged when it is no listed choice.
+
+    EnergyPlus matches choices case-insensitively, so ``"WALL"`` and ``"Wall"`` are the same value.
+    The typed stubs declare the schema's spelling (``Literal["Wall", ...]``), so a value is stored
+    in that spelling for the type to hold whatever case the source used. Only a string that folds
+    to an entry of *spellings* changes; anything else, a number or an unlisted string, is returned
+    as is. A numeric field that declares one sizing keyword also maps the other one to it
+    (``Autocalculate`` reads ``"Autosize"`` where only ``Autosize`` is listed), as EnergyPlus's
+    ``ConvertInputFormat`` does (see ``_choice_spellings``). A ``str`` subclass, such as a
+    ``StrEnum`` member, is matched by its text and stored as a plain ``str``.
+    """
+    if spellings and isinstance(value, str):
+        return spellings.get(value.casefold(), value)
+    return value
+
+
+def canonicalize_choices(data: dict[str, Any], pc: ParsingCache) -> None:
+    """Rewrite, in place, every choice value of *data* in the spelling its schema declares.
+
+    Covers the fixed fields and each group under the extensible wrapper. A group is rewritten only
+    when it is a plain ``dict``; anything else is left for validation to report. A group that needs
+    a change is replaced by a changed copy, in a new list, so dicts a caller passed to ``add()`` are
+    never modified.
+    """
+    spellings = pc.choice_spellings
+    if spellings:
+        for key, value in data.items():
+            table = spellings.get(key)
+            if table is not None and isinstance(value, str):
+                data[key] = table.get(value.casefold(), value)
+    wrapper_key = pc.ext_wrapper_key
+    if pc.ext_choice_spellings and wrapper_key is not None:
+        groups = data.get(wrapper_key)
+        if isinstance(groups, list):
+            rewritten = _canonical_groups(cast("list[Any]", groups), pc.ext_choice_spellings)
+            if rewritten is not None:
+                data[wrapper_key] = rewritten
+
+
+def _canonical_groups(groups: list[Any], spellings: Mapping[str, ChoiceSpellings]) -> list[Any] | None:
+    """A copy of *groups* with each choice in its schema's spelling, or ``None`` when none changes."""
+    rewritten: list[Any] | None = None
+    for index, group in enumerate(groups):
+        if not isinstance(group, dict):
+            continue
+        slots = cast("dict[str, Any]", group)
+        changed = {
+            key: canonical
+            for key, value in slots.items()
+            if (canonical := canonical_choice(spellings.get(key), value)) != value
+        }
+        if changed:
+            if rewritten is None:
+                rewritten = list(groups)
+            rewritten[index] = {**slots, **changed}
+    return rewritten
+
+
 def trailing_underscore_aliases(field_names: Iterable[str]) -> dict[str, str]:
     """Map the spellings of a type's trailing-underscore fields to their epJSON keys.
 
     EnergyPlus derives an epJSON key from the IDD field name without trimming, so a name that
     ends in punctuation or a space ends in ``_``: ``"COND: Flag: Is the basement conditioned?"``
-    is ``cond_flag_is_the_basement_conditioned_``. :func:`~idfkit.objects.to_python_name` trims
+    is ``cond_flag_is_the_basement_conditioned_``. [to_python_name][idfkit.objects.to_python_name] trims
     that underscore, so both the key itself and the spelling without it are mapped here, the
     latter only when it is not a field of its own. ``name`` is never mapped: it means the
     object's name everywhere, including on the nameless ``Output:Table:ReportPeriod`` of
@@ -150,8 +223,72 @@ class ParsingCache:
     #: Choice spellings of the positional fields and of one extensible group (idfkit#180).
     choice_spellings: Mapping[str, ChoiceSpellings] = field(default_factory=_no_spellings)
     ext_choice_spellings: Mapping[str, ChoiceSpellings] = field(default_factory=_no_spellings)
-    #: Trailing-underscore field spellings to their keys (see :func:`trailing_underscore_aliases`).
+    #: Trailing-underscore field spellings to their keys (see
+    #: [trailing_underscore_aliases][idfkit.schema.trailing_underscore_aliases]).
     field_aliases: Mapping[str, str] = field(default_factory=dict[str, str])
+    #: eppy's spellings of fields whose IDD name has punctuation inside a word, to their keys
+    #: (``vertex_1_xcoordinate`` -> ``vertex_1_x_coordinate``; see ``eppy_field_aliases``).
+    eppy_aliases: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
+def type_family(obj_type: str) -> str:
+    """The family of an object type: its name up to the first colon, uppercased.
+
+    ``AirflowNetwork:MultiZone:Surface:Crack`` and ``AirflowNetwork:Distribution:Linkage`` are both
+    ``AIRFLOWNETWORK``; ``Material`` and ``Construction`` are different families.
+    """
+    return obj_type.split(":", 1)[0].upper()
+
+
+def _item_object_lists(array_schema: dict[str, Any]) -> set[str]:
+    """The ``object_list`` entries of the fields inside an array property's item schema."""
+    found: set[str] = set()
+    items: Any = array_schema.get("items")
+    if not isinstance(items, dict):
+        return found
+    item_props: Any = cast("dict[str, Any]", items).get("properties")
+    if not isinstance(item_props, dict):
+        return found
+    for item_schema in cast("dict[str, Any]", item_props).values():
+        if isinstance(item_schema, dict):
+            found.update(cast("dict[str, Any]", item_schema).get("object_list") or ())
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceKin:
+    """The object types a reference field's ``object_list`` is akin to.
+
+    A field's ``object_list`` is sometimes narrower than what EnergyPlus accepts: it looks the
+    name up among a wider set of related objects. ``SurfaceProperty:LocalEnvironment`` asks for
+    ``SurfaceNames`` and EnergyPlus accepts a window there; ``AirflowNetwork:IntraZone:Linkage``
+    asks for ``AirflowNetworkComponentNames`` and the shipped example files give it a crack.
+    An object outside the lists is still akin when its name belongs to a reference list some type in
+    the lists also belongs to (a window and a wall are both in ``AllHeatTranSurfNames``), or when
+    its type is of the same [type_family][idfkit.schema.type_family] as one of them. A Material
+    in a construction field, or a Zone in a schedule field, is neither.
+
+    Two kinds of related type are never akin, because EnergyPlus looks them up elsewhere. A
+    grouping type, whose repeated fields list the accepted objects, is not one of them: a
+    ``ZoneList`` in a field that asks for ``ZoneNames``. Nor is a part the accepted types are
+    built from, directly or through other parts, when its name shares no list with them: a
+    ``Schedule:Day:Hourly`` or ``Schedule:Week:Daily`` in a field that asks for ``ScheduleNames``.
+
+    Attributes:
+        lists: Every reference list the names of the field's accepted types belong to.
+        families: The [type_family][idfkit.schema.type_family] of each accepted type.
+        excluded: The uppercased related types that are never akin: groupings and parts.
+    """
+
+    lists: frozenset[str]
+    families: frozenset[str]
+    excluded: frozenset[str] = frozenset()
+
+    def admits(self, obj_type: str, name_lists: Iterable[str]) -> bool:
+        """Whether an object of *obj_type*, whose name is in *name_lists*, is akin to the field."""
+        if obj_type.upper() in self.excluded:
+            return False
+        return type_family(obj_type) in self.families or not self.lists.isdisjoint(name_lists)
 
 
 def _resolve_field_type(
@@ -216,8 +353,12 @@ class EpJSONSchema:
     __slots__ = (
         "__weakref__",
         "_accessor_resolver",
+        "_grouped_lists",
+        "_kin_cache",
+        "_name_reference_lists",
         "_object_lists",
         "_parsing_cache",
+        "_pointed_lists",
         "_properties",
         "_raw",
         "_reference_lists",
@@ -230,6 +371,10 @@ class EpJSONSchema:
     _properties: dict[str, Any]
     _reference_lists: dict[str, list[str]]
     _object_lists: dict[str, set[str]]
+    _name_reference_lists: dict[str, frozenset[str]]
+    _pointed_lists: dict[str, frozenset[str]]
+    _grouped_lists: dict[str, frozenset[str]]
+    _kin_cache: dict[frozenset[str], ReferenceKin]
     _parsing_cache: dict[str, ParsingCache]
     _upper_to_canonical: dict[str, str]
     _accessor_resolver: AccessorResolver | None
@@ -248,6 +393,11 @@ class EpJSONSchema:
         # Build reference indexes
         self._reference_lists: dict[str, list[str]] = {}
         self._object_lists: dict[str, set[str]] = {}
+        self._name_reference_lists: dict[str, frozenset[str]] = {}
+        # Type -> the lists its fields point into; and the lists its extensible groups point into.
+        self._pointed_lists: dict[str, frozenset[str]] = {}
+        self._grouped_lists: dict[str, frozenset[str]] = {}
+        self._kin_cache: dict[frozenset[str], ReferenceKin] = {}
         self._parsing_cache: dict[str, ParsingCache] = {}
         self._build_reference_indexes()
 
@@ -257,7 +407,7 @@ class EpJSONSchema:
         A document carries its schema, so pickling a document (multiprocessing,
         joblib, ``copy.deepcopy``) would otherwise carry the full ~4 MB schema
         with it and come back as a private copy, breaking the one-schema-per-
-        version invariant that :class:`SchemaManager` maintains.  The schema the
+        version invariant that [SchemaManager][idfkit.schema.SchemaManager] maintains.  The schema the
         manager handed out for this version is reconstructed by asking the
         manager again, which is a cache hit in the same process and a bundled
         load in a worker.
@@ -276,9 +426,10 @@ class EpJSONSchema:
             name: getattr(self, name)
             for klass in reversed(type(self).__mro__)
             for name in klass.__dict__.get("__slots__", ())
-            if name not in ("__weakref__", "_parsing_cache", "_accessor_resolver")
+            if name not in ("__weakref__", "_parsing_cache", "_accessor_resolver", "_kin_cache")
         }
         state["_parsing_cache"] = {}
+        state["_kin_cache"] = {}
         state["_accessor_resolver"] = None
         return (_rebuild_schema, (type(self), state))
 
@@ -297,6 +448,7 @@ class EpJSONSchema:
             # Check if this object provides names for any reference lists
             name_info = obj_schema.get("name", {})
             if "reference" in name_info:
+                self._name_reference_lists[obj_type] = frozenset(name_info["reference"])
                 for ref_list in name_info["reference"]:
                     if ref_list not in self._reference_lists:
                         self._reference_lists[ref_list] = []
@@ -306,14 +458,27 @@ class EpJSONSchema:
             pattern_props: dict[str, Any] = obj_schema.get("patternProperties", {})
             default_dict: dict[str, Any] = {}
             inner: dict[str, Any] = next(iter(pattern_props.values()), default_dict) if pattern_props else default_dict
-            props: dict[str, Any] = inner.get("properties", {})
-            for field_name, field_schema in props.items():
-                field_schema_dict: dict[str, Any] = field_schema
-                if "object_list" in field_schema_dict:
-                    for obj_list in field_schema_dict["object_list"]:
-                        if obj_list not in self._object_lists:
-                            self._object_lists[obj_list] = set()
-                        self._object_lists[obj_list].add(f"{obj_type}.{field_name}")
+            self._index_reference_fields(obj_type, inner.get("properties", {}))
+
+    def _index_reference_fields(self, obj_type: str, props: dict[str, Any]) -> None:
+        """Index the lists *obj_type*'s fields, and its extensible groups' fields, point into."""
+        pointed: set[str] = set()
+        grouped: set[str] = set()
+        for field_name, field_schema in props.items():
+            field_schema_dict: dict[str, Any] = field_schema
+            if "object_list" in field_schema_dict:
+                pointed.update(field_schema_dict["object_list"])
+                for obj_list in field_schema_dict["object_list"]:
+                    if obj_list not in self._object_lists:
+                        self._object_lists[obj_list] = set()
+                    self._object_lists[obj_list].add(f"{obj_type}.{field_name}")
+            elif field_schema_dict.get("type") == "array":
+                grouped.update(_item_object_lists(field_schema_dict))
+        pointed |= grouped
+        if pointed:
+            self._pointed_lists[obj_type] = frozenset(pointed)
+        if grouped:
+            self._grouped_lists[obj_type] = frozenset(grouped)
 
     def get_object_schema(self, obj_type: str) -> dict[str, Any] | None:
         """Get the full schema for an object type.
@@ -448,6 +613,134 @@ class EpJSONSchema:
         if field_schema:
             return field_schema.get("object_list")
         return None
+
+    def get_reference_field_object_list(self, obj_type: str, field_name: str) -> list[str] | None:
+        """Get the object_list(s) of a reference field, looking inside extensible groups too.
+
+        [get_field_object_list][idfkit.schema.EpJSONSchema.get_field_object_list] reads the
+        top-level properties only; a reference field inside an extensible group (a
+        ``Construction:...`` layer, a ``ZoneList`` member) is described under the group's item
+        schema instead.
+
+        Examples:
+            >>> from idfkit import get_schema, LATEST_VERSION
+            >>> schema = get_schema(LATEST_VERSION)
+            >>> schema.get_reference_field_object_list("ZoneList", "zone_name")
+            ['ZoneNames']
+        """
+        lists = self.get_field_object_list(obj_type, field_name)
+        if lists is not None:
+            return lists
+        pc = self.get_parsing_cache(obj_type)
+        if pc is None:
+            return None
+        inner = pc.ext_inner_props.get(field_name)
+        return inner.get("object_list") if inner is not None else None
+
+    def get_reference_field_contributed_lists(self, obj_type: str, field_name: str) -> list[str]:
+        """The reference lists a field carrying ``reference`` declares its value into.
+
+        Most names are declared by an object's Name field, but some fields both point at an object
+        and re-declare its name into another list: an ``HVACTemplate:Zone:ConstantVolume``'s
+        ``zone_name`` puts the zone into ``HVACTemplateConstantVolumeZones``. Looks inside
+        extensible groups too.
+
+        Examples:
+            >>> from idfkit import get_schema, LATEST_VERSION
+            >>> schema = get_schema(LATEST_VERSION)
+            >>> schema.get_reference_field_contributed_lists("HVACTemplate:Zone:ConstantVolume", "zone_name")
+            ['HVACTemplateConstantVolumeZones']
+            >>> schema.get_reference_field_contributed_lists("People", "zone_or_zonelist_or_space_or_spacelist_name")
+            []
+        """
+        spec = self.get_field_schema(obj_type, field_name)
+        if spec is None:
+            pc = self.get_parsing_cache(obj_type)
+            spec = pc.ext_inner_props.get(field_name) if pc is not None else None
+        if spec is None:
+            return []
+        return list(spec.get("reference") or [])
+
+    def get_name_reference_lists(self, obj_type: str) -> frozenset[str]:
+        """The reference lists an object type's name is a member of.
+
+        A reference field accepts a name only from the lists in its ``object_list``, so these are
+        the fields that can point at an object of *obj_type*.
+
+        Examples:
+            >>> from idfkit import get_schema, LATEST_VERSION
+            >>> schema = get_schema(LATEST_VERSION)
+            >>> "ConstructionNames" in schema.get_name_reference_lists("Construction")
+            True
+            >>> "ConstructionNames" in schema.get_name_reference_lists("Material")
+            False
+        """
+        canonical = self.resolve_type_name(obj_type) or obj_type
+        return self._name_reference_lists.get(canonical, frozenset())
+
+    def get_reference_kin(self, object_list: Iterable[str]) -> ReferenceKin:
+        """The [ReferenceKin][idfkit.schema.ReferenceKin] of a field's ``object_list``.
+
+        Examples:
+            >>> from idfkit import get_schema, LATEST_VERSION
+            >>> schema = get_schema(LATEST_VERSION)
+            >>> kin = schema.get_reference_kin(["SurfaceNames"])
+            >>> kin.admits("FenestrationSurface:Detailed", schema.get_name_reference_lists("FenestrationSurface:Detailed"))
+            True
+            >>> schedule_kin = schema.get_reference_kin(["ScheduleNames"])
+            >>> schedule_kin.admits("Zone", schema.get_name_reference_lists("Zone"))
+            False
+            >>> schedule_kin.admits("Schedule:Day:Hourly", schema.get_name_reference_lists("Schedule:Day:Hourly"))
+            False
+            >>> zone_kin = schema.get_reference_kin(["ZoneNames"])
+            >>> zone_kin.admits("ZoneList", schema.get_name_reference_lists("ZoneList"))
+            False
+        """
+        accepted = frozenset(object_list)
+        cached = self._kin_cache.get(accepted)
+        if cached is not None:
+            return cached
+        lists: set[str] = set()
+        families: set[str] = set()
+        providers: set[str] = set()
+        for ref_list in accepted:
+            for provider in self.get_types_providing_reference(ref_list):
+                providers.add(provider)
+                lists |= self._name_reference_lists.get(provider, frozenset())
+                families.add(type_family(provider))
+        excluded: set[str] = set()
+        # Groupings: types whose repeated fields list the accepted objects (ZoneList for ZoneNames).
+        for obj_type, grouped in self._grouped_lists.items():
+            if obj_type not in providers and not grouped.isdisjoint(accepted):
+                excluded.add(obj_type.upper())
+        excluded |= self._part_types(providers, lists, accepted)
+        kin = ReferenceKin(frozenset(lists), frozenset(families), frozenset(excluded))
+        self._kin_cache[accepted] = kin
+        return kin
+
+    def _part_types(self, providers: set[str], lists: set[str], accepted: frozenset[str]) -> set[str]:
+        """The uppercased types the *providers* are built from, directly or through other parts.
+
+        Only parts whose names share none of *lists* (Schedule:Year -> week -> day schedules);
+        a list the providers' own names are in is not followed.
+        """
+        parts: set[str] = set()
+        seen = set(providers)
+        frontier = list(providers)
+        while frontier:
+            part_lists = {
+                ref_list
+                for obj_type in frontier
+                for ref_list in self._pointed_lists.get(obj_type, frozenset())
+                if ref_list not in lists and ref_list not in accepted
+            }
+            found = {part for ref_list in part_lists for part in self.get_types_providing_reference(ref_list)}
+            frontier = sorted(found - seen)
+            seen |= found
+            parts.update(
+                part.upper() for part in frontier if self._name_reference_lists.get(part, frozenset()).isdisjoint(lists)
+            )
+        return parts
 
     def is_reference_field(self, obj_type: str, field_name: str) -> bool:
         """Check if a field is a reference to another object."""
@@ -590,6 +883,7 @@ class EpJSONSchema:
             choice_spellings=_spelling_tables(props),
             ext_choice_spellings=_spelling_tables(ext_inner_props),
             field_aliases=trailing_underscore_aliases(all_fields_list),
+            eppy_aliases=eppy_field_aliases(obj_schema),
         )
 
     def get_types_providing_reference(self, ref_list: str) -> list[str]:
@@ -794,6 +1088,36 @@ class SchemaManager:
         self._bundled_dir = bundled_schema_dir
         self._cache_dir = cache_dir
         self._cache: dict[tuple[int, int, int], EpJSONSchema] = {}
+        # Upper-cased object type -> every field key it has had in any supported release; built
+        # on first use by `field_names_in_any_release`.
+        self._release_fields: dict[str, frozenset[str]] | None = None
+        self._init_locks()
+
+    def _init_locks(self) -> None:
+        """Give this manager fresh locks and a fresh generation: at construction, copy and unpickle."""
+        # One load lock per version: a miss loads once however many threads ask at the same time,
+        # while two different versions still load in parallel. Reentrant, because the load runs
+        # logging handlers, and one that asks for the same version again must not deadlock.
+        self._load_locks: dict[tuple[int, int, int], ForkSafeLock] = {}
+        # Bumped by `clear_cache`, under `_publish_lock`. A load that began before a clear must not
+        # publish what it read: the clear would be undone, and a request made after the clear would
+        # be handed the pre-clear schema.
+        self._generation = 0
+        self._publish_lock = ForkSafeLock()
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Copy and pickle the paths and a snapshot of the cache, not the locks."""
+        state = dict(self.__dict__)
+        state["_cache"] = dict(self._cache)
+        for name in ("_load_locks", "_generation", "_publish_lock"):
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore with locks of its own; state pickled by idfkit 1.2.0 has none to drop."""
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_release_fields", None)
+        self._init_locks()
 
     @property
     def bundled_dir(self) -> Path:
@@ -805,7 +1129,6 @@ class SchemaManager:
         """Path to the user cache directory for schemas."""
         return self._cache_dir
 
-    @lru_cache(maxsize=8)  # noqa: B019
     def get_schema(self, version: tuple[int, int, int]) -> EpJSONSchema:
         """
         Load and return schema for a specific version.
@@ -821,13 +1144,44 @@ class SchemaManager:
 
         Raises:
             SchemaNotFoundError: If schema cannot be found
+            TypeError: If *version* is a string such as ``"24.1.0"`` rather than a tuple
         """
-        if version in self._cache:
-            logger.debug("Schema cache hit for version %d.%d.%d", *version)
-            return self._cache[version]
+        cached = self._cache.get(version)
+        if cached is not None:
+            return cached
+        reject_version_string(version)
 
-        t0 = time.perf_counter()
+        # Without this, threads that miss at the same time each load and build their own copy, and
+        # each walks away with a different instance: the one-schema-per-version invariant breaks,
+        # and pickling (see ``owns``) sends all but the last-cached by content.
+        # ``dict.setdefault`` is atomic, with or without the GIL, so the lock table needs no lock.
+        load_lock = self._load_locks.get(version)
+        if load_lock is None:
+            load_lock = self._load_locks.setdefault(version, ForkSafeLock(reentrant=True))
+        with load_lock.lock:
+            cached = self._cache.get(version)
+            if cached is not None:
+                return cached
+            generation = self._generation
+            t0 = time.perf_counter()
+            schema = self._load_schema(version)
+            with self._publish_lock.lock:
+                if generation == self._generation:
+                    # A re-entrant request for this version (from code the load ran) may have
+                    # published first; keep its instance, so every caller holds the cached one.
+                    schema = self._cache.setdefault(version, schema)
+            # Logged only once published: a logging handler that asks for this version gets the
+            # cached schema instead of starting another load.
+            logger.info(
+                "Loaded schema for version %d.%d.%d (%d object types) in %.3fs",
+                *version,
+                len(schema),
+                time.perf_counter() - t0,
+            )
+            return schema
 
+    def _load_schema(self, version: tuple[int, int, int]) -> EpJSONSchema:
+        """Load *version* from disk. The caller holds that version's load lock, publishes the result and logs it."""
         # Try exact version first
         schema_path = self._find_schema_file(version)
         if schema_path is None:
@@ -848,17 +1202,7 @@ class SchemaManager:
         logger.debug("Loading schema from %s", schema_path)
         data = load_schema_json(schema_path)
 
-        schema = EpJSONSchema(version, data)
-        self._cache[version] = schema
-
-        elapsed = time.perf_counter() - t0
-        logger.info(
-            "Loaded schema for version %d.%d.%d (%d object types) in %.3fs",
-            *version,
-            len(schema),
-            elapsed,
-        )
-        return schema
+        return EpJSONSchema(version, data)
 
     def _find_schema_file(self, version: tuple[int, int, int]) -> Path | None:
         """
@@ -1003,19 +1347,49 @@ class SchemaManager:
             return (major, minor, patch)
         return None
 
+    def field_names_in_any_release(self, obj_type: str) -> frozenset[str]:
+        """Every field key *obj_type* has had in any supported EnergyPlus release.
+
+        Tells a field a release removed (``availability_manager_list_name`` on
+        ``AirLoopHVAC:OutdoorAirSystem``, still in EnergyPlus's own example files) from one no
+        release ever had, which is a typo. The first call reads every schema file it can find,
+        about a second and a half, without keeping them; the index it builds is kept.
+        """
+        index = self._release_fields
+        if index is None:
+            fields: dict[str, set[str]] = {}
+            for version in ENERGYPLUS_VERSIONS:
+                path = self._find_schema_file(version)
+                if path is None:
+                    continue
+                properties: dict[str, Any] = load_schema_json(path).get("properties", {})
+                no_fields: dict[str, Any] = {}
+                for type_name, spec in properties.items():
+                    pattern: dict[str, Any] = spec.get("patternProperties") or {}
+                    inner: dict[str, Any] = next(iter(pattern.values()), no_fields)
+                    fields.setdefault(type_name.upper(), set()).update(inner.get("properties", {}))
+            index = {type_name: frozenset(names) for type_name, names in fields.items()}
+            self._release_fields = index
+        return index.get(obj_type.upper(), frozenset())
+
     def owns(self, schema: EpJSONSchema) -> bool:
         """Whether *schema* is the instance this manager currently hands out for its version.
 
         Pickling asks this: a schema the manager owns travels by version and is re-resolved through
         the manager on load, while any other instance travels by content (see
-        :meth:`EpJSONSchema.__reduce__`).
+        ``EpJSONSchema.__reduce__``).
         """
         return self._cache.get(schema.version) is schema
 
     def clear_cache(self) -> None:
-        """Clear the schema cache."""
-        self._cache.clear()
-        self.get_schema.cache_clear()
+        """Clear the schema cache.
+
+        A load still in flight when this is called returns its schema to its caller but does not
+        cache it, so every request made after the call loads afresh.
+        """
+        with self._publish_lock.lock:
+            self._generation += 1
+            self._cache.clear()
 
     def get_supported_versions(self) -> list[tuple[int, int, int]]:
         """Get list of all EnergyPlus versions that idfkit supports.
@@ -1028,18 +1402,25 @@ class SchemaManager:
 
 # Global schema manager instance
 _schema_manager: SchemaManager | None = None
+_schema_manager_lock = ForkSafeLock()
 
 
 def get_schema_manager() -> SchemaManager:
     """Get the global schema manager instance."""
     global _schema_manager
-    if _schema_manager is None:
-        _schema_manager = SchemaManager()
-    return _schema_manager
+    manager = _schema_manager
+    if manager is None:
+        # Checked again under the lock: without it, threads racing the first call on a
+        # free-threaded build each create a manager, and each manager loads its own schemas.
+        with _schema_manager_lock.lock:
+            if _schema_manager is None:
+                _schema_manager = SchemaManager()
+            manager = _schema_manager
+    return manager
 
 
 def _rebuild_schema(cls: type[EpJSONSchema], state: dict[str, Any]) -> EpJSONSchema:
-    """Unpickle a schema the manager does not own (see :meth:`EpJSONSchema.__reduce__`)."""
+    """Unpickle a schema the manager does not own (see ``EpJSONSchema.__reduce__``)."""
     schema = cls.__new__(cls)
     for name, value in state.items():
         setattr(schema, name, value)

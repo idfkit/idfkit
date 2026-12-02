@@ -15,9 +15,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
-from .objects import refuse_name_for_nameless_type
+from .objects import object_not_found, refuse_name_for_nameless_type
 from .writers import OutputType
 
 if TYPE_CHECKING:
@@ -31,22 +31,30 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
+class _CollectionReader(Protocol):
+    """``IDFDocument._read_collection``: a name-keyed read that warns for a type no release has."""
+
+    def __call__(self, obj_type: str, *, stacklevel: int) -> IDFCollection[IDFObject]: ...
+
+
 class _IDFObjectsView:
     """Case-insensitive view over document collections (eppy compatibility).
 
     Allows ``doc.idfobjects["ZONE"]`` to work the same as ``doc["Zone"]``.
     """
 
-    __slots__ = ("_doc",)
+    __slots__ = ("_doc", "_read")
 
-    def __init__(self, doc: EppyDocumentMixin) -> None:
+    def __init__(self, doc: EppyDocumentMixin, read: _CollectionReader) -> None:
         self._doc = doc
+        # The document's own name-keyed read, so a misspelt type warns here as ``doc[...]`` does.
+        self._read = read
 
     def __getitem__(self, key: str) -> IDFCollection[IDFObject]:
         # Document lookup is itself case-insensitive now, and resolves the type
         # name against the schema, so this view no longer carries its own scan:
         # one rule, in one place.
-        return self._doc[key]
+        return self._read(key, stacklevel=2)
 
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, str):
@@ -97,13 +105,32 @@ class EppyDocumentMixin:
         @property
         def collections(self) -> dict[str, IDFCollection[IDFObject]]: ...
         def __getitem__(self, key: str) -> IDFCollection[IDFObject]: ...
-        def add(self, obj_type: str, name: str = "", **kwargs: Any) -> IDFObject: ...
+        def add(
+            self,
+            obj_type: str,
+            name: str = "",
+            fields: dict[str, Any] | None = None,
+            *,
+            validate: bool = True,
+            **kwargs: Any,
+        ) -> IDFObject: ...
         def removeidfobject(self, obj: IDFObject) -> None: ...
+        def _add(
+            self,
+            obj_type: str,
+            name: str,
+            field_data: dict[str, Any],
+            validate: bool,
+            adopt: IDFCollection[Any] | None,
+            *,
+            name_optional: bool = False,
+        ) -> IDFObject: ...
 
         @staticmethod
         def _compute_ref_fields(schema: EpJSONSchema, obj_type: str) -> frozenset[str]: ...
         def _index_object_references(self, obj: IDFObject) -> None: ...
         def _collection_for_write(self, obj_type: str) -> IDFCollection[IDFObject]: ...
+        def _read_collection(self, obj_type: str, *, stacklevel: int) -> IDFCollection[IDFObject]: ...
 
     # -- Object access -------------------------------------------------------
 
@@ -122,7 +149,7 @@ class EppyDocumentMixin:
                 zone = doc["Zone"]["Office"]
                 ```
         """
-        return _IDFObjectsView(self)
+        return _IDFObjectsView(self, self._read_collection)
 
     def getobject(self, obj_type: str, name: str) -> IDFObject | None:
         """Get a specific object by type and name (eppy compatibility).
@@ -151,10 +178,10 @@ class EppyDocumentMixin:
             >>> model.getobject("Zone", "NonExistent") is None
             True
         """
-        # Through ``__getitem__`` so the type name is resolved the same way it
-        # is everywhere else: a raw dict hit would miss ``getobject("zone", ...)``
+        # Resolved the same way ``__getitem__`` resolves it, warning the same way
+        # for a misspelt type: a raw dict hit would miss ``getobject("zone", ...)``
         # on a document whose collections are keyed by the schema's spelling.
-        collection = self[obj_type]
+        collection = self._read_collection(obj_type, stacklevel=2)
         if collection:
             return collection.get(name)
         return None
@@ -193,11 +220,19 @@ class EppyDocumentMixin:
 
     # -- Object creation / mutation ------------------------------------------
 
-    def newidfobject(self, obj_type: str, **kwargs: Any) -> IDFObject:
+    def newidfobject(self, obj_type: str, *, validate: bool = False, **kwargs: Any) -> IDFObject:
         """Create a new object (eppy compatibility).
 
-        Provided for migration convenience.  The ``Name`` kwarg becomes
-        the object name if provided.
+        Provided for migration convenience, with eppy's semantics:
+
+        - Field keywords take eppy's spelling as well as idfkit's: ``Specific_Heat=1400`` sets
+          ``specific_heat``, as attribute assignment and [update][idfkit.document.IDFDocument.update]
+          accept it. The ``Name`` keyword (any case) becomes the object's name. Without it the
+          object is created nameless, as in eppy, to be named afterwards (``obj.Name = ...``).
+        - The object is not validated when created, so the eppy idiom of creating a blank object
+          and filling its fields one by one works. Pass ``validate=True`` to check it at once, as
+          [add][idfkit.document.IDFDocument.add] does, or call ``doc.validate()`` once it is filled.
+          A keyword that is not a field of the type is refused either way.
 
         !!! tip
             Prefer [add][idfkit.document.IDFDocument.add] for new code:
@@ -205,9 +240,56 @@ class EppyDocumentMixin:
                 ```python
                 zone = doc.add("Zone", "Office", x_origin=0.0)
                 ```
+
+        Args:
+            obj_type: Object type, in any case (``"MATERIAL"`` or ``"Material"``).
+            validate: Validate the object against the schema before adding it (default ``False``).
+            **kwargs: Field values, by eppy or idfkit field name.
+
+        Raises:
+            TypeError: If two keywords name the same field (``Thickness=`` and ``thickness=``).
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> ins = model.newidfobject("MATERIAL", Name="Ins", Roughness="Rough", Thickness=0.1,
+            ...     Conductivity=0.04, Density=30, Specific_Heat=1400)
+            >>> ins.specific_heat
+            1400
+            >>> blank = model.newidfobject("MATERIAL")
+            >>> blank.Name = "Board"
+            >>> blank.Thickness = 0.0127
+            >>> model.getobject("Material", "Board").thickness
+            0.0127
         """
-        name = kwargs.pop("Name", kwargs.pop("name", ""))
-        return self.add(obj_type, name, **kwargs)
+        from ._eppy_names import resolve_eppy_key
+        from .objects import to_python_name
+
+        pc = self._schema.get_parsing_cache(obj_type) if self._schema is not None else None
+        name = ""
+        named = False
+        fields: dict[str, Any] = {}
+        spelled: dict[str, str] = {}
+        for key, value in kwargs.items():
+            # A key already in idfkit's spelling is kept, so add() resolves it as it resolves any key:
+            # to_python_name would turn ReportPeriod's `name_` field into the object's name.
+            field = key if key.islower() and " " not in key else to_python_name(key)
+            if pc is not None and field not in pc.known_keys:
+                # eppy's punctuation-free spelling: Vertex_1_Xcoordinate is vertex_1_x_coordinate.
+                field = resolve_eppy_key(field, pc.eppy_aliases, pc.ext_field_names) or field
+            if field in spelled:
+                msg = f"newidfobject() got {spelled[field]!r} and {key!r}, which name the same field {field!r}"
+                raise TypeError(msg)
+            spelled[field] = key
+            if field == "name":
+                name = value
+                named = True
+            else:
+                fields[field] = value
+        if not named:
+            # eppy's idiom creates the object first and names it afterwards.
+            return self._add(obj_type, "", fields, validate, None, name_optional=True)
+        return self.add(obj_type, name, fields, validate=validate)
 
     def addidfobject(self, obj: IDFObject) -> IDFObject:
         """Add an existing IDFObject to the document (eppy compatibility).
@@ -217,6 +299,9 @@ class EppyDocumentMixin:
         """
         # A loader leaves a nameless object's name empty; a hand-built one may not.
         refuse_name_for_nameless_type(obj.obj_type, obj.name, object.__getattribute__(obj, "_schema"))
+        # Filed first: a duplicate name is refused there, and a refused object must not be left
+        # linked to this document, where renaming it would rewrite the real object's references.
+        self._collection_for_write(obj.obj_type)._append(obj)  # pyright: ignore[reportPrivateUsage]
         object.__setattr__(obj, "_document", self)
 
         if object.__getattribute__(obj, "_ref_fields") is None and self._schema:
@@ -226,7 +311,6 @@ class EppyDocumentMixin:
                 self._compute_ref_fields(self._schema, obj.obj_type),
             )
 
-        self._collection_for_write(obj.obj_type).add(obj)
         self._index_object_references(obj)
         return obj
 
@@ -255,7 +339,7 @@ class EppyDocumentMixin:
         Raises:
             IndexError: If the index is out of range
         """
-        collection = self[obj_type]
+        collection = self._read_collection(obj_type, stacklevel=2)
         obj = collection[index]
         self.removeidfobject(obj)
         return obj
@@ -276,7 +360,7 @@ class EppyDocumentMixin:
             For new code, iterate and remove directly:
 
                 ```python
-                for obj in list(doc[obj_type]):
+                for obj in list(doc.get_collection(obj_type)):
                     doc.removeidfobject(obj)
                 ```
 
@@ -294,7 +378,7 @@ class EppyDocumentMixin:
             >>> len(model["Zone"])
             0
         """
-        for obj in list(self[obj_type]):
+        for obj in list(self._read_collection(obj_type, stacklevel=2)):
             self.removeidfobject(obj)
 
     def copyidfobject(self, obj: IDFObject, new_name: str | None = None) -> IDFObject:
@@ -362,10 +446,10 @@ class EppyDocumentMixin:
                 msg = f"Expected 'ObjectType.ObjectName.field_name', got '{dotted_key}'"
                 raise KeyError(msg)
             obj_type, obj_name, field_name = parts
-            obj = self.getobject(obj_type, obj_name)
+            collection = self._read_collection(obj_type, stacklevel=2)
+            obj = collection.get(obj_name)
             if obj is None:
-                msg = f"No {obj_type} named '{obj_name}'"
-                raise KeyError(msg)
+                raise object_not_found(collection, obj_name)
             # A schema key is kept as given: to_python_name would turn ReportPeriod's name_ field into
             # its name. Anything else is normalized, which keeps private slots out of reach.
             field_order = obj.field_order or ()
@@ -422,7 +506,7 @@ class EppyDocumentMixin:
     def save(
         self,
         filepath: str | Path | None = None,
-        encoding: str = "latin-1",
+        encoding: str | None = None,
         output_type: OutputType = "standard",
     ) -> None:
         """Save the document to its current filepath (eppy compatibility).
@@ -435,12 +519,19 @@ class EppyDocumentMixin:
         Args:
             filepath: Explicit path override.  If ``None``, uses
                 ``self.filepath``.
-            encoding: Output encoding (default ``latin-1``).
+            encoding: Output encoding. ``None`` (the default) writes the encoding the file was
+                read in, as [save_idf][idfkit.writers.save_idf] does.
             output_type: IDF formatting mode — ``"standard"`` (with field
                 comments), ``"nocomment"``, or ``"compressed"`` (single-line).
 
         Raises:
             ValueError: If no filepath is set and none is provided.
+
+        Warns:
+            FormattingLossWarning: The document was loaded without
+                ``preserve_formatting=True`` and the file it overwrites, the one it
+                was read from, has ``!`` comments, which are dropped (the objects are
+                re-sorted too). Load with ``preserve_formatting=True`` to keep them.
 
         Examples:
             Save a modified model back to its original IDF file:
@@ -469,7 +560,7 @@ class EppyDocumentMixin:
     def saveas(
         self,
         filepath: str | Path,
-        encoding: str = "latin-1",
+        encoding: str | None = None,
         output_type: OutputType = "standard",
     ) -> None:
         """Save to a new path and update ``self.filepath`` (eppy compatibility).
@@ -504,7 +595,7 @@ class EppyDocumentMixin:
     def savecopy(
         self,
         filepath: str | Path,
-        encoding: str = "latin-1",
+        encoding: str | None = None,
         output_type: OutputType = "standard",
     ) -> None:
         """Save a copy without changing ``self.filepath`` (eppy compatibility).

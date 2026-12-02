@@ -14,15 +14,21 @@ from __future__ import annotations
 import calendar
 from collections.abc import Sequence
 from datetime import date
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from ..document import IDFDocument
+    from ..document import AnyIDFDocument
     from ..objects import IDFObject
+
+__all__ = [
+    "create_compact_schedule_from_values",
+    "create_constant_schedule",
+    "create_schedule_type_limits",
+]
 
 
 def create_schedule_type_limits(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     name: str,
     lower: float = 0.0,
     upper: float = 1.0,
@@ -42,18 +48,20 @@ def create_schedule_type_limits(
     Returns:
         The created ``ScheduleTypeLimits`` object.
     """
-    kwargs: dict[str, Any] = {
-        "lower_limit_value": lower,
-        "upper_limit_value": upper,
-        "numeric_type": numeric_type,
-    }
-    if unit_type:
-        kwargs["unit_type"] = unit_type
-    return doc.add("ScheduleTypeLimits", name, **kwargs)
+    # The parameters are plain strings, so their choices are checked where they always were: add()
+    # validates both against the document's schema at run time. A blank unit_type leaves the field
+    # unset.
+    return doc["ScheduleTypeLimits"].add(
+        name,
+        lower_limit_value=lower,
+        upper_limit_value=upper,
+        numeric_type=cast("Any", numeric_type),
+        unit_type=cast("Any", unit_type or None),
+    )
 
 
 def create_constant_schedule(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     name: str,
     value: float,
     type_limits: str = "",
@@ -70,14 +78,12 @@ def create_constant_schedule(
     Returns:
         The created ``Schedule:Constant`` object.
     """
-    kwargs: dict[str, Any] = {"hourly_value": value}
-    if type_limits:
-        kwargs["schedule_type_limits_name"] = type_limits
-    return doc.add("Schedule:Constant", name, **kwargs)
+    # A blank type_limits leaves the field unset.
+    return doc["Schedule:Constant"].add(name, hourly_value=value, schedule_type_limits_name=type_limits or None)
 
 
 def create_compact_schedule_from_values(
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     name: str,
     values: Sequence[float],
     year: int = 2024,
@@ -157,12 +163,15 @@ def create_compact_schedule_from_values(
 
     # 4. Create the Schedule:Compact object using the canonical extensible
     #    wrapper shape: data=[{"field": ...}, {"field": ...}, ...].
-    kwargs: dict[str, Any] = {}
+    schedules = doc["Schedule:Compact"]
     if type_limits:
-        kwargs["schedule_type_limits_name"] = type_limits
-    kwargs["data"] = [{"field": field_val} for field_val in fields]
-
-    return doc.add("Schedule:Compact", name, validate=False, **kwargs)
+        return schedules.add(
+            name,
+            schedule_type_limits_name=type_limits,
+            data=[{"field": field_val} for field_val in fields],
+            validate=False,
+        )
+    return schedules.add(name, data=[{"field": field_val} for field_val in fields], validate=False)
 
 
 # ---------------------------------------------------------------------------

@@ -13,35 +13,74 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from ..exceptions import EnergyPlusNotFoundError, MigrationError
-from .chain import normalize_target, plan_migration_chain
+from . import cache as migration_cache
+from ._reparse import parse_migrated_idf, unmigrated_copy
+from ._typing import StrictT
+from .chain import check_chain_binaries, normalize_target, plan_migration_chain, resolve_source_version
 from .diff import document_diff, verify_migration_output
 from .progress import MigrationProgress
 from .report import MigrationDiff, MigrationReport, MigrationStep
 from .subprocess_backend import SubprocessMigrator
 
 if TYPE_CHECKING:
-    from ..document import IDFDocument
+    from typing import TypedDict
+
+    from typing_extensions import Unpack
+
+    from ..document import AnyIDFDocument
     from ..simulation.config import EnergyPlusConfig
+    from ..versioned import ReleaseDocumentT
     from .protocol import Migrator
+
+__all__ = [
+    "OnMigrationProgress",
+    "migrate",
+]
 
 logger = logging.getLogger(__name__)
 
 OnMigrationProgress = Callable[[MigrationProgress], Any]
 
 
+if TYPE_CHECKING:
+
+    class _MigrateOptions(TypedDict, total=False):
+        """The keyword options of [migrate()][idfkit.migration.migrate], declared once for its overloads."""
+
+        energyplus: EnergyPlusConfig | None
+        migrator: Migrator | None
+        on_progress: OnMigrationProgress | None
+        work_dir: str | Path | None
+        keep_work_dir: bool
+        cache: bool
+
+
+@overload
 def migrate(
-    model: IDFDocument,
+    model: AnyIDFDocument,
+    target_version: type[ReleaseDocumentT],
+    **options: Unpack[_MigrateOptions],
+) -> MigrationReport[ReleaseDocumentT]: ...
+@overload
+def migrate(
+    model: AnyIDFDocument[StrictT],
     target_version: tuple[int, int, int] | str,
+    **options: Unpack[_MigrateOptions],
+) -> MigrationReport[AnyIDFDocument[StrictT]]: ...
+def migrate(
+    model: AnyIDFDocument,
+    target_version: tuple[int, int, int] | str | type[AnyIDFDocument[Any]],
     *,
     energyplus: EnergyPlusConfig | None = None,
     migrator: Migrator | None = None,
     on_progress: OnMigrationProgress | None = None,
     work_dir: str | Path | None = None,
     keep_work_dir: bool = False,
-) -> MigrationReport:
+    cache: bool = True,
+) -> MigrationReport[AnyIDFDocument[Any]]:
     """Forward-migrate *model* to *target_version* through EnergyPlus transition binaries.
 
     Plans the chain of transition steps between ``model.version`` and
@@ -56,8 +95,13 @@ def migrate(
 
     Args:
         model: The document to migrate. Its ``version`` defines the source.
-        target_version: Either a ``(major, minor, patch)`` tuple or a dotted
-            string (e.g. ``"25.2.0"``).
+        target_version: A ``(major, minor, patch)`` tuple, a dotted string
+            (e.g. ``"25.2.0"``), or the document type of the target release,
+            such as ``IDFDocumentV24_1`` from ``idfkit.versioned`` or
+            ``IDFDocument`` for the latest. A document type also types the
+            report: ``migrated_model`` is then typed for that release, while a
+            tuple or string, whose release a type checker cannot know, gives
+            ``AnyIDFDocument``.
         energyplus: Pre-configured EnergyPlus installation. Ignored when
             *migrator* is provided. When neither is supplied,
             [find_energyplus()][idfkit.simulation.config.find_energyplus] is used
@@ -73,27 +117,51 @@ def migrate(
             removed after migration unless *keep_work_dir* is ``True``.
         keep_work_dir: Set ``True`` to preserve intermediate files for
             inspection.
+        cache: Reuse the result of an earlier migration of the same IDF
+            content along the same steps with the same EnergyPlus install,
+            kept in memory for this process (see
+            [idfkit.migration.cache][idfkit.migration.cache]). The transition
+            binaries take seconds per step, so this is what makes repeated
+            ``simulate(..., auto_migrate=True)`` runs of one model cheap. The
+            report's ``from_cache`` says whether the binaries ran. Set
+            ``False`` to always run them. Ignored when *work_dir* or
+            *keep_work_dir* is given: those ask for the per-step files, so the
+            binaries always run.
 
     Returns:
         A [MigrationReport][idfkit.migration.report.MigrationReport] whose
-        ``migrated_model`` is ``None`` only for a no-op migration (source
-        equals target) — in that case the caller's original *model* is the
-        result.
+        ``migrated_model`` is the document at the target version. On a no-op
+        migration (source equals target) no step runs and it is a copy of
+        *model*, so ``migrate(doc, version).migrated_model`` is a document
+        whatever *doc*'s version.
+        The migrated document has no ``filepath`` (it is ``None``): it was
+        read from a scratch file in the work directory, and the source's path
+        would make a bare ``save()`` overwrite the original with a model at
+        another version. Save it to an explicit path, e.g.
+        ``save_idf(report.migrated_model, path)`` or
+        ``report.migrated_model.save(path)``.
 
     Raises:
-        idfkit.exceptions.UnsupportedVersionError: If either the source or
-            target version is not in
-            `ENERGYPLUS_VERSIONS`.
+        idfkit.exceptions.UnsupportedVersionError: If the target version is
+            not in `ENERGYPLUS_VERSIONS`, or no supported release shares the
+            model's major and minor version. A two-component version read from
+            a file (``Version, 9.0;`` as ``(9, 0, 0)``) resolves to its
+            release (9.0.1), as schema selection does.
+        TypeError: If *target_version* is a type that names no single release,
+            such as ``AnyIDFDocument`` or a union or tuple of document types,
+            or is neither a version nor a type.
         ValueError: If *target_version* is older than ``model.version``
             (backward migration is not supported).
         idfkit.exceptions.MigrationError: If any transition step fails. The
             exception's ``completed_steps`` attribute records the prefix of
             steps that succeeded; inspect it to recover partial progress.
+            A step the migrator has no transition binary for is reported
+            before any step runs.
         idfkit.exceptions.EnergyPlusNotFoundError: If *migrator* is ``None``
             and no EnergyPlus installation can be discovered.
     """
     target = normalize_target(target_version)
-    source = model.version
+    source = resolve_source_version(model.version)
 
     _emit(on_progress, MigrationProgress(phase="planning", message="Planning migration chain"))
     chain = plan_migration_chain(source, target)
@@ -104,7 +172,7 @@ def migrate(
             MigrationProgress(phase="complete", message="Source equals target; nothing to do", percent=100.0),
         )
         return MigrationReport(
-            migrated_model=None,
+            migrated_model=unmigrated_copy(model, target),
             source_version=source,
             target_version=target,
             requested_target=target,
@@ -113,6 +181,7 @@ def migrate(
         )
 
     resolved_migrator = _resolve_migrator(migrator, energyplus)
+    check_chain_binaries(resolved_migrator, chain)
     total_steps = len(chain)
     _emit(
         on_progress,
@@ -137,6 +206,9 @@ def migrate(
             on_progress=on_progress,
             source=source,
             target=target,
+            # Asking for the work directory means asking to inspect the per-step files,
+            # which a cache hit would not write.
+            use_cache=cache and work_dir is None and not keep_work_dir,
         )
     finally:
         if owned_work_dir and not keep_work_dir:
@@ -147,26 +219,95 @@ def migrate(
 
 def _run_chain(
     *,
-    model: IDFDocument,
+    model: AnyIDFDocument,
     chain: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...],
     migrator: Migrator,
     work_root: Path,
     on_progress: OnMigrationProgress | None,
     source: tuple[int, int, int],
     target: tuple[int, int, int],
-) -> MigrationReport:
+    use_cache: bool = True,
+) -> MigrationReport[AnyIDFDocument[bool]]:
     """Run every step in *chain*, returning a complete report.
 
-    On failure, raises :class:`~idfkit.exceptions.MigrationError` carrying the
+    On failure, raises [MigrationError][idfkit.exceptions.MigrationError] carrying the
     prefix of successfully-completed steps.
     """
-    from ..idf_parser import parse_idf
+    from .._idf_encoding import source_encoding
     from ..writers import save_idf
 
     initial_idf = work_root / "step_0_input.idf"
-    save_idf(model, initial_idf)
-    current_text = initial_idf.read_text(encoding="latin-1")
+    # The Transition programs report a byte-order mark on the first line as a severe error.
+    save_idf(model, initial_idf, encoding=source_encoding(model, bom=False))
+    input_text = initial_idf.read_text(encoding="latin-1")
 
+    key = migration_cache.cache_key(input_text, chain, migrator) if use_cache else None
+    if key is None:
+        steps, final_text = _run_steps(input_text, chain, migrator, work_root, on_progress)
+        from_cache = False
+    else:
+        with migration_cache.in_flight(key):
+            cached = migration_cache.get(key)
+            if cached is None:
+                steps, final_text = _run_steps(input_text, chain, migrator, work_root, on_progress)
+                migration_cache.put(key, migration_cache.CachedMigration(final_text, steps))
+                from_cache = False
+            else:
+                _emit(on_progress, migration_cache.cached_progress_event(chain))
+                steps, final_text = cached.steps, cached.idf_text
+                from_cache = True
+
+    _emit(
+        on_progress,
+        MigrationProgress(
+            phase="reparsing",
+            message="Re-parsing migrated IDF",
+            total_steps=len(chain),
+            percent=100.0,
+        ),
+    )
+    final_idf = work_root / "migrated.idf"
+    final_idf.write_text(final_text, encoding="latin-1")
+    migrated = parse_migrated_idf(
+        final_idf, version=target, strict=model.strict, normalize_choices=model.normalize_choices
+    )
+    verify_migration_output(
+        model,
+        migrated,
+        target_version=target,
+        completed_steps=chain,
+    )
+
+    _emit(
+        on_progress,
+        MigrationProgress(phase="diffing", message="Computing structural diff"),
+    )
+    diff = document_diff(model, migrated)
+
+    _emit(
+        on_progress,
+        MigrationProgress(phase="complete", message="Migration complete", percent=100.0),
+    )
+
+    return MigrationReport(
+        migrated_model=migrated,
+        source_version=source,
+        target_version=target,
+        requested_target=target,
+        steps=steps,
+        diff=diff,
+        from_cache=from_cache,
+    )
+
+
+def _run_steps(
+    current_text: str,
+    chain: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...],
+    migrator: Migrator,
+    work_root: Path,
+    on_progress: OnMigrationProgress | None,
+) -> tuple[tuple[MigrationStep, ...], str]:
+    """Run the transition binaries of *chain* on *current_text*: the step records and the final text."""
     steps: list[MigrationStep] = []
     completed_pairs: list[tuple[tuple[int, int, int], tuple[int, int, int]]] = []
 
@@ -202,7 +343,7 @@ def _run_chain(
                 )
             )
             raise MigrationError(
-                str(exc),
+                exc.reason,
                 from_version=a,
                 to_version=b,
                 exit_code=exc.exit_code,
@@ -226,44 +367,7 @@ def _run_chain(
         completed_pairs.append((a, b))
         current_text = step_result.idf_text
 
-    _emit(
-        on_progress,
-        MigrationProgress(
-            phase="reparsing",
-            message="Re-parsing migrated IDF",
-            total_steps=len(chain),
-            percent=100.0,
-        ),
-    )
-    final_idf = work_root / "migrated.idf"
-    final_idf.write_text(current_text, encoding="latin-1")
-    migrated = parse_idf(final_idf, version=target)
-    verify_migration_output(
-        model,
-        migrated,
-        target_version=target,
-        completed_steps=tuple(completed_pairs),
-    )
-
-    _emit(
-        on_progress,
-        MigrationProgress(phase="diffing", message="Computing structural diff"),
-    )
-    diff = document_diff(model, migrated)
-
-    _emit(
-        on_progress,
-        MigrationProgress(phase="complete", message="Migration complete", percent=100.0),
-    )
-
-    return MigrationReport(
-        migrated_model=migrated,
-        source_version=source,
-        target_version=target,
-        requested_target=target,
-        steps=tuple(steps),
-        diff=diff,
-    )
+    return tuple(steps), current_text
 
 
 def _resolve_migrator(

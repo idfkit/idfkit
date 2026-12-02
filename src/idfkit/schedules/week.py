@@ -16,8 +16,13 @@ from idfkit.schedules.types import (
 )
 
 if TYPE_CHECKING:
-    from idfkit.document import IDFDocument
+    from idfkit.document import AnyIDFDocument
     from idfkit.objects import IDFObject
+
+__all__ = [
+    "evaluate_week_compact",
+    "evaluate_week_daily",
+]
 
 # Schedule:Week:Daily field order (EnergyPlus uses Sunday as first day)
 _WEEK_DAILY_FIELDS = [
@@ -114,12 +119,13 @@ def _get_field_by_index(obj: IDFObject, index: int) -> str | None:
 def evaluate_week_daily(
     obj: IDFObject,
     dt: datetime,
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     day_type: DayType = DayType.NORMAL,
     holidays: set[date] | None = None,
     custom_day_1: set[date] | None = None,
     custom_day_2: set[date] | None = None,
     interpolation: Interpolation = Interpolation.NO,
+    interval_minutes: float = 0.0,
 ) -> float:
     """Evaluate a Schedule:Week:Daily at a specific datetime.
 
@@ -132,6 +138,8 @@ def evaluate_week_daily(
         custom_day_1: Set of CustomDay1 dates.
         custom_day_2: Set of CustomDay2 dates.
         interpolation: Interpolation mode.
+        interval_minutes: Length of the timestep starting at ``dt``; the value is then EnergyPlus's
+            for that timestep. 0 (the default) gives the value of the minute containing ``dt``.
 
     Returns:
         The schedule value.
@@ -172,15 +180,15 @@ def evaluate_week_daily(
     elif day_type_str == "Schedule:Day:Hourly":
         return evaluate_day_hourly(day_obj, dt)
     elif day_type_str == "Schedule:Day:Interval":
-        return evaluate_day_interval(day_obj, dt, interpolation)
+        return evaluate_day_interval(day_obj, dt, interpolation, interval_minutes)
     elif day_type_str == "Schedule:Day:List":
-        return evaluate_day_list(day_obj, dt, interpolation)
+        return evaluate_day_list(day_obj, dt, interpolation, interval_minutes)
     else:
         msg = f"Unsupported day schedule type: {day_type_str}"
         raise ValueError(msg)
 
 
-def _find_day_schedule(doc: IDFDocument, name: str) -> IDFObject | None:
+def _find_day_schedule(doc: AnyIDFDocument, name: str) -> IDFObject | None:
     """Find a day schedule by name in the document.
 
     Searches all day schedule types.
@@ -192,16 +200,16 @@ def _find_day_schedule(doc: IDFDocument, name: str) -> IDFObject | None:
     Returns:
         The day schedule object, or None if not found.
     """
-    day_types = [
+    day_types = (
         "Schedule:Day:Hourly",
         "Schedule:Day:Interval",
         "Schedule:Day:List",
         "Schedule:Constant",
-    ]
+    )
 
     name_upper = name.upper()
     for sched_type in day_types:
-        for obj in doc.get_collection(sched_type):
+        for obj in doc[sched_type]:
             if obj.name and obj.name.upper() == name_upper:
                 return obj
 
@@ -211,12 +219,13 @@ def _find_day_schedule(doc: IDFDocument, name: str) -> IDFObject | None:
 def evaluate_week_compact(
     obj: IDFObject,
     dt: datetime,
-    doc: IDFDocument,
+    doc: AnyIDFDocument,
     day_type: DayType = DayType.NORMAL,
     holidays: set[date] | None = None,
     custom_day_1: set[date] | None = None,
     custom_day_2: set[date] | None = None,
     interpolation: Interpolation = Interpolation.NO,
+    interval_minutes: float = 0.0,
 ) -> float:
     """Evaluate a Schedule:Week:Compact at a specific datetime.
 
@@ -232,6 +241,8 @@ def evaluate_week_compact(
         custom_day_1: Set of CustomDay1 dates.
         custom_day_2: Set of CustomDay2 dates.
         interpolation: Interpolation mode.
+        interval_minutes: Length of the timestep starting at ``dt``; the value is then EnergyPlus's
+            for that timestep. 0 (the default) gives the value of the minute containing ``dt``.
 
     Returns:
         The schedule value.
@@ -268,9 +279,9 @@ def evaluate_week_compact(
     elif day_type_str == "Schedule:Day:Hourly":
         return evaluate_day_hourly(day_obj, dt)
     elif day_type_str == "Schedule:Day:Interval":
-        return evaluate_day_interval(day_obj, dt, interpolation)
+        return evaluate_day_interval(day_obj, dt, interpolation, interval_minutes)
     elif day_type_str == "Schedule:Day:List":
-        return evaluate_day_list(day_obj, dt, interpolation)
+        return evaluate_day_list(day_obj, dt, interpolation, interval_minutes)
     else:
         msg = f"Unsupported day schedule type: {day_type_str}"
         raise ValueError(msg)
