@@ -83,7 +83,9 @@ uv run python scripts/build_redirect_site.py --host js.idfkit.com --out site
 
 `py.idfkit.com` mostly survives the merge unchanged: 88 of its 89 addresses keep their path on
 the unified site. The exception is `/idfkit-dev-guide/`, which has no same-path successor; the
-map routes it to `/agent-references/` and says why.
+map routes it to `/explanation/developing-with-an-ai-assistant/` and says why. The 17
+`/agent-references/` addresses keep no same-path page either: the unified site retired those
+topic pages, and they land on that same explanation page.
 
 `js.idfkit.com` is the side that moves, since its pages fold into the Python repository's docs
 tree. Five of its addresses are the generated TypeScript API reference, which the unified site
@@ -92,102 +94,71 @@ does not carry yet; they land on the reference section landing page and are mark
 
 ## The cutover
 
-Order matters. Steps 1 and 2 are irreversible if done in the wrong order.
+Both hosts are served by one CloudFront distribution, the `retire-hosts` stack in
+`redirects/cloudfront/`, whose function answers every request with a **301** resolved through
+this map. Not GitHub Pages: a retired host must answer a permanent redirect (`check_surfaces.py`
+in `idfkit-developers` fails any 2xx), and Pages can only serve the meta-refresh pages
+`build_redirect_site.py` writes, with a 200. Those pages and `deploy-py-redirects.yml` stay as
+the fallback, switched `off`.
+
+`scripts/build_redirect_function.py` generates `cloudfront/retire-hosts.yaml` from the map, and
+`tests/test_build_redirect_function.py` fails when it is stale and runs the function under Node
+against every captured address. **After editing the map, rerun the generator and redeploy.**
 
 1. **Archive both last full builds.** Run `archive-retired-site` in `idfkit` and in
-   `idfkit-js`, from the Actions tab, leaving the defaults. Each checks out `gh-pages`,
-   verifies it is the real published site and not a redirect build, and uploads it.
-   **Do this before any deploy touches either `gh-pages` branch.** Both deploys use
-   `force_orphan`, which replaces the branch with a single new commit and leaves the old build
-   in neither the branch nor its history.
-2. **Publish the unified site.** `deploy-docs.yml` in `idfkit` publishes
-   `developers.idfkit.com`, which releases the `py.idfkit.com` custom domain from that
-   repository.
-3. **Stand up the `py.idfkit.com` Pages repository.** A Pages site has exactly one custom
-   domain, so `py.idfkit.com` cannot be served from the same `gh-pages` branch as
-   `developers.idfkit.com`. Create `idfkit/py.idfkit.com`, add an SSH deploy key with write
-   access, put its private half in `idfkit` as the secret `PY_IDFKIT_COM_DEPLOY_KEY`, and
-   enable Pages on `gh-pages` with the custom domain `py.idfkit.com`. DNS does not change:
-   the record already points at `idfkit.github.io`.
-4. **Publish the redirects.** Run `deploy-py-redirects` in `idfkit` and `deploy-js-redirects`
-   in `idfkit-js`. Both refuse to run unless step 1's artefact exists and has not expired.
-5. **Check.** Run `scripts/check_redirects.py` against the captured inventory.
+   `idfkit-js`, leaving the defaults. Nothing in this cutover rewrites either `gh-pages`
+   branch, so this is insurance rather than the only copy, but it costs nothing.
+2. **Deploy the stack** in `us-east-1`, as a principal holding `cloudfront/iam-policy.json`.
+   It creates the certificate, the function and the distribution, and touches no DNS:
 
-`js.idfkit.com` needs no new repository: `idfkit-js`'s own `gh-pages` keeps serving it, with
-redirect content instead of the site.
+   ```bash
+   aws cloudformation deploy --region us-east-1 --stack-name retire-hosts \
+     --template-file redirects/cloudfront/retire-hosts.yaml \
+     --parameter-overrides HostedZoneId=<idfkit.com zone id>
+   ```
+
+3. **Swap DNS.** `cloudfront/swap-dns.sh <zone id>` prints the change; add `--apply` to make
+   it. Each host's CNAME to `idfkit.github.io` is replaced by A and AAAA aliases in one atomic
+   batch.
+4. **Check.** `scripts/check_redirects.py --live`, and the `surfaces` workflow in
+   `idfkit-developers`, which must show both hosts green.
+5. **Remove the custom domains from GitHub Pages** in `idfkit` and `idfkit-js`, once step 4
+   passes and not before. Until DNS has moved, removing them makes the hosts serve GitHub 404s.
 
 ## Reversibility
 
-### What is retained, and for how long
+### What is retained
 
-The last full build of each retired site is uploaded as a named workflow artefact:
+The CloudFront cutover changes DNS and nothing else. Both `gh-pages` branches keep the last full
+builds, and `idfkit-js/docs/`, `idfkit-js/mkdocs.yml` and `idfkit-js/CNAME` are untouched. The
+archived artefacts are a second copy:
 
 | Artefact | Repository | Retention |
 | -------- | ---------- | --------- |
 | `py.idfkit.com-last-full-build` | `idfkit` | **90 days** |
 | `js.idfkit.com-last-full-build` | `idfkit-js` | **90 days** |
 
-90 days is GitHub's maximum for a public repository (public repositories allow 1 to 90 days,
-private ones 1 to 400), and both repositories are public, so this is the longest window
-available. The number is set in `archive-retired-site.yml` as `RETENTION_DAYS`, not left to a
-default, and both redirect workflows refuse to publish unless an unexpired artefact under the
-matching name exists. Each artefact carries an `ARCHIVE-MANIFEST.txt` naming the host, the
-commit, the date, and the window.
-
-### Nothing was deleted
-
-The cutover deleted nothing. `idfkit-js/docs/`, `idfkit-js/mkdocs.yml` and `idfkit-js/CNAME`
-are untouched and still build the site; `docs.yml` still builds it on every push to `main` and
-simply does not deploy it. On the Python side no source was removed either: the unified site is
-the same `docs/` tree, published at a new host.
+90 days is GitHub's maximum for a public repository. Each artefact carries an
+`ARCHIVE-MANIFEST.txt` naming the host, the commit, the date, and the window.
 
 ### Reverting
 
-Within the window, reverting is flipping levers back. Each is a single named variable at the
-top of a workflow file.
+```bash
+redirects/cloudfront/swap-dns.sh <zone id> --revert           # show
+redirects/cloudfront/swap-dns.sh <zone id> --revert --apply   # restore the CNAMEs
+```
 
-**`js.idfkit.com`**, two edits in `idfkit-js`, in one commit:
-
-1. `.github/workflows/deploy-js-redirects.yml`: `JS_IDFKIT_COM_MODE: off`
-2. `.github/workflows/docs.yml`: `JS_IDFKIT_COM_MODE: full-site`
-
-Push to `main`. `docs.yml` builds and deploys the site to `gh-pages` as before, and
-`js.idfkit.com` serves it again. Exactly one of the two workflows may publish to `gh-pages`, so
-flip both together. No artefact download is needed: the sources are still there.
-
-**`py.idfkit.com`**, one edit in `idfkit`:
-
-1. `.github/workflows/deploy-py-redirects.yml`: `PY_IDFKIT_COM_MODE: off`
-
-That stops the redirect build. What the host serves afterwards is a decision, because the
-Python sources moved on: `docs/` now builds the unified site, not the pre-Diataxis tree that
-`py.idfkit.com` last published. Two ways back, both configuration:
-
-- **Serve the unified site at the old host.** In `deploy-docs.yml` set `cname` back to
-  `py.idfkit.com` and remove the custom domain from `idfkit/py.idfkit.com`. Fastest, and the
-  content is current.
-- **Serve exactly what was published.** Download `py.idfkit.com-last-full-build` from the
-  `archive-retired-site` run, unpack it, and push it to `gh-pages` of
-  `idfkit/py.idfkit.com`. This is the only route that restores the pre-Diataxis tree
-  byte for byte, and it is the one the 90 day window exists for.
+That points both hosts back at `idfkit.github.io`. If step 5 has run, add each custom domain
+back in its repository's Pages settings first, or the old sites answer GitHub 404s. The stack can
+stay deployed; it costs nothing without traffic.
 
 ### What becomes irreversible, and when
 
-Ninety days after the `archive-retired-site` run, its artefact expires and GitHub deletes it.
-From that moment:
-
-- The **published tree of `py.idfkit.com`** no longer exists anywhere. Its `gh-pages` branch
-  was replaced by `force_orphan` at the cutover, and the sources that produced it have since
-  been reorganised, so it cannot be rebuilt. This is the real point of no return.
-- The **published tree of `js.idfkit.com`** no longer exists either, but this is milder: the
-  sources are untouched in `idfkit-js`, so a full site can still be built and served. What is
-  lost is the exact bytes readers were served, not the ability to serve a site.
-
-Everything else stays reversible for as long as the workflow files do, because the levers are
-in the repository and the sources were never deleted.
-
-Both redirect workflows are gated on the artefact existing and being unexpired, so the window
-cannot lapse unnoticed between deciding to cut over and doing it.
+Only a deploy that rewrites a `gh-pages` branch. Both use `force_orphan`, so the first one
+leaves the old build in neither the branch nor its history, and from then on the archived
+artefact is the only copy until it expires. `deploy-py-redirects.yml` and
+`deploy-js-redirects.yml` are such deploys, which is one more reason they stay `off`, and they
+still refuse to run without an unexpired artefact.
 
 ## Open items
 
