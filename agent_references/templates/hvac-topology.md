@@ -118,7 +118,7 @@ An empty findings list means nothing was found *in what was covered*. Expand `HV
     # also reaches the chiller: the walk crosses the coil's air stream into the cooling coil's loop
     ```
 
-!!! success "pass `fluid=Fluid.WATER` to stay on the coil's plant loop"
+!!! success "pass `fluid=Fluid.WATER` to stay on the water side (a water-to-water heat exchanger or a water-cooled chiller still leads to the next loop)"
 
     ```python
     --8<-- "agent_references/snippets/hvac-topology.py:category-filter"

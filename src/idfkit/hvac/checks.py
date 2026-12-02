@@ -182,10 +182,15 @@ def _oa_mixer_ports(index: TopologyIndex, system: IDFObject, objects: dict[Objec
     equipment = collection.get(list_name)
     if equipment is None:
         return {}
-    for item in equipment.extensible_items("equipment"):
-        if str(item.get("component_object_type", "")).upper() != "OUTDOORAIR:MIXER":
+    # The list is not extensible in any release: its fields are ``component_<n>_object_type`` and
+    # ``component_<n>_name``.
+    for field, value in equipment.data.items():
+        if not (field.startswith("component_") and field.endswith("_object_type")):
             continue
-        mixer = objects.get(ObjectKey("OutdoorAir:Mixer", str(item.get("component_name", ""))))
+        if str(value or "").upper() != "OUTDOORAIR:MIXER":
+            continue
+        name = equipment.data.get(field.removesuffix("_object_type") + "_name")
+        mixer = objects.get(ObjectKey("OutdoorAir:Mixer", str(name or "")))
         if mixer is None:
             return {}
         ports: _Ports = {}

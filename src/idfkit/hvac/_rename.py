@@ -27,10 +27,11 @@ def _matches(value: object, old: str) -> bool:
 def _field_writes(doc: AnyIDFDocument, obj: IDFObject, field: str, old: str, new: str) -> list[_Write]:
     """The writes that point one node field of *obj* (top level or ``group.key``) at *new*."""
     if "." not in field:
-        original = obj.data.get(field)
+        # An OutdoorAir:Node declares its node by its own name, which is not kept in ``obj.data``.
+        original = obj.name if field == "name" else obj.data.get(field)
         if not _matches(original, old):
             return []
-        if field == "name":  # an OutdoorAir:Node declares its node by its own name
+        if field == "name":
             obj_type, spelled = obj.obj_type, str(original)
             return [
                 (obj, lambda: doc.rename(obj_type, spelled, new), lambda: doc.rename(obj_type, new, spelled)),

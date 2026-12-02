@@ -383,3 +383,16 @@ def test_failed_write_leaves_nothing_half_renamed(five_zone: IDFDocument, monkey
     assert len(topo.uses(MIXED_AIR)) == len(before)
     with pytest.raises(KeyError):
         topo.uses(NEW_MIXED_AIR)
+
+
+def test_an_outdoor_air_node_object_is_renamed_with_its_node() -> None:
+    """An OutdoorAir:Node declares the node by its own name, which is not a field in obj.data."""
+    doc = new_document()
+    doc.add("OutdoorAir:Node", "Condenser Inlet")
+    doc.add(
+        "Fan:ConstantVolume", "Fan", air_inlet_node_name="Condenser Inlet", air_outlet_node_name="Out", validate=False
+    )
+    result = doc.rename_node("Condenser Inlet", "Cond In")
+    assert [node.name for node in doc["OutdoorAir:Node"]] == ["Cond In"]
+    assert doc["Fan:ConstantVolume"]["Fan"].air_inlet_node_name == "Cond In"
+    assert result.fields_updated == 2

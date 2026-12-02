@@ -419,8 +419,20 @@ def test_a_held_view_refuses_to_check_a_document_that_changed(five_zone: IDFDocu
     five_zone["Coil:Cooling:Water"]["Main Cooling Coil 1"].air_outlet_node_name = "TYPO NODE"
     with pytest.raises(RuntimeError, match="from_document"):
         held.check()
-    assert checked.check() == findings  # computed before the edit: one revision, still returned
+    assert findings == []
+    with pytest.raises(RuntimeError, match="from_document"):
+        checked.check()  # findings kept from before the edit would read as a clean model
     assert any(f.code == "T010" for f in HVACTopology.from_document(five_zone).check())
+
+
+def test_a_walk_starts_from_the_key_an_edge_returned(five_zone: IDFDocument) -> None:
+    topo = HVACTopology.from_document(five_zone)
+    edge = topo.downstream("VAV Sys 1 Outlet Node", hops=1)[0]
+    assert topo.downstream(edge.target, hops=1) == topo.downstream(
+        five_zone[edge.target.object_type][edge.target.name], hops=1
+    )
+    with pytest.raises(KeyError, match="no HVAC connections"):
+        topo.downstream(ObjectKey("Zone", "No Such Zone"))
 
 
 def test_the_check_result_is_cached_with_the_view(five_zone: IDFDocument) -> None:
@@ -708,3 +720,11 @@ def test_a_loop_inlet_node_is_not_t001() -> None:
 def test_unmodified_models_have_no_dangling_nodes(five_zone: IDFDocument, dual_duct: IDFDocument) -> None:
     for doc in (five_zone, dual_duct):
         assert [f for f in HVACTopology.from_document(doc).check() if f.code in DANGLING] == []
+
+
+def test_a_branch_entering_an_outdoor_air_system_is_checked_against_its_mixer(five_zone: IDFDocument) -> None:
+    """The system has no node fields of its own; its equipment list names the mixer in numbered fields."""
+    branch = five_zone["Branch"]["VAV Sys 1 Main Branch"]
+    assert branch.components[0].component_object_type == "AirLoopHVAC:OutdoorAirSystem"
+    branch.components[0].component_inlet_node_name = "VAV Sys 1 Inlet NodX"
+    assert [(f.code, f.severity) for f in check_topology(five_zone)] == [("T010", "error")]

@@ -50,24 +50,28 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
         """
     @property
     def revision(self) -> int:
-        """Monotonic; moved by adding, removing, renaming and field assignment.
+        """A counter that moves whenever the document's objects change, and never on a read.
 
-        Every change to the document's objects moves it forward, through the document or through
-        one of its collections, and reading never does. One change can move it by more than one:
-        assigning an extensible list counts each group. Two equal values mean the document has not
-        changed in between, which is what derived views such as the HVAC topology use to decide
-        whether a cached copy is still valid. Writing into ``obj.data`` directly, a plain dict,
-        bypasses it; assign the field instead.
+        Adding, removing or renaming an object and assigning a field all move it forward, through
+        the document, one of its collections or the object. Compare two readings of the same
+        document for equality: equal means nothing changed in between, which is how derived views
+        such as the HVAC topology know a cached copy is still valid. By how much one change moves
+        it is not part of the contract, and a copy of the document counts from zero.
+
+        Writing into a container the document handed out bypasses it: ``obj.data``, the dicts of
+        ``obj.extensible_items()`` and the nested lists of ``obj.to_dict()``. Assign the field
+        instead.
 
         Examples:
             >>> from idfkit import new_document
             >>> model = new_document()
             >>> before = model.revision
             >>> zone = model.add("Zone", "Office")
-            >>> model.revision == before + 1
+            >>> model.revision > before
             True
-            >>> zone.x_origin = 2.0
-            >>> model.revision == before + 2
+            >>> before = model.revision
+            >>> zone.x_origin
+            >>> model.revision == before
             True
         """
     @property

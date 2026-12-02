@@ -192,7 +192,7 @@ if sql:
 
     # Every reported variable and meter key, from ReportDataDictionary only: no values are read,
     # so the cost does not grow with the run length. Fetch values with get_timeseries.
-    for key in sql.report_keys():
+    for key in sql.list_variables():
         print(key.name, key.key_value, key.frequency, key.units, key.is_meter)
 ```
 
@@ -201,7 +201,7 @@ if sql:
 | `component_sizes()` | `ComponentSizes` | `list[ComponentSize]`: `index`, `component_type`, `component_name` (upper case), `description`, `value` (`float \| None`), `units` |
 | `errors()` | `Errors` | `list[SQLErrorRow]`: `severity` (`"info"`/`"warning"`/`"severe"`/`"fatal"`), `message` (with continuation lines), `count` |
 | `zones()` | `Zones` | `list[ZoneRow]`: `index`, `name` (upper case), `multiplier`, `list_multiplier` |
-| `report_keys()` | `ReportDataDictionary` | `list[VariableInfo]`: every variable and meter key. **Never reads `ReportData`**, so it is cheap on any run length |
+| `list_variables()` | `ReportDataDictionary` | `list[VariableInfo]`: every variable and meter key. **Never reads `ReportData`**, so it is cheap on any run length |
 
 ## Results linked to objects
 

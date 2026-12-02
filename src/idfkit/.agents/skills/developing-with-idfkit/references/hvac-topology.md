@@ -221,7 +221,7 @@ from_zone = topo.upstream(doc["Zone"]["SPACE1-1"], hops=2)
     # also reaches the chiller: the walk crosses the coil's air stream into the cooling coil's loop
     ```
 
-!!! success "pass `fluid=Fluid.WATER` to stay on the coil's plant loop"
+!!! success "pass `fluid=Fluid.WATER` to stay on the water side (a water-to-water heat exchanger or a water-cooled chiller still leads to the next loop)"
 
     ```python
     from idfkit.hvac import ComponentCategory, Fluid, category_of

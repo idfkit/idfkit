@@ -12,13 +12,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `IDFDocument.revision` counted the changes made to a document's objects and never moved on a
   read, so a derived view can tell when its cached copy is stale
   ([#269](https://github.com/idfkit/idfkit/pull/269)).
-- `SQLResult.component_sizes()`, `errors()`, `zones()` and `report_keys()` read the sizing rows,
-  the simulation messages, the zone multipliers and the reported variable keys, and `SQLResult`
-  opened its database with `PRAGMA query_only`
+- `SQLResult.component_sizes()`, `errors()` and `zones()` read the sizing rows, the simulation
+  messages with their counts and the zone multipliers
   ([#269](https://github.com/idfkit/idfkit/pull/269)).
+- `idfkit.hvac` read how HVAC objects connect through their node names, which the reference graph
+  never saw: `HVACTopology` lists each node's uses, walks upstream and downstream, and answers
+  `loops()`, `memberships()`, `chain()` and `zones_served()`
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- `check_topology()` and `HVACTopology.check()` reported node connection faults before a
+  simulation: branch mismatches as errors (`T010`, `T011`) and one-sided nodes as warnings. A clean
+  result does not mean the model simulates
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- `IDFDocument.rename_node(old, new)` renamed a node in every field and `NodeList` entry that names
+  it, and refused a new name that is already a node
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- `idfkit.simulation.ResultIndex` linked a run's sizing rows, variable keys, tabular rows and
+  messages to the model's objects, each link with its rule and a confidence; what no rule answers
+  is listed in `unresolved` ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- `classify_message()` and `MESSAGE_KINDS`, in `idfkit.simulation`, named 21 common EnergyPlus
+  message kinds, each with a hint at its likely causes
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- `idfkit.graph.ModelGraph` joined references, node connections and linked results in one
+  walkable view, with a bounded `neighbourhood()` and a node-link JSON export that networkx reads
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
 
 ### Changed
 
+- `SQLResult` opened its database with `PRAGMA query_only`, so `query()` refused a statement that
+  writes, a temporary table included ([#269](https://github.com/idfkit/idfkit/pull/269)).
 - The `E004` message for a sizing keyword the field's schema does not name said that EnergyPlus
   accepts either keyword from IDF, and named the one `write_epjson` writes
   ([#269](https://github.com/idfkit/idfkit/pull/269)).

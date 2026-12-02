@@ -800,7 +800,7 @@ class HVACTopology:
 
     def downstream(
         self,
-        start: IDFObject | str,
+        start: IDFObject | ObjectKey | str,
         *,
         hops: int = 2,
         categories: Collection[ComponentCategory] | None = None,
@@ -832,7 +832,7 @@ class HVACTopology:
 
     def upstream(
         self,
-        start: IDFObject | str,
+        start: IDFObject | ObjectKey | str,
         *,
         hops: int = 2,
         categories: Collection[ComponentCategory] | None = None,
@@ -864,7 +864,7 @@ class HVACTopology:
 
     def _walk(  # noqa: C901
         self,
-        start: IDFObject | str,
+        start: IDFObject | ObjectKey | str,
         hops: int,
         categories: Collection[ComponentCategory] | None,
         fluid: Fluid | None,
@@ -903,9 +903,16 @@ class HVACTopology:
                 for eid in self._node_edges[nid]:
                     take(eid, 1)
         else:
-            oid = self._oid(start)
+            if isinstance(start, ObjectKey):
+                # The key a FlowEdge or NodeUse returned: walk on from it without fetching the object.
+                object_type = start.object_type.upper()
+                oid = self._obj_lookup.get((ZONE_VERTEX.get(object_type, object_type), start.name.upper()))
+                described = f"{start.object_type} {start.name!r}"
+            else:
+                oid = self._oid(start)
+                described = f"{start.obj_type} {start.name!r}"
             if oid is None:
-                msg = f"{start.obj_type} {start.name!r} has no HVAC connections in this view"
+                msg = f"{described} has no HVAC connections in this view"
                 raise KeyError(msg)
             visited.add(oid)
             queue.append((oid, 0))
@@ -1260,17 +1267,19 @@ class HVACTopology:
             The findings, branch checks first.
 
         Raises:
-            RuntimeError: If the document changed after this view was built and the checks have not
-                run yet. They read the document's branches, so they would mix two revisions; get a
+            RuntimeError: If the document changed after this view was built. The checks read the
+                document's branches, so they would mix two revisions, and findings kept from an
+                earlier call would describe a model that no longer exists; get a
                 fresh view with [from_document][idfkit.hvac.topology.HVACTopology.from_document].
         """
+        if self._doc.revision != self._built_at:
+            # Also after a first call: findings kept from before an edit would read as current.
+            msg = (
+                "The document changed after this HVACTopology was built; call "
+                "HVACTopology.from_document(doc) again before check()."
+            )
+            raise RuntimeError(msg)
         if self._findings is None:
-            if self._doc.revision != self._built_at:
-                msg = (
-                    "The document changed after this HVACTopology was built; call "
-                    "HVACTopology.from_document(doc) again before check()."
-                )
-                raise RuntimeError(msg)
             from idfkit.hvac._index import TopologyIndex
             from idfkit.hvac.checks import run_checks
 

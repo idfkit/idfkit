@@ -743,7 +743,7 @@ class ResultIndex:
 
         multipliers = {row.name.upper(): row.multiplier * row.list_multiplier for row in sql.zones()}
         _link_sizing(sql, model, facts, tally)
-        _link_series(sql.report_keys(), model, series, tally)
+        _link_series(sql.list_variables(), model, series, tally)
         _link_tabular(sql, model, facts, tally)
         messages = _link_messages(sql, model, tally)
 

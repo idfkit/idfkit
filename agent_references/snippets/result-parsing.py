@@ -147,7 +147,7 @@ if sql:
 
     # Every reported variable and meter key, from ReportDataDictionary only: no values are read,
     # so the cost does not grow with the run length. Fetch values with get_timeseries.
-    for key in sql.report_keys():
+    for key in sql.list_variables():
         print(key.name, key.key_value, key.frequency, key.units, key.is_meter)
 # --8<-- [end:sql-readers]
 

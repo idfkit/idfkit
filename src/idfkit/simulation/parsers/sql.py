@@ -1007,33 +1007,6 @@ class SQLResult:
             for row in cur.fetchall()
         ]
 
-    def report_keys(self) -> list[VariableInfo]:
-        """List the keys of every reported variable and meter, without reading any values.
-
-        Reads the ``ReportDataDictionary`` table only and never ``ReportData``, so its cost does not
-        grow with the length of the run or the number of time steps.
-
-        Returns:
-            One [VariableInfo][idfkit.simulation.parsers.sql.VariableInfo] per dictionary entry, in
-            dictionary order.
-        """
-        cur = self._conn.cursor()
-        cur.execute(
-            "SELECT Name, KeyValue, ReportingFrequency, Units, IsMeter, Type "
-            "FROM ReportDataDictionary ORDER BY ReportDataDictionaryIndex"
-        )
-        return [
-            VariableInfo(
-                name=str(row[0]),
-                key_value=str(row[1] or ""),
-                frequency=FREQUENCY_MAP.get(str(row[2]), str(row[2])),
-                units=str(row[3] or ""),
-                is_meter=bool(row[4]),
-                variable_type=str(row[5]) if row[5] else "",
-            )
-            for row in cur.fetchall()
-        ]
-
     def query(self, sql: str, parameters: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
         """Execute a raw SQL query.
 
