@@ -426,8 +426,8 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
     def rename_node(self, old: str, new: str) -> NodeRenameResult:
         """Rename a node everywhere it is used, in one step.
 
-        Node names are strings, not references, so :meth:`rename` never reaches them. This rewrites
-        every node field naming *old* (found through :class:`~idfkit.hvac.HVACTopology`, so fields
+        Node names are strings, not references, so [rename][idfkit.document.IDFDocument.rename] never reaches them. This rewrites
+        every node field naming *old* (found through [HVACTopology][idfkit.hvac.topology.HVACTopology], so fields
         with no connection rule are included) and every ``NodeList`` entry naming it. A field that
         names a ``NodeList`` keeps naming the list. Each write goes through the normal field write,
         so the revision moves and cached views are rebuilt. If any write fails, the writes already
