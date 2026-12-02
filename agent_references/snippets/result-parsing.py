@@ -203,9 +203,10 @@ for key, fact in index.objects_with("design_size_nominal_capacity_w", top=5):
 
 
 # --8<-- [start:link-multiplier]
-# fact.multiplier = Zone multiplier x ZoneList multiplier. Zone Summary areas are per zone instance,
-# so apply it: MultiStory.idf gives 216 m2 unscaled, 1440 m2 correctly. Energy tables such as
-# Sensible Heat Gain Summary are already multiplied; do not apply it there.
+# fact.multiplier = Zone multiplier x ZoneList multiplier, set only where the value is per zone
+# instance: a zone's sizing facts and its Zone Summary / Space Summary rows. It is None on every
+# other fact (energy and load tables are already multiplied), so `value * (multiplier or 1)` is
+# the building's share either way. MultiStory.idf: 216 m2 unscaled, 1440 m2 with the multiplier.
 floor_area = 0.0
 for zone in doc["Zone"]:
     for fact in index.for_object(ObjectKey("Zone", zone.name)).facts:
@@ -217,10 +218,10 @@ for zone in doc["Zone"]:
 
 # --8<-- [start:link-coverage]
 cov = index.coverage
-print(cov.resolved, cov.unresolved, cov.partial)  # 678 0 False
-for part in cov.uncovered:  # "unlinked_result", "hvac_template"
-    print(part.kind, part.count, part.reason)
-for source, raw in index.unresolved:  # never dropped: ("timeseries", "SOME KEY"), ("message", ...)
+print(cov.resolved, cov.unresolved, cov.partial)  # 678 0 True
+for part in cov.uncovered:  # "unlinked_result", "skipped_table", "no_tabular_data", "hvac_template"
+    print(part.kind, part.count, part.reason)  # skipped_table 1062 These rows are in 152 tabular tables ...
+for source, raw in index.unresolved:  # keys that looked like objects: ("timeseries", "SOME KEY"), ...
     print(source, raw)
 
 # How each message link was made, and how far to trust it:

@@ -21,9 +21,21 @@ it. The rules run in a fixed order, and the first that answers wins:
 8. ``ems_key``: the ``EMS`` key of an ``EnergyManagementSystem:OutputVariable``.
 9. ``substring``: the longest known name inside the key, always ``weak``.
 
-Items no rule answers are listed in [ResultIndex.unresolved][idfkit.simulation.linking.ResultIndex.unresolved], never dropped (FR-021). Zone facts
-carry the zone multiplier, so a total built from zone rows can apply it (FR-025). The index belongs to
-one run; [ResultIndex.is_fresh][idfkit.simulation.linking.ResultIndex.is_fresh] says whether the document still matches it (FR-026).
+A key that looks like an object and that no rule answers is listed in
+[ResultIndex.unresolved][idfkit.simulation.linking.ResultIndex.unresolved] (FR-021). Not every row of the database is such a key:
+
+- Tabular tables that are not keyed by object (end uses, fuels, months and other report categories) are
+  skipped whole. Their rows are neither linked nor listed in ``unresolved``; they are counted in
+  [ResultIndex.coverage][idfkit.simulation.linking.ResultIndex.coverage] as a ``"skipped_table"`` part.
+- ``ComponentSizingSummary`` repeats ``ComponentSizes``, which is linked as sizing, and is not read again.
+- Rows that are report totals link to an ``Aggregate`` key and count as resolved, but keep no facts.
+- A database without tabular reports (``Output:SQLite`` set to ``Simple``) is reported in the coverage
+  as a ``"no_tabular_data"`` part.
+- Meters and ``info`` messages are not linked.
+
+A zone fact carries the zone multiplier only where the value is per zone instance (FR-025); see
+[ResultFact.multiplier][idfkit.simulation.linking.ResultFact.multiplier]. The index belongs to one run;
+[ResultIndex.is_fresh][idfkit.simulation.linking.ResultIndex.is_fresh] says whether the document still matches it (FR-026).
 """
 
 from __future__ import annotations
@@ -40,6 +52,7 @@ from idfkit._graph_common import MAX_EXAMPLES, Coverage, ObjectKey, UncoveredPar
 from .parsers.err_catalog import classify_message
 
 if TYPE_CHECKING:
+    from idfkit._graph_common import UncoveredKind
     from idfkit.document import AnyIDFDocument
     from idfkit.objects import IDFObject
     from idfkit.schema import EpJSONSchema
@@ -124,11 +137,15 @@ class ResultFact:
         value: The value: a number when the cell holds one, otherwise its text.
         units: The units EnergyPlus gave, or ``None``.
         where: Where it was read: ``Report/Table/Row/Column`` or ``ComponentSizes#<index>``.
-        multiplier: For a zone fact, the zone's multiplier times its list multiplier; ``None`` for
-            other objects. Whether *value* already includes it depends on the report: geometry
-            rows (``Zone Summary`` area and volume) are per zone instance, while energy and load
-            tables such as ``Sensible Heat Gain Summary`` are already multiplied. Check a table
-            against its own total row before applying it.
+        multiplier: The zone's multiplier times its list multiplier, set only where *value* is per
+            zone instance and so has to be multiplied to count for the building: on the sizing
+            facts of a zone, and on the facts a zone or a space has from the ``Zone Summary`` and
+            ``Space Summary`` tables of ``InputVerificationandResultsSummary`` (area, volume, wall
+            and window area). ``None`` on every other fact, including every other tabular fact
+            of a zone: EnergyPlus has already applied the multiplier in its energy and load tables
+            (the zone rows of ``SensibleHeatGainSummary`` sum to its ``Total Facility`` row as
+            they are). ``None`` therefore says "do not multiply on the strength of this fact",
+            not that the table was checked: a few other tables also report per zone instance.
     """
 
     source: ResultSource
@@ -210,6 +227,12 @@ class _Context(NamedTuple):
 
 _NODE = "Node"
 _AGGREGATE = "Aggregate"
+_TABLE = "Table"
+"""The pseudo-type of a report table, in the examples of a ``"skipped_table"`` coverage part."""
+
+# Coverage kinds only result linking reports. ``UncoveredKind`` does not list them yet.
+_SKIPPED_TABLE = cast("UncoveredKind", "skipped_table")
+_NO_TABULAR_DATA = cast("UncoveredKind", "no_tabular_data")
 
 # Keyword in a variable name, table name or message type → type-name prefixes it suggests, most
 # specific first. A type matches a prefix when its upper-case name starts with it.
@@ -298,6 +321,43 @@ _AGGREGATES: frozenset[str] = frozenset({
     "ELECTRIC LOAD CENTER",
 })
 
+# Tabular tables whose rows are objects but whose name carries no family keyword: keyword in
+# "<report> <table>" -> the type-name prefixes its rows may have. Used only to decide whether a
+# table is keyed by object, never to pick a type.
+_TABLE_SUBJECTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "CENTRAL PLANT",
+        (
+            "BOILER:",
+            "CHILLER",
+            "COOLINGTOWER:",
+            "FLUIDCOOLER:",
+            "EVAPORATIVEFLUIDCOOLER:",
+            "HEATEXCHANGER:",
+            "HEATPUMP:",
+            "DISTRICT",
+            "THERMALSTORAGE:",
+        ),
+    ),
+    ("AIR TERMINALS", ("ZONEHVAC:AIRDISTRIBUTIONUNIT",)),
+    ("SERVICE WATER HEATING", ("WATERHEATER:",)),
+    ("ECONOMIZER", ("CONTROLLER:OUTDOORAIR",)),
+    ("TARIFF", ("UTILITYCOST:",)),
+    ("EXTERIOR LIGHTING", ("EXTERIOR:LIGHTS",)),
+    ("SUNLIT FRACTION", ("FENESTRATIONSURFACE:", "WINDOW", "GLAZEDDOOR", "DOOR")),
+    # Reports on the zones and air loops that have outdoor air, often a minority of the model's.
+    ("OUTDOORAIR", ("ZONE", "SPACE", "AIRLOOPHVAC")),
+    ("OUTDOOR AIR", ("ZONE", "SPACE", "AIRLOOPHVAC")),
+    ("SYSTEM VENTILATION", ("AIRLOOPHVAC",)),
+)
+
+# Where a zone's or a space's value is per zone instance: EnergyPlus has not applied the zone
+# multiplier, as each table's own total row shows (it equals the rows times their multipliers).
+_PER_INSTANCE_TABLES: tuple[str, ...] = (
+    "InputVerificationandResultsSummary/Zone Summary/",
+    "InputVerificationandResultsSummary/Space Summary/",
+)
+
 _IDEAL_SUFFIXES: tuple[str, ...] = (" IDEAL LOADS AIR SYSTEM", " IDEAL LOADS AIR", "_IDEALAIR", " IDEALAIR")
 _SPACE_SUFFIXES: tuple[str, ...] = ("_SPACE", " SPACE")
 _MIN_SUBSTRING = 4
@@ -343,6 +403,7 @@ class _Model:
         "schema",
         "spelling",
         "templates",
+        "type_counts",
         "type_spelling",
         "zone_of_space",
         "zones",
@@ -354,6 +415,7 @@ class _Model:
         names: dict[str, list[str]] = {}
         spelling: dict[tuple[str, str], str] = {}
         type_spelling: dict[str, str] = {_NODE.upper(): _NODE}
+        type_counts: dict[str, int] = {}
         for obj_type, collection in doc.collections.items():
             type_upper = obj_type.upper()
             type_spelling[type_upper] = obj_type
@@ -362,6 +424,8 @@ class _Model:
                     name_upper = obj.name.upper()
                     names.setdefault(name_upper, []).append(obj_type)
                     spelling[(type_upper, name_upper)] = obj.name
+                    type_counts[type_upper] = type_counts.get(type_upper, 0) + 1
+        self.type_counts = type_counts
         for node in HVACTopology.from_document(doc).nodes():
             node_upper = node.upper()
             names.setdefault(node_upper, []).append(_NODE)
@@ -635,6 +699,9 @@ class _Tally:
     resolved_by: dict[str, int] = field(default_factory=dict[str, int])
     links: dict[ObjectKey, Resolution] = field(default_factory=dict[ObjectKey, Resolution])
     unresolved: list[tuple[ResultItemSource, str]] = field(default_factory=list[tuple["ResultItemSource", str]])
+    skipped_rows: int = 0
+    skipped_tables: list[str] = field(default_factory=list[str])
+    has_tabular: bool = True
 
 
 class ResultIndex:
@@ -647,7 +714,9 @@ class ResultIndex:
         run_revision: The document revision that was simulated.
         run_model_hash: The hash of the model text that was simulated, as given to [build][idfkit.simulation.linking.ResultIndex.build].
         messages: Every warning, severe and fatal message of the run, linked.
-        unresolved: ``(source, raw key)`` for every result item no rule could link.
+        unresolved: ``(source, raw key)`` for every result item that looked like an object and that
+            no rule could link. Rows of tabular tables that are not keyed by object are not here;
+            [coverage][idfkit.simulation.linking.ResultIndex.coverage] counts them.
 
     Examples:
         ```python
@@ -681,7 +750,7 @@ class ResultIndex:
         facts: dict[ObjectKey, list[_FactRow]],
         series: dict[ObjectKey, list[str]],
         messages: list[LinkedMessage],
-        multipliers: dict[str, int],
+        multipliers: dict[tuple[str, str], int],
         tally: _Tally,
         uncovered: tuple[UncoveredPart, ...],
         run_revision: int,
@@ -748,10 +817,13 @@ class ResultIndex:
         facts: dict[ObjectKey, list[_FactRow]] = {}
         series: dict[ObjectKey, list[str]] = {}
 
-        multipliers = {row.name.upper(): row.multiplier * row.list_multiplier for row in sql.zones()}
+        zone_multipliers = {row.name.upper(): row.multiplier * row.list_multiplier for row in sql.zones()}
+        multipliers = {("ZONE", zone): multiplier for zone, multiplier in zone_multipliers.items()}
+        for space, zone in model.zone_of_space.items():
+            multipliers["SPACE", space] = zone_multipliers.get(zone.upper(), 1)
         _link_sizing(sql, model, facts, tally)
         _link_series(sql.list_variables(), model, series, tally)
-        _link_tabular(sql, model, facts, tally)
+        _link_tabular(sql, model, facts, tally, frozenset(zone_multipliers))
         messages = _link_messages(sql, model, tally)
 
         uncovered: list[UncoveredPart] = []
@@ -763,6 +835,26 @@ class ResultIndex:
                     len(tally.unresolved),
                     examples,
                     "These result items name nothing in the model by any rule; they are listed in unresolved.",
+                )
+            )
+        if tally.skipped_rows:
+            uncovered.append(
+                UncoveredPart(
+                    _SKIPPED_TABLE,
+                    tally.skipped_rows,
+                    tuple(ObjectKey(_TABLE, name) for name in tally.skipped_tables[:MAX_EXAMPLES]),
+                    f"These rows are in {len(tally.skipped_tables)} tabular tables that are not keyed by object "
+                    "(end uses, fuels, months and other categories); they are not linked and not listed in unresolved.",
+                )
+            )
+        if not tally.has_tabular:
+            uncovered.append(
+                UncoveredPart(
+                    _NO_TABULAR_DATA,
+                    0,
+                    (),
+                    "The database has no tabular reports (Output:SQLite is Simple, or no report was requested); "
+                    "only sizing rows, series keys and messages are linked.",
                 )
             )
         if model.templates:
@@ -791,7 +883,13 @@ class ResultIndex:
 
     @property
     def coverage(self) -> Coverage:
-        """What the index linked and what it did not: ``resolved`` and ``unresolved`` count result items."""
+        """What the index linked and what it did not.
+
+        ``resolved`` and ``unresolved`` count result items. ``uncovered`` names what was left out: the
+        unresolved items (``"unlinked_result"``), the rows of tabular tables not keyed by object
+        (``"skipped_table"``, with a few ``ObjectKey("Table", "<report>/<table>")`` examples), a
+        database without tabular reports (``"no_tabular_data"``, count 0) and unexpanded templates.
+        """
         return Coverage.of(self._uncovered, resolved=self._tally.resolved, unresolved=len(self._tally.unresolved))
 
     @property
@@ -800,12 +898,24 @@ class ResultIndex:
         return frozenset(self._facts) | frozenset(self._series) | frozenset(self._message_index)
 
     def facts(self, key: ObjectKey) -> tuple[ResultFact, ...]:
-        """The facts of one object, sizing first, in table order. Zone facts carry the multiplier."""
-        multiplier = self._multipliers.get(key.name.upper()) if key.object_type.upper() == "ZONE" else None
-        if key.object_type.upper() == "ZONE" and multiplier is None:
-            multiplier = 1
+        """The facts of one object, sizing first, in table order.
+
+        A zone's or a space's per-instance facts carry the zone multiplier; see
+        [ResultFact.multiplier][idfkit.simulation.linking.ResultFact.multiplier].
+        """
+        type_upper = key.object_type.upper()
+        multiplier: int | None = None
+        if type_upper in ("ZONE", "SPACE"):
+            multiplier = self._multipliers.get((type_upper, key.name.upper()), 1)
         return tuple(
-            ResultFact(source, metric, value, units, where, multiplier)
+            ResultFact(
+                source,
+                metric,
+                value,
+                units,
+                where,
+                multiplier if source == "sizing" or where.startswith(_PER_INSTANCE_TABLES) else None,
+            )
             for source, metric, value, units, where in self._facts.get(key, ())
         )
 
@@ -866,7 +976,8 @@ class ResultIndex:
             top: The most pairs returned.
 
         Returns:
-            ``(object, fact)`` pairs, with values as the report gives them; zone facts carry their multiplier.
+            ``(object, fact)`` pairs, with values as the report gives them; a per-instance zone fact
+            carries its multiplier, which is not applied.
         """
         found: list[tuple[float, ObjectKey, ResultFact]] = []
         for key, rows in self._facts.items():
@@ -998,30 +1109,95 @@ def _ids(rows: list[tuple[object, ...]]) -> list[tuple[int, ...]]:
 _Triple = tuple[int, int, int]
 
 
+def _table_subjects(report: str, table: str) -> tuple[str, ...]:
+    """The type-name prefixes the rows of one tabular table may have, from its report and table names."""
+    hint = f"{report} {table}"
+    upper = hint.upper()
+    return _families(hint) + tuple(
+        prefix for keyword, prefixes in _TABLE_SUBJECTS if keyword in upper for prefix in prefixes
+    )
+
+
+def _supported_rows(
+    results: list[tuple[int, str, Resolution | None]],
+    subjects: tuple[str, ...],
+    model: _Model,
+    run_zones: frozenset[str],
+) -> int:
+    """How many row links of one table are backed by more than a label being the name of some object.
+
+    A link is backed when the table names the type (``exact``) or the table's context names the
+    type's family. Zones, spaces, loops and templates key many tables that name no family; their
+    links are backed when the table lists at least half of the objects of that type, as a table
+    keyed by them does and a table that shares a label with one of them does not. Zones are
+    counted among *run_zones*, the zones EnergyPlus simulated, when the run lists them; the other
+    types among the model's objects. A label that is a number is a row index and backs nothing.
+    """
+    backed = 0
+    conventional: dict[str, int] = {}
+    for _, raw, found in results:
+        if found is None or found.key is None or found.rule == "aggregate":
+            continue
+        type_upper = found.key.object_type.upper()
+        if found.rule == "exact":
+            backed += 1
+        elif raw.strip().isdigit():
+            continue
+        elif _in_family(type_upper, subjects):
+            backed += 1
+        elif _keys_rows(found.key, run_zones):
+            conventional[type_upper] = conventional.get(type_upper, 0) + 1
+    for type_upper, count in conventional.items():
+        known = len(run_zones) if type_upper == "ZONE" and run_zones else model.type_counts.get(type_upper, 0)
+        if count * 2 >= known:
+            backed += count
+    return backed
+
+
+def _keys_rows(key: ObjectKey, run_zones: frozenset[str]) -> bool:
+    """Whether *key* is of a type report rows are keyed by: a simulated zone, a space, a loop or a template."""
+    type_upper = key.object_type.upper()
+    if type_upper == "ZONE" and run_zones:
+        return key.name.upper() in run_zones
+    return type_upper in _ROW_PREFERENCE or type_upper.startswith("HVACTEMPLATE:")
+
+
 def _object_rows(
-    strings: dict[int, str], rows: list[tuple[object, ...]], model: _Model, tally: _Tally
+    strings: dict[int, str],
+    rows: list[tuple[object, ...]],
+    model: _Model,
+    tally: _Tally,
+    run_zones: frozenset[str] = frozenset(),
 ) -> dict[_Triple, ObjectKey]:
     """Link the rows of every object-keyed table, keyed by ``(report, table, row)`` string ids.
 
-    A table is object-keyed when at least half of its distinct row labels link to an object or are
-    aggregates, and not all of them are aggregates. Only those tables count; their unlinked rows are
-    listed as unresolved.
+    A table is object-keyed when at least half of its distinct row labels, report totals left out,
+    link to an object with the support of the table's context (see ``_supported_rows``). A label that
+    only happens to be the name of some object does not count, so an object named ``Lighting`` or
+    ``Electricity`` does not turn an end-use table into its own. In an object-keyed table every row
+    is recorded, the unlinked ones as unresolved; the rows of every other table are counted as
+    skipped.
     """
     tables: dict[tuple[int, int], list[int]] = {}
     for report, table, row in _ids(rows):
         tables.setdefault((report, table), []).append(row)
     linked: dict[_Triple, ObjectKey] = {}
     for (report, table), row_ids in tables.items():
-        if strings.get(report) == "ComponentSizingSummary":
+        report_name, table_name = strings.get(report, ""), strings.get(table, "")
+        if report_name == "ComponentSizingSummary":
             # Its tables repeat ComponentSizes, which the sizing source already links.
             continue
-        context = _Context("tabular", strings.get(table, ""))
+        context = _Context("tabular", table_name)
         results = [
             (row_id, strings.get(row_id, ""), _resolve(strings.get(row_id, ""), context, model, substring=False))
             for row_id in row_ids
         ]
-        found_rules = [found.rule for _, _, found in results if found is not None]
-        if len(found_rules) * 2 < len(row_ids) or all(rule == "aggregate" for rule in found_rules):
+        candidates = sum(1 for _, _, found in results if found is None or found.rule != "aggregate")
+        subjects = _table_subjects(report_name, table_name)
+        supported = _supported_rows(results, subjects, model, run_zones)
+        if supported == 0 or supported * 2 < candidates:
+            tally.skipped_rows += len(row_ids)
+            tally.skipped_tables.append(f"{report_name}/{table_name}")
             continue
         for row_id, raw, found in results:
             key = _record(tally, "tabular", raw, found)
@@ -1030,7 +1206,13 @@ def _object_rows(
     return linked
 
 
-def _link_tabular(sql: SQLResult, model: _Model, facts: dict[ObjectKey, list[_FactRow]], tally: _Tally) -> None:
+def _link_tabular(
+    sql: SQLResult,
+    model: _Model,
+    facts: dict[ObjectKey, list[_FactRow]],
+    tally: _Tally,
+    run_zones: frozenset[str] = frozenset(),
+) -> None:
     """Link the object rows of tabular reports and read the cells of the linked rows only."""
     try:
         strings = {
@@ -1038,8 +1220,12 @@ def _link_tabular(sql: SQLResult, model: _Model, facts: dict[ObjectKey, list[_Fa
         }
         rows = sql.query("SELECT DISTINCT ReportNameIndex, TableNameIndex, RowNameIndex FROM TabularData")
     except sqlite3.Error:
+        tally.has_tabular = False
         return
-    linked = _object_rows(strings, rows, model, tally)
+    if not rows:
+        tally.has_tabular = False
+        return
+    linked = _object_rows(strings, rows, model, tally, run_zones)
     if not linked:
         return
     targets = {triple: facts.setdefault(key, []) for triple, key in linked.items()}

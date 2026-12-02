@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sqlite3
 from functools import cache
 from pathlib import Path
 
@@ -120,15 +121,62 @@ def test_lookup_is_case_insensitive_and_returns_model_spelling() -> None:
     assert "Zone Mean Air Temperature" in results.available_variables
 
 
-def test_zone_facts_carry_the_multiplier() -> None:
+PER_INSTANCE_TABLES = (
+    "InputVerificationandResultsSummary/Zone Summary/",
+    "InputVerificationandResultsSummary/Space Summary/",
+)
+
+
+def test_only_per_instance_zone_facts_carry_the_multiplier() -> None:
     # MultiStory: GND CENTER ZONE has Multiplier 4; MID CENTER ZONE has 4 times a list multiplier of 8.
     _, index = _built("MultiStory")
-    assert {fact.multiplier for fact in index.facts(ObjectKey("Zone", "GND CENTER ZONE"))} == {4}
-    assert {fact.multiplier for fact in index.facts(ObjectKey("Zone", "MID CENTER ZONE"))} == {32}
-    assert {fact.multiplier for fact in index.facts(ObjectKey("Zone", "GND WEST ZONE"))} == {1}
+    for zone, multiplier in (("GND CENTER ZONE", 4), ("MID CENTER ZONE", 32), ("GND WEST ZONE", 1)):
+        facts = index.facts(ObjectKey("Zone", zone))
+        per_instance = [fact for fact in facts if fact.where.startswith(PER_INSTANCE_TABLES)]
+        others = [fact for fact in facts if not fact.where.startswith(PER_INSTANCE_TABLES)]
+        assert per_instance
+        assert others
+        assert {fact.multiplier for fact in per_instance} == {multiplier}, zone
+        assert {fact.multiplier for fact in others} == {None}, zone
     coil = index.facts(ObjectKey("Coil:Cooling:DX:SingleSpeed", "Top East OA DX Coil"))
     assert coil
     assert {fact.multiplier for fact in coil} == {None}
+
+
+def _total_row(fixture: str, table: str, row: str, column: str) -> float:
+    query = "SELECT Value FROM TabularDataWithStrings WHERE TableName = ? AND RowName = ? AND ColumnName = ?"
+    with sqlite3.connect(LINKED / f"{fixture}.sql") as conn:
+        ((value,),) = conn.execute(query, (table, row, column)).fetchall()
+    return float(value)
+
+
+def test_the_multiplier_rule_agrees_with_each_tables_own_total_row() -> None:
+    """Applying ``fact.multiplier or 1`` to the zone rows of a table gives the table's own total.
+
+    Zone Summary and Space Summary are per zone instance; Sensible Heat Gain Summary is already multiplied,
+    so the multiplier it once carried overstated its total 20 times.
+    """
+    doc, index = _built("MultiStory")
+    cases = (
+        ("InputVerificationandResultsSummary/Zone Summary/", "area_m2", "Zone Summary", "Total", "Area"),
+        ("InputVerificationandResultsSummary/Zone Summary/", "volume_m3", "Zone Summary", "Total", "Volume"),
+        ("InputVerificationandResultsSummary/Space Summary/", "area_m2", "Space Summary", "Total", "Area"),
+        (
+            "SensibleHeatGainSummary/Annual Building Sensible Heat Gain Components/",
+            "people_sensible_heat_addition_gj",
+            "Annual Building Sensible Heat Gain Components",
+            "Total Facility",
+            "People Sensible Heat Addition",
+        ),
+    )
+    for prefix, metric, table, total_row, column in cases:
+        total = 0.0
+        for zone in doc["Zone"]:
+            for fact in index.facts(ObjectKey("Zone", zone.name)):
+                if fact.where.startswith(prefix) and fact.metric == metric:
+                    assert isinstance(fact.value, float)
+                    total += fact.value * (fact.multiplier or 1)
+        assert total == pytest.approx(_total_row("MultiStory", table, total_row, column), rel=1e-3), table
 
 
 def test_sizing_facts_name_their_row() -> None:
@@ -347,3 +395,70 @@ def test_ems_output_variables_are_told_apart_by_their_names() -> None:
     keys = [VariableInfo(name, "EMS", "Hourly", "", False, "Avg") for name in ("My Var A", "My Var B")]
     _link_series(keys, _Model(doc), series, _Tally())
     assert {key.name: names for key, names in series.items()} == {"My Var A": ["My Var A"], "My Var B": ["My Var B"]}
+
+
+# ------------------------------------------------------------------------- tables not keyed by object
+
+COINCIDENTAL_NAMES = ("Lighting", "Electricity", "Natural Gas", "HVAC", "General", "Other", "Additional", "1", "2")
+
+
+@pytest.mark.parametrize("fixture", ["5ZoneAirCooled", "ShopWithSimplePVT", "1ZoneUncontrolled"])
+@pytest.mark.parametrize("object_type", ["Schedule:Constant", "Zone", "Construction", "Lights"])
+def test_an_object_named_like_a_report_category_gets_no_facts(tmp_path: Path, fixture: str, object_type: str) -> None:
+    """Report totals once counted towards a table being object-keyed, so one coincidental name
+    (a ``Schedule:Constant`` called ``Lighting``) took 27 facts from the end-use tables, labelled ``typed``."""
+    doc = load_idf(LINKED / f"{fixture}.idf")
+    for name in COINCIDENTAL_NAMES:
+        doc.add(object_type, name, validate=False)
+    index = ResultIndex.build(doc, _run(tmp_path, fixture), run_revision=doc.revision, run_model_hash="h")
+    taken = {
+        name: sorted({fact.where.rsplit("/", 2)[0] for fact in index.facts(ObjectKey(object_type, name))})
+        for name in COINCIDENTAL_NAMES
+    }
+    assert not {name: tables for name, tables in taken.items() if tables}
+    # What the unmodified model links is still linked.
+    _, plain = _built(fixture)
+    for key in plain.keys:
+        assert len(index.facts(key)) == len(plain.facts(key)), key
+
+
+def _tabular_rows(fixture: str) -> int:
+    """Distinct ``(report, table, row)`` of the tabular reports, ComponentSizingSummary left out."""
+    query = (
+        "SELECT COUNT(*) FROM (SELECT DISTINCT ReportNameIndex, TableNameIndex, RowNameIndex FROM TabularData "
+        "WHERE ReportNameIndex NOT IN (SELECT StringIndex FROM Strings WHERE Value = 'ComponentSizingSummary'))"
+    )
+    with sqlite3.connect(LINKED / f"{fixture}.sql") as conn:
+        return conn.execute(query).fetchone()[0]
+
+
+@pytest.mark.parametrize("fixture", FIXTURES)
+def test_every_tabular_row_is_linked_unresolved_or_counted_as_skipped(fixture: str) -> None:
+    _, index = _built(fixture)
+    linked, total = _rates(index)["tabular"]
+    (skipped,) = [part for part in index.coverage.uncovered if part.kind == "skipped_table"]
+    assert total + skipped.count == _tabular_rows(fixture)
+    assert linked > 0 or fixture == "PlantLoopChainCooling"
+    assert index.coverage.partial
+    assert 0 < len(skipped.examples) <= 3
+    assert all(example.object_type == "Table" and "/" in example.name for example in skipped.examples)
+    assert "not keyed by object" in skipped.reason
+    # Skipped rows are not keys that looked like objects: they stay out of ``unresolved``.
+    assert index.coverage.unresolved == len(index.unresolved)
+
+
+def test_a_database_without_tabular_reports_says_so(tmp_path: Path) -> None:
+    """``Output:SQLite`` set to ``Simple`` writes no TabularData; the build once reported full coverage."""
+    doc = load_idf(LINKED / "1ZoneEvapCooler.idf")
+    run = _run(tmp_path, "1ZoneEvapCooler")
+    with sqlite3.connect(tmp_path / "eplusout.sql") as conn:
+        conn.execute("DROP VIEW IF EXISTS TabularDataWithStrings")
+        conn.execute("DROP TABLE TabularData")
+        conn.execute("DROP TABLE Strings")
+    index = ResultIndex.build(doc, run, run_revision=doc.revision, run_model_hash="h")
+    coverage = index.coverage
+    assert coverage.partial
+    assert [part.kind for part in coverage.uncovered] == ["no_tabular_data"]
+    assert "Output:SQLite" in coverage.uncovered[0].reason
+    assert index.facts(ObjectKey("Zone", "Main Zone")) == ()
+    assert index.variables(ObjectKey("Zone", "Main Zone"))

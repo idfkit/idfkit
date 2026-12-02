@@ -122,7 +122,7 @@ Four typed readers over SQLite tables that `get_tabular_data` and `get_timeserie
 
 | `ObjectResults` field | Holds |
 |---|---|
-| `facts` | `ResultFact`s: `source` (`"sizing"`/`"tabular"`/`"timeseries_stat"`), `metric` (snake case with units, e.g. `design_size_nominal_capacity_w`), `value`, `units`, `where` (`ComponentSizes#<i>` or `Report/Table/Row/Column`), `multiplier` (zones only) |
+| `facts` | `ResultFact`s: `source` (`"sizing"`/`"tabular"`/`"timeseries_stat"`), `metric` (snake case with units, e.g. `design_size_nominal_capacity_w`), `value`, `units`, `where` (`ComponentSizes#<i>` or `Report/Table/Row/Column`), `multiplier` (per-instance zone facts only, see below) |
 | `messages` | `LinkedMessage`s **deduplicated by kind**: `occurrences` summed, `first_seen` (`"<environment> MM/DD HH:MM"` or `None`), `severity`, `kind`, `text` (first line), `objects` |
 | `available_variables` | Output variable names recorded for it; fetch values with `result.sql.get_timeseries` |
 | `neighbours` | `ObjectNeighbour`s one hop away over HVAC topology and references (max 20), each with its `top_fact` |
@@ -136,7 +136,16 @@ Four typed readers over SQLite tables that `get_tabular_data` and `get_timeserie
 
 ### Zone multipliers
 
-`fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier. **Whether a value already includes it depends on the report.** Geometry rows (`Zone Summary` area and volume) are per zone instance, so apply it before summing. Energy and load tables (`Sensible Heat Gain Summary`, for one) are already multiplied: applying it again overstates the total by the multiplier. When unsure, compare the zone rows with the table's own total row. Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
+`fact.multiplier` is the `Zone` multiplier times its `ZoneList` multiplier, and it is set **only on facts whose value is per zone instance**:
+
+| Fact | `multiplier` | To total over the building |
+|---|---|---|
+| A zone's or space's rows in `InputVerificationandResultsSummary` / `Zone Summary` and `Space Summary` (area, volume, wall and window area) | the multiplier | sum `value * multiplier` |
+| A zone's sizing facts (`ComponentSizes`) | the multiplier | sum `value * multiplier` |
+| Every other tabular fact, of a zone or of anything else | `None` | sum `value` as it is |
+| Facts of objects that are not zones or spaces | `None` | sum `value` as it is |
+
+EnergyPlus has already applied the multiplier in its energy and load tables: on a model with multipliers the zone rows of `SensibleHeatGainSummary` add up to its `Total Facility` row unmultiplied, while the `Zone Summary` areas add up to its `Total` row only once multiplied. So `value * (fact.multiplier or 1)` is right for every fact that has a rule. `None` is not a promise that a table is already multiplied: a few other tables also report per zone instance (the zone tables of `OutdoorAirDetails`, `LEEDsummary` `EAp2-1`), so check any other table against its own total row. Also filter on `where`: the same value can appear in more than one report (Zone Summary and Space Summary both carry area).
 
 ```python
 --8<-- "agent_references/snippets/result-parsing.py:link-multiplier"
@@ -158,7 +167,16 @@ Every link is a `Resolution(key, rule, confidence, via)`. Rules run in order; th
 | `ems_key` | the key of an `EnergyManagementSystem:OutputVariable` | `convention` |
 | `substring` | longest known name inside the key | **always `weak`** |
 
-Treat `weak` links as candidates to confirm, not facts. Nothing is dropped: items no rule answers are in `index.unresolved` as `(source, raw_key)`, and `index.coverage` counts `resolved`/`unresolved` and lists `uncovered` parts (`unlinked_result`, and `hvac_template` — objects expanded from `HVACTemplate:*` aren't in the model, so they link by convention or not at all).
+Treat `weak` links as candidates to confirm, not facts. A key that looks like an object and that no rule answers is in `index.unresolved` as `(source, raw_key)`. `index.coverage` counts `resolved`/`unresolved` and lists the `uncovered` parts:
+
+| `part.kind` | What was left out |
+|---|---|
+| `unlinked_result` | The items in `index.unresolved` |
+| `skipped_table` | Rows of tabular tables that are not keyed by object (end uses, fuels, months: `AnnualBuildingUtilityPerformanceSummary`, most of `LEEDsummary`). `count` is the rows; `examples` are up to 3 `ObjectKey("Table", "<report>/<table>")`. These rows are not linked and not in `unresolved`; read them with `result.sql.get_tabular_data`. Nearly every run has this part, so `coverage.partial` is normally `True` |
+| `no_tabular_data` | The database has no tabular reports (`Output:SQLite` is `Simple`, or no report was requested): no tabular facts at all. `count` is 0 |
+| `hvac_template` | Objects expanded from `HVACTemplate:*` aren't in the model, so they link by convention or not at all |
+
+An object whose name happens to be a report category (`Lighting`, `Electricity`) gets no facts from those tables: a table counts as keyed by object only when its rows, totals aside, are objects its report or table name supports.
 
 ```python
 --8<-- "agent_references/snippets/result-parsing.py:link-coverage"
@@ -293,7 +311,7 @@ Backends: matplotlib (default, requires `idfkit[plot]`) and plotly (requires `id
     # Undercounts every multiplied zone (and double-counts values reported in two tables)
     ```
 
-!!! success "apply `fact.multiplier` to per-instance rows only, and pick one report via `where`"
+!!! success "multiply by `fact.multiplier or 1` (it is set on per-instance rows only), and pick one report via `where`"
 
     ```python
     --8<-- "agent_references/snippets/result-parsing.py:link-multiplier"

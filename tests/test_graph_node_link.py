@@ -437,3 +437,34 @@ def test_networkx_reads_the_export_with_no_keyword_arguments(reference_export: d
     assert isinstance(loaded, networkx.MultiDiGraph)
     assert loaded.number_of_nodes() == len(data["nodes"])
     assert loaded.number_of_edges() == len(data["edges"])
+
+
+def test_a_non_finite_result_value_is_written_as_null(tmp_path: Path) -> None:
+    """An infinite sizing value was written as ``Infinity``, which is not JSON."""
+    import shutil
+    import sqlite3
+
+    from idfkit import load_idf
+    from idfkit.simulation.linking import ResultIndex
+    from idfkit.simulation.result import SimulationResult
+
+    linked = _REPO_ROOT / "tests" / "fixtures" / "simulation" / "linked"
+    shutil.copy(linked / "5ZoneAirCooled.sql", tmp_path / "eplusout.sql")
+    with sqlite3.connect(tmp_path / "eplusout.sql") as conn:
+        conn.execute("UPDATE ComponentSizes SET Value = 9e999 WHERE CompName = 'CENTRAL BOILER'")
+    doc = load_idf(linked / "5ZoneAirCooled.idf")
+    run = SimulationResult(run_dir=tmp_path, success=True, exit_code=0, stdout="", stderr="", runtime_seconds=0.0)
+    index = ResultIndex.build(doc, run, run_revision=doc.revision, run_model_hash="h")
+    boiler = ObjectKey("Boiler:HotWater", "Central Boiler")
+    assert any(fact.value == float("inf") for fact in index.facts(boiler))
+
+    text = write_node_link(ModelGraph(doc, results=index), start=boiler, hops=1)
+
+    def refuse(constant: str) -> None:
+        pytest.fail(f"not JSON: {constant}")
+
+    data = json.loads(text, parse_constant=refuse)
+    facts = [node for node in data["nodes"] if node["kind"] == "result_fact"]
+    assert facts
+    assert [node for node in facts if node["value"] is None]
+    assert all(node["value"] is None or isinstance(node["value"], (int, float, str)) for node in facts)
