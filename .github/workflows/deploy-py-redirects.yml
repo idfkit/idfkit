@@ -49,6 +49,11 @@ concurrency:
 
 env:
   # ------------------------------------------------------------------------------------------
+  # OFF FOR GOOD: py.idfkit.com is served by the retire-hosts CloudFront distribution instead
+  # (redirects/cloudfront/), because a retired host must answer a 301 and GitHub Pages can only
+  # answer 200. Do not set this to redirect-only: the meta-refresh pages it publishes fail
+  # check_surfaces.py in idfkit-developers. Kept for its revert path only; see redirects/README.md.
+  #
   # THE CUTOVER LEVER for py.idfkit.com. This is the whole configuration change (FR-090).
   #
   #   redirect-only  the cutover state: this workflow publishes the redirect build.
@@ -58,7 +63,7 @@ env:
   # redirects/README.md. It is not a restore from a backup of anything in this repository:
   # no source was deleted to get here.
   # ------------------------------------------------------------------------------------------
-  PY_IDFKIT_COM_MODE: redirect-only
+  PY_IDFKIT_COM_MODE: off
 
   RETIRED_HOST: py.idfkit.com
   ARCHIVE_ARTIFACT_NAME: py.idfkit.com-last-full-build
