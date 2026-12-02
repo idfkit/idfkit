@@ -27,6 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `IDFDocument.rename_node(old, new)` renamed a node in every field and `NodeList` entry that names
   it, and refused a new name that is already a node
   ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- Experimental: `idfkit.simulation.ResultIndex` linked a run's sizing rows, variable keys, tabular rows and
+  messages to the model's objects, each link with its rule and a confidence; what no rule answers
+  is listed in `unresolved` ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- Experimental: `classify_message()` and `MESSAGE_KINDS`, in `idfkit.simulation`, named 21 common EnergyPlus
+  message kinds, each with a hint at its likely causes
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+- Experimental: `idfkit.graph.ModelGraph` joined references, node connections and linked results in one
+  walkable view, with a bounded `neighbourhood()` and a node-link JSON export that networkx reads
+  ([#263](https://github.com/idfkit/idfkit/pull/263)).
+
 ### Changed
 
 - `SQLResult` opened its database with `PRAGMA query_only`, so `query()` refused a statement that
