@@ -108,7 +108,13 @@ against every captured address. **After editing the map, rerun the generator and
 1. **Archive both last full builds.** Run `archive-retired-site` in `idfkit` and in
    `idfkit-js`, leaving the defaults. Nothing in this cutover rewrites either `gh-pages`
    branch, so this is insurance rather than the only copy, but it costs nothing.
-2. **Deploy the stack** in `us-east-1`, as a principal holding `cloudfront/iam-policy.json`.
+2. **Pin the hosts to GitHub Pages' addresses.** `cloudfront/swap-dns.sh <zone id> --pin-pages`,
+   then again with `--apply`. While a host is a CNAME to `idfkit.github.io`, a CA checking CAA
+   follows the CNAME and finds GitHub's records, which do not allow Amazon, so ACM's
+   validation fails outright. Pages serves the same sites on its A and AAAA addresses, so
+   nothing changes for readers, and CAA falls back to `idfkit.com`'s records, which allow
+   Amazon.
+3. **Deploy the stack** in `us-east-1`, as a principal holding `cloudfront/iam-policy.json`.
    It creates the certificate, the function and the distribution, and touches no DNS:
 
    ```bash
@@ -117,12 +123,12 @@ against every captured address. **After editing the map, rerun the generator and
      --parameter-overrides HostedZoneId=<idfkit.com zone id>
    ```
 
-3. **Swap DNS.** `cloudfront/swap-dns.sh <zone id>` prints the change; add `--apply` to make
-   it. Each host's CNAME to `idfkit.github.io` is replaced by A and AAAA aliases in one atomic
+4. **Swap DNS.** `cloudfront/swap-dns.sh <zone id>` prints the change; add `--apply` to make
+   it. Each host's records are replaced by A and AAAA aliases to the distribution in one atomic
    batch.
-4. **Check.** `scripts/check_redirects.py --live`, and the `surfaces` workflow in
+5. **Check.** `scripts/check_redirects.py --live`, and the `surfaces` workflow in
    `idfkit-developers`, which must show both hosts green.
-5. **Remove the custom domains from GitHub Pages** in `idfkit` and `idfkit-js`, once step 4
+6. **Remove the custom domains from GitHub Pages** in `idfkit` and `idfkit-js`, once step 5
    passes and not before. Until DNS has moved, removing them makes the hosts serve GitHub 404s.
 
 ## Reversibility
@@ -148,7 +154,8 @@ redirects/cloudfront/swap-dns.sh <zone id> --revert           # show
 redirects/cloudfront/swap-dns.sh <zone id> --revert --apply   # restore the CNAMEs
 ```
 
-That points both hosts back at `idfkit.github.io`. If step 5 has run, add each custom domain
+That points both hosts back at `idfkit.github.io` (`--pin-pages --apply` points them at its
+addresses instead, which serves the same sites). If step 5 has run, add each custom domain
 back in its repository's Pages settings first, or the old sites answer GitHub 404s. The stack can
 stay deployed; it costs nothing without traffic.
 
