@@ -3288,6 +3288,8 @@ def _generate_document_module() -> str:
     lines.append("from .writers import FieldComments")
     lines.append("")
     lines.append("Strict = TypeVar('Strict', bound=bool, default=bool, covariant=True)")
+    # What add(obj) returns: the object it was given, typed as it was (a Zone stays a Zone).
+    lines.append("_AddedT = TypeVar('_AddedT', bound=IDFObject)")
     lines.append("")
     lines.append("_PYTHON_TO_IDF: dict[str, str]")
     lines.append("_IDF_TO_PYTHON: dict[str, str]")
@@ -3357,14 +3359,21 @@ def _generate_document_module() -> str:
     lines.append("")
 
     # Object manipulation
+    # Two forms: an object you hold, returned as its own type, and a new one from a type and fields.
+    # addidfobject and removeidfobject are not declared here: EppyDocumentMixin provides them.
+    emit(
+        "def add(self, obj: _AddedT, /, *, validate: bool = ...) -> _AddedT",
+        "IDFDocument.add",
+        decorators=("@overload",),
+    )
     emit(
         "def add(self, obj_type: str, name: str = ..., fields: dict[str, Any] | None = ..., "
         "*, validate: bool = ..., **kwargs: Any) -> IDFObject",
         "IDFDocument.add",
+        decorators=("@overload",),
     )
-    emit("def addidfobject(self, obj: IDFObject) -> IDFObject", "IDFDocument.addidfobject")
     emit("def _adopt(self, obj: IDFObject) -> IDFObject", "IDFDocument._adopt")
-    emit("def removeidfobject(self, obj: IDFObject) -> None", "IDFDocument.removeidfobject")
+    emit("def remove(self, obj: IDFObject) -> None", "IDFDocument.remove")
     emit("def rename(self, obj_type: str, old_name: str, new_name: str) -> None", "IDFDocument.rename")
     emit(
         "def notify_name_change(self, obj: IDFObject, old_name: str, new_name: str) -> None",

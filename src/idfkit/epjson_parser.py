@@ -285,7 +285,7 @@ class EpJSONParser:
         converted file need not be.
         """
         # Values are normalized below while each object is built, so objects are filed as they are.
-        addidfobject = doc._adopt  # pyright: ignore[reportPrivateUsage]
+        adopt = doc._adopt  # pyright: ignore[reportPrivateUsage]
         unknown_fields: list[ParseDiagnostic] = []
 
         for obj_type, objects in data.items():
@@ -351,7 +351,7 @@ class EpJSONParser:
                     aliases=pc.field_aliases if pc else None,
                 )
 
-                addidfobject(obj)
+                adopt(obj)
 
         _raise_unknown_fields(unknown_fields)
 

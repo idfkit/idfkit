@@ -1218,7 +1218,7 @@ def set_wwr(  # noqa: C901
         if referrers:
             fen_referrers[fen.name.upper()] = (bsn_upper, referrers)
     for fen in existing_fen:
-        doc.removeidfobject(fen)
+        doc.remove(fen)
 
     # Create new windows
     new_windows: list[IDFObject] = []

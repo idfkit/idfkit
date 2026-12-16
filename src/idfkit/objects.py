@@ -48,7 +48,7 @@ def _folded_required_reads(group: bool) -> dict[str, tuple[str, ...]]:
 def _required_reads(obj_type: str, *, group: bool) -> tuple[str, ...] | None:
     """The names *obj_type* reads as required, matching the type name case-insensitively.
 
-    An object added with ``addidfobject`` keeps its type as spelled (``material``); it is filed and
+    An object added with ``doc.add(obj)`` keeps its type as spelled (``material``); it is filed and
     normalized case-insensitively, so its required reads are found the same way.
     """
     table = GROUP_READ_REQUIRED if group else READ_REQUIRED
@@ -877,7 +877,7 @@ class IDFObject(EppyObjectMixin):
     def _is_own_field(self, python_key: str) -> bool:
         """Whether *python_key* is a fixed field of this object's release.
 
-        An object built by hand and added with ``addidfobject`` has no field order of its own; its
+        An object built by hand and added with ``doc.add(obj)`` has no field order of its own; its
         document's schema says which fields its type has.
         """
         field_order = self._field_order
@@ -1805,7 +1805,7 @@ class IDFCollection(Generic[_T_co]):
         """Append an existing object to the end of this collection, indexed by name, and nowhere else.
 
         The document's own filing step, after it has built, validated and indexed the object
-        (``IDFDocument.add``, ``addidfobject``). It does not validate, link the object to a
+        (``IDFDocument.add``, for a new object or an existing one). It does not validate, link the object to a
         document, index its references, or check that the object is of this collection's type,
         and an object filed in the empty collection read for an absent type is not in the
         document; hence private. It is what the deprecated ``add(obj)`` does.
@@ -1895,7 +1895,7 @@ class IDFCollection(Generic[_T_co]):
             validating it or linking it to the document. That form still runs, with a
             ``DeprecationWarning`` (and a ``TypeError`` for fields passed beside the object, which it
             would drop), and will be removed; file an existing object with
-            ``IDFDocument.addidfobject``, which puts it in the document. Type checkers accept only the
+            ``doc.add(obj)``, which validates it and puts it in the document. Type checkers accept only the
             form above.
 
             A type with no objects yet is read as an empty collection that is not stored in the
@@ -1977,7 +1977,7 @@ class IDFCollection(Generic[_T_co]):
         """The deprecated ``add(obj)``: file an existing object as ``add`` used to, with a warning."""
         warnings.warn(
             "IDFCollection.add(obj) is deprecated: it files the object in the collection without validating "
-            "it or adding it to the document. Use doc.addidfobject(obj) to add an existing object, or "
+            "it or adding it to the document. Use doc.add(obj) to add an existing object, or "
             "collection.add(name, **fields) to create one.",
             DeprecationWarning,
             stacklevel=4,  # _append_deprecated <- _add <- add <- the caller
@@ -1997,7 +1997,7 @@ class IDFCollection(Generic[_T_co]):
     def remove(self, obj: IDFObject) -> None:
         """Remove an object from the collection and from the document that holds it.
 
-        In a document this is [removeidfobject][idfkit.document.IDFDocument.removeidfobject]:
+        In a document this is [remove][idfkit.document.IDFDocument.remove]:
         the object also leaves the reference graph, so ``get_referencing()`` no longer reports
         it and renaming an object it pointed at no longer edits it. An object not in the
         collection is ignored.
@@ -2173,7 +2173,7 @@ class IDFCollection(Generic[_T_co]):
             if other_type == obj_type and owned:
                 found.append(obj)
             elif other_type.upper() == type_upper and self._holds(obj):
-                # Also an object added under another spelling (addidfobject keeps it as given).
+                # Also an object added under another spelling (add(obj) keeps it as given).
                 found.append(obj)
         return cast("list[_T_co]", found)
 

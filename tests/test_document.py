@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -175,6 +176,91 @@ class TestIDFDocumentObjectManipulation:
         with pytest.warns(UnknownObjectTypeWarning):
             obj = simple_doc.getobject("Nonexistent", "X")
         assert obj is None
+
+
+class TestAddExistingObject:
+    """``doc.add(obj)`` and ``doc.remove(obj)``, the native forms of eppy's addidfobject/removeidfobject."""
+
+    def test_add_returns_the_object_and_files_it(self, empty_doc: IDFDocument) -> None:
+        obj = IDFObject(obj_type="Zone", name="External")
+        assert empty_doc.add(obj) is obj
+        assert empty_doc.getobject("Zone", "External") is obj
+
+    def test_add_links_and_indexes_references(self, empty_doc: IDFDocument) -> None:
+        empty_doc.add("Zone", "Core")
+        source = new_document(version=empty_doc.version)
+        source.add("Zone", "Core")
+        people = source.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Core", validate=False)
+        twin = people.copy()
+        empty_doc.add(twin, validate=False)
+        assert twin in empty_doc.get_referencing("Core")
+        empty_doc.rename("Zone", "Core", "Core2")
+        assert twin.zone_or_zonelist_or_space_or_spacelist_name == "Core2"
+
+    def test_add_validates_by_default(self, empty_doc: IDFDocument) -> None:
+        material = empty_doc.add(
+            "Material", "M", roughness="Rough", thickness=0.1, conductivity=1.0, density=1.0, specific_heat=900.0
+        )
+        bad = material.copy()
+        bad.name = "Bad"
+        bad.thickness = -1.0
+        with pytest.raises(ValidationFailedError):
+            empty_doc.add(bad)
+        assert empty_doc.getobject("Material", "Bad") is None
+
+    def test_add_validate_false_skips_validation(self, empty_doc: IDFDocument) -> None:
+        bad = IDFObject(obj_type="Material", name="Bad", data={"thickness": -1.0})
+        assert empty_doc.add(bad, validate=False) is bad
+        assert empty_doc.getobject("Material", "Bad") is bad
+
+    def test_add_refuses_a_duplicate_name(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add("Zone", "Z")
+        with pytest.raises(DuplicateObjectError):
+            empty_doc.add(zone.copy())
+
+    @pytest.mark.parametrize(
+        ("args", "kwargs"),
+        [(("Other",), {}), ((), {"x_origin": 1.0}), ((None, {"x_origin": 1.0}), {})],
+    )
+    def test_add_refuses_a_name_or_fields_beside_an_object(
+        self, empty_doc: IDFDocument, args: tuple[object, ...], kwargs: dict[str, object]
+    ) -> None:
+        obj = IDFObject(obj_type="Zone", name="Z")
+        add = cast("Callable[..., object]", empty_doc.add)
+        with pytest.raises(TypeError, match="takes the object alone"):
+            add(obj, *args, **kwargs)
+        assert len(empty_doc["Zone"]) == 0
+
+    def test_add_normalizes_choices(self, empty_doc: IDFDocument) -> None:
+        source = new_document(version=empty_doc.version, normalize_choices=False)
+        material = source.add(
+            "Material", "M", roughness="ROUGH", thickness=0.1, conductivity=1.0, density=1.0, specific_heat=900.0
+        )
+        twin = material.copy()
+        empty_doc.add(twin)
+        assert twin.roughness == "Rough"
+
+    def test_add_version_object_updates_document_version(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        for version in list(doc["Version"]):
+            doc.remove(version)
+        doc.add(IDFObject(obj_type="Version", name="", data={"version_identifier": "23.2"}), validate=False)
+        assert doc.version == (23, 2, 0)
+
+    def test_remove(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add("Zone", "Core")
+        people = empty_doc.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Core", validate=False)
+        empty_doc.remove(people)
+        assert len(empty_doc["People"]) == 0
+        assert empty_doc.get_referencing("Core") == set()
+        empty_doc.remove(zone)
+        assert len(empty_doc["Zone"]) == 0
+
+    def test_eppy_aliases_still_work_unvalidated(self, empty_doc: IDFDocument) -> None:
+        bad = IDFObject(obj_type="Material", name="Bad", data={"thickness": -1.0})
+        assert empty_doc.addidfobject(bad) is bad
+        empty_doc.removeidfobject(bad)
+        assert len(empty_doc["Material"]) == 0
 
 
 class TestIDFDocumentSingletons:

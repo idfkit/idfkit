@@ -710,7 +710,7 @@ class IDFParser:
         canonical_cache: dict[str, str] = {}
         encoding = self._encoding
         # Values are normalized while the fields are read, so objects are filed as they are.
-        addidfobject = doc._adopt  # pyright: ignore[reportPrivateUsage]
+        adopt = doc._adopt  # pyright: ignore[reportPrivateUsage]
         skipped_types: set[str] = set()
 
         # Every match ends at a `;`, so nothing past the last one can match. Bounding the scan there
@@ -743,7 +743,7 @@ class IDFParser:
 
                 obj = self._parse_object_cached(match, pc, encoding, obj_type_override=decoded_obj_type, schema=schema)
                 if obj:
-                    addidfobject(obj)
+                    adopt(obj)
             except IDFParseError:
                 raise
             except Exception as exc:
