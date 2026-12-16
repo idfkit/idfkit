@@ -1895,7 +1895,7 @@ class IDFCollection(Generic[_T_co]):
             validating it or linking it to the document. That form still runs, with a
             ``DeprecationWarning`` (and a ``TypeError`` for fields passed beside the object, which it
             would drop), and will be removed; file an existing object with
-            ``doc.add(obj)``, which validates it and puts it in the document. Type checkers accept only the
+            ``doc.add_object(obj)``, which validates it and puts it in the document. Type checkers accept only the
             form above.
 
             A type with no objects yet is read as an empty collection that is not stored in the
@@ -1977,7 +1977,7 @@ class IDFCollection(Generic[_T_co]):
         """The deprecated ``add(obj)``: file an existing object as ``add`` used to, with a warning."""
         warnings.warn(
             "IDFCollection.add(obj) is deprecated: it files the object in the collection without validating "
-            "it or adding it to the document. Use doc.add(obj) to add an existing object, or "
+            "it or adding it to the document. Use doc.add_object(obj) to add an existing object, or "
             "collection.add(name, **fields) to create one.",
             DeprecationWarning,
             stacklevel=4,  # _append_deprecated <- _add <- add <- the caller

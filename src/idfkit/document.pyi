@@ -296,103 +296,6 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
             True
         """
 
-    @overload
-    def add(self, obj: _AddedT, /, *, validate: bool = ...) -> _AddedT:
-        """Add an object to the document: a new one built from a type and fields, or one you already hold.
-
-        ``add(obj)`` files an object you already hold, such as a copy (``obj.copy()``, also of
-        an object from another document) or one built by hand, and returns it. It takes no name
-        or fields: set them on the object first. It is checked as a new object is: the checks
-        listed under Raises apply in either mode, and the values are validated unless
-        ``validate=False``. An object that fails is not added. A type spelled in another case is
-        stored in its schema spelling. This replaces eppy's ``addidfobject``, which still works
-        and checks nothing.
-
-        Args:
-            obj_type: Object type (e.g., "Zone"), or an existing object to add
-            name: The object's name. Must be empty ("" or omitted) for types without
-                a Name field, such as Output:Meter, Output:SQLite, Timestep or
-                SimulationControl; their first field is a normal field, passed by its
-                schema name (key_name=..., option_type=...).
-            fields: Field values as a dict, useful when field names are
-                computed dynamically. Equivalent to passing the same keys
-                as ``**kwargs``; merged before ``kwargs`` so explicit
-                kwargs win on conflict.
-            validate: If True (default), validate the object against schema before adding.
-                Raises ValidationFailedError if validation fails. Set to False for
-                bulk operations where performance matters: values, required fields
-                and ranges are then not checked. A key the schema does not name
-                raises InvalidFieldError in either mode, whatever its value.
-            **kwargs: Additional field values
-
-        Returns:
-            The created IDFObject, or the object passed in
-
-        Raises:
-            UnknownObjectTypeError: If the object type is not recognised by
-                the schema; the message names the closest type, if one is close
-            DuplicateObjectError: If a singleton object type (marked with
-                schema ``maxProperties == 1``) already exists in the document
-            ValidationFailedError: If validation fails (missing required fields,
-                invalid values)
-            InvalidFieldError: If a key is not a field of the object type, naming
-                every such key and the closest field to each (the name goes in
-                ``name``, not in ``fields``); or if ``name`` is not empty and
-                the type has no Name field (the message names the field to use
-                instead, e.g. ``key_name`` for Output:Meter)
-            TypeError: If the extensible wrapper value is not a list of groups,
-                or a group has a key the group does not name (in either mode,
-                as ``IDFObject.update`` refuses it); or if a name or fields are
-                passed beside an existing object
-            DuplicateObjectError: Also if an object of the type already has the
-                name of an existing object being added, or this document already
-                holds that object
-            ValueError: If an existing object being added belongs to another
-                document (add a copy of it), or carries the fields of another
-                EnergyPlus release (migrate its document first)
-
-        Examples:
-            >>> from idfkit import new_document
-            >>> model = new_document()
-
-            Create a thermal zone for a south-facing perimeter office:
-
-            >>> zone = model.add("Zone", "Perimeter_ZN_South",
-            ...     x_origin=0.0, y_origin=0.0, z_origin=0.0)
-            >>> zone.name
-            'Perimeter_ZN_South'
-
-            Define a concrete wall material (200 mm, k=1.4 W/m-K):
-
-            >>> concrete = model.add("Material", "Concrete_200mm",
-            ...     roughness="MediumRough", thickness=0.2,
-            ...     conductivity=1.4, density=2240.0, specific_heat=900.0)
-            >>> concrete.conductivity
-            1.4
-
-            Build a construction and assign it to a surface:
-
-            >>> wall = model.add("Construction", "Ext_Wall",
-            ...     outside_layer="Concrete_200mm", validate=False)
-
-            Disable validation for bulk loading (e.g., importing from
-            another tool):
-
-            >>> for i in range(3):
-            ...     _ = model.add("Zone", f"Floor{i+1}_Core", validate=False)
-            >>> len(model["Zone"])
-            4
-
-            Add an object you already hold, here a copy under a new name:
-
-            >>> twin = zone.copy()
-            >>> twin.name = "Perimeter_ZN_North"
-            >>> model.add(twin) is twin
-            True
-            >>> len(model["Zone"])
-            5
-        """
-    @overload
     def add(
         self,
         obj_type: str,
@@ -402,18 +305,13 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
         validate: bool = ...,
         **kwargs: Any,
     ) -> IDFObject:
-        """Add an object to the document: a new one built from a type and fields, or one you already hold.
+        """Add a new object to the document.
 
-        ``add(obj)`` files an object you already hold, such as a copy (``obj.copy()``, also of
-        an object from another document) or one built by hand, and returns it. It takes no name
-        or fields: set them on the object first. It is checked as a new object is: the checks
-        listed under Raises apply in either mode, and the values are validated unless
-        ``validate=False``. An object that fails is not added. A type spelled in another case is
-        stored in its schema spelling. This replaces eppy's ``addidfobject``, which still works
-        and checks nothing.
+        To add an object you already hold, such as a copy, use
+        [add_object][idfkit.document.IDFDocument.add_object].
 
         Args:
-            obj_type: Object type (e.g., "Zone"), or an existing object to add
+            obj_type: Object type (e.g., "Zone")
             name: The object's name. Must be empty ("" or omitted) for types without
                 a Name field, such as Output:Meter, Output:SQLite, Timestep or
                 SimulationControl; their first field is a normal field, passed by its
@@ -430,7 +328,7 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
             **kwargs: Additional field values
 
         Returns:
-            The created IDFObject, or the object passed in
+            The created IDFObject
 
         Raises:
             UnknownObjectTypeError: If the object type is not recognised by
@@ -446,14 +344,8 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
                 instead, e.g. ``key_name`` for Output:Meter)
             TypeError: If the extensible wrapper value is not a list of groups,
                 or a group has a key the group does not name (in either mode,
-                as ``IDFObject.update`` refuses it); or if a name or fields are
-                passed beside an existing object
-            DuplicateObjectError: Also if an object of the type already has the
-                name of an existing object being added, or this document already
-                holds that object
-            ValueError: If an existing object being added belongs to another
-                document (add a copy of it), or carries the fields of another
-                EnergyPlus release (migrate its document first)
+                as ``IDFObject.update`` refuses it); or if ``obj_type`` is an
+                object, which [add_object][idfkit.document.IDFDocument.add_object] adds
 
         Examples:
             >>> from idfkit import new_document
@@ -486,15 +378,45 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
             ...     _ = model.add("Zone", f"Floor{i+1}_Core", validate=False)
             >>> len(model["Zone"])
             4
+        """
+    def add_object(self, obj: _AddedT, *, validate: bool = ...) -> _AddedT:
+        """Add an object you already hold, such as a copy, and return it.
 
-            Add an object you already hold, here a copy under a new name:
+        The object is checked as [add][idfkit.document.IDFDocument.add] checks a new one: the
+        checks listed under Raises apply in either mode, and its values are validated unless
+        ``validate=False``. An object that fails, or whose name is taken, is not added. Once added
+        it is linked to the document and its references are indexed. Set its name and fields
+        before adding it. A type spelled in another case is stored in its schema spelling. This
+        replaces eppy's ``addidfobject``, which still works and checks nothing.
 
+        Args:
+            obj: The object to add: a copy (``obj.copy()``, also of an object from another
+                document of the same release) or one built by hand.
+            validate: If True (default), validate its values before adding it.
+
+        Returns:
+            The object passed in, typed as it was: ``add_object(zone)`` is a ``Zone``.
+
+        Raises:
+            UnknownObjectTypeError: If its type is not recognised by the schema.
+            InvalidFieldError: If it has a key its type does not name, or a name though its
+                type has no Name field.
+            DuplicateObjectError: If its type is a singleton that already has an object, an
+                object of its type already has its name, or this document already holds it.
+            ValidationFailedError: If validation fails (missing required fields, invalid values).
+            ValueError: If it belongs to another document (add a copy of it), or carries the
+                fields of another EnergyPlus release (migrate its document first).
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> zone = model.add("Zone", "Perimeter_ZN_South")
             >>> twin = zone.copy()
             >>> twin.name = "Perimeter_ZN_North"
-            >>> model.add(twin) is twin
+            >>> model.add_object(twin) is twin
             True
-            >>> len(model["Zone"])
-            5
+            >>> [z.name for z in model["Zone"]]
+            ['Perimeter_ZN_South', 'Perimeter_ZN_North']
         """
     def _adopt(self, obj: IDFObject) -> IDFObject:
         """File *obj* as [_attach][idfkit.document.IDFDocument._attach] does, with its values taken as they are.

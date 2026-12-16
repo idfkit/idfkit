@@ -381,7 +381,7 @@ class TestAdoption:
         doc = new_document(_V)
         obj = IDFObject("Material", "M", data={"roughness": "ROUGH", "thickness": 0.1})
         if adder == "add":
-            doc.add(obj, validate=False)
+            doc.add_object(obj, validate=False)
         else:
             doc.addidfobject(obj)
         assert doc["Material"]["M"].roughness == "Rough"

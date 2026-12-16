@@ -36,10 +36,10 @@ REMOVERS: list[Remover] = ["remove", "removeidfobject"]
 def add_as(
     doc: IDFDocument, form: AddForm, obj_type: str, name: str = "", *, validate: bool = True, **fields: Any
 ) -> IDFObject:
-    """Add an object as *form* says: ``doc.add(obj_type, name, **fields)`` or ``doc.add(IDFObject(...))``."""
+    """Add an object as *form* says: ``doc.add(obj_type, name, **fields)`` or ``doc.add_object(IDFObject(...))``."""
     if form == "fields":
         return doc.add(obj_type, name, validate=validate, **fields)
-    return doc.add(IDFObject(obj_type=obj_type, name=name, data=fields), validate=validate)
+    return doc.add_object(IDFObject(obj_type=obj_type, name=name, data=fields), validate=validate)
 
 
 def remove_as(doc: IDFDocument, remover: Remover, obj: IDFObject) -> None:
@@ -153,10 +153,10 @@ class TestIDFDocumentObjectManipulation:
         obj = empty_doc.newidfobject("Zone", Name="TestZone", x_origin=5.0)
         assert obj.name == "TestZone"
 
-    @pytest.mark.parametrize("adder", ["add", "addidfobject"])
+    @pytest.mark.parametrize("adder", ["add_object", "addidfobject"])
     def test_add_an_existing_object(self, empty_doc: IDFDocument, adder: str) -> None:
         obj = IDFObject(obj_type="Zone", name="External")
-        result = empty_doc.add(obj) if adder == "add" else empty_doc.addidfobject(obj)
+        result = empty_doc.add_object(obj) if adder == "add_object" else empty_doc.addidfobject(obj)
         assert result is obj
         assert empty_doc.getobject("Zone", "External") is obj
 
@@ -189,7 +189,7 @@ class TestIDFDocumentObjectManipulation:
         assert copied.x_origin == 5.0
         assert len(empty_doc["Zone"]) == 2
 
-    @pytest.mark.parametrize("adder", ["copyidfobject", "add"])
+    @pytest.mark.parametrize("adder", ["copyidfobject", "add_object"])
     def test_adding_a_copy_without_a_new_name(self, empty_doc: IDFDocument, adder: str) -> None:
         obj = empty_doc.add("Zone", "Original")
         # Without a new name, it should raise DuplicateObjectError
@@ -197,7 +197,7 @@ class TestIDFDocumentObjectManipulation:
             if adder == "copyidfobject":
                 empty_doc.copyidfobject(obj)
             else:
-                empty_doc.add(obj.copy())
+                empty_doc.add_object(obj.copy())
         assert len(empty_doc["Zone"]) == 1
 
     def test_getobject(self, simple_doc: IDFDocument) -> None:
@@ -216,74 +216,70 @@ class TestIDFDocumentObjectManipulation:
 
 
 class TestAddExistingObject:
-    """``doc.add(obj)`` and ``doc.remove(obj)``, the native forms of eppy's addidfobject/removeidfobject."""
+    """``doc.add_object(obj)`` and ``doc.remove(obj)``, the native forms of eppy's addidfobject/removeidfobject."""
 
-    def test_add_links_and_indexes_references(self, empty_doc: IDFDocument) -> None:
+    def test_add_object_links_and_indexes_references(self, empty_doc: IDFDocument) -> None:
         empty_doc.add("Zone", "Core")
         source = new_document(version=empty_doc.version)
         source.add("Zone", "Core")
         people = source.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Core", validate=False)
         twin = people.copy()
-        empty_doc.add(twin, validate=False)
+        empty_doc.add_object(twin, validate=False)
         assert twin in empty_doc.get_referencing("Core")
         empty_doc.rename("Zone", "Core", "Core2")
         assert twin.zone_or_zonelist_or_space_or_spacelist_name == "Core2"
 
-    @pytest.mark.parametrize(
-        ("args", "kwargs"),
-        [(("Other",), {}), ((), {"x_origin": 1.0}), ((None, {"x_origin": 1.0}), {})],
-    )
-    def test_add_refuses_a_name_or_fields_beside_an_object(
-        self, empty_doc: IDFDocument, args: tuple[object, ...], kwargs: dict[str, object]
-    ) -> None:
-        obj = IDFObject(obj_type="Zone", name="Z")
+    def test_add_refuses_an_object(self, empty_doc: IDFDocument) -> None:
+        """``add()`` takes a type name; an object passed by an untyped caller is pointed to ``add_object``."""
         add = cast("Callable[..., object]", empty_doc.add)
-        with pytest.raises(TypeError, match="takes the object alone"):
-            add(obj, *args, **kwargs)
+        with pytest.raises(TypeError, match=r"add_object\(obj\)"):
+            add(IDFObject(obj_type="Zone", name="Z"))
         assert len(empty_doc["Zone"]) == 0
 
-    def test_add_version_object_updates_document_version(self) -> None:
+    def test_add_object_version_object_updates_document_version(self) -> None:
         doc = new_document(version=(24, 1, 0))
         for version in list(doc["Version"]):
             doc.remove(version)
-        doc.add(IDFObject(obj_type="Version", name="", data={"version_identifier": "23.2"}), validate=False)
+        doc.add_object(IDFObject(obj_type="Version", name="", data={"version_identifier": "23.2"}), validate=False)
         assert doc.version == (23, 2, 0)
 
-    def test_add_refuses_an_object_this_document_holds(self, empty_doc: IDFDocument) -> None:
+    def test_add_object_refuses_an_object_this_document_holds(self, empty_doc: IDFDocument) -> None:
         meter = empty_doc.add("Output:Meter", key_name="Electricity:Facility")
         with pytest.raises(DuplicateObjectError):
-            empty_doc.add(meter)
+            empty_doc.add_object(meter)
         assert len(empty_doc["Output:Meter"]) == 1
 
-    def test_add_refuses_an_object_another_document_holds(self, empty_doc: IDFDocument) -> None:
+    def test_add_object_refuses_an_object_another_document_holds(self, empty_doc: IDFDocument) -> None:
         other = new_document(version=empty_doc.version)
         zone = other.add("Zone", "Shared")
         with pytest.raises(ValueError, match="another document"):
-            empty_doc.add(zone)
+            empty_doc.add_object(zone)
         assert len(empty_doc["Zone"]) == 0
         assert other.getobject("Zone", "Shared") is zone
         twin = zone.copy()
         twin.name = "Twin"
-        assert empty_doc.add(twin) is twin
+        assert empty_doc.add_object(twin) is twin
         other.remove(zone)
-        assert empty_doc.add(zone) is zone
+        assert empty_doc.add_object(zone) is zone
 
-    def test_add_accepts_an_object_linked_to_a_document_that_does_not_hold_it(self, empty_doc: IDFDocument) -> None:
+    def test_add_object_accepts_an_object_linked_to_a_document_that_does_not_hold_it(
+        self, empty_doc: IDFDocument
+    ) -> None:
         other = new_document(version=empty_doc.version)
         other.add("Zone", "Elsewhere")
         # Linked to `other` but in none of its collections: of a type it has, and of one it has not.
         zone = IDFObject(obj_type="Zone", name="Z", document=other)
         material = IDFObject(obj_type="Material:NoMass", name="M", document=other)
-        assert empty_doc.add(zone) is zone
-        assert empty_doc.add(material, validate=False) is material
+        assert empty_doc.add_object(zone) is zone
+        assert empty_doc.add_object(material, validate=False) is material
         assert other.getobject("Zone", "Z") is None
 
-    def test_add_stores_the_schema_spelling_of_a_mis_cased_type(self, empty_doc: IDFDocument) -> None:
-        zone = empty_doc.add(IDFObject(obj_type="zone", name="Lower"))
+    def test_add_object_stores_the_schema_spelling_of_a_mis_cased_type(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add_object(IDFObject(obj_type="zone", name="Lower"))
         assert zone.obj_type == "Zone"
         assert empty_doc.getobject("Zone", "Lower") is zone
 
-    def test_add_refuses_a_copy_from_another_release(self) -> None:
+    def test_add_object_refuses_a_copy_from_another_release(self) -> None:
         old = new_document(version=(9, 4, 0))
         target = new_document(version=(24, 1, 0))
         old.add("Zone", "Z")
@@ -298,10 +294,10 @@ class TestAddExistingObject:
             validate=False,
         )
         with pytest.raises(ValueError, match="another EnergyPlus release"):
-            target.add(surface.copy(), validate=False)
+            target.add_object(surface.copy(), validate=False)
         assert len(target["BuildingSurface:Detailed"]) == 0
 
-    def test_add_accepts_a_copy_from_a_loaded_document_of_the_same_release(self, tmp_path: Path) -> None:
+    def test_add_object_accepts_a_copy_from_a_loaded_document_of_the_same_release(self, tmp_path: Path) -> None:
         source = new_document(version=(24, 1, 0))
         source.add("Zone", "A")
         source.add("Output:Meter", key_name="Electricity:Facility")
@@ -311,7 +307,7 @@ class TestAddExistingObject:
         target = new_document(version=(24, 1, 0))
         for obj_type in ("Zone", "Output:Meter"):
             twin = loaded[obj_type][0].copy()
-            assert target.add(twin) is twin
+            assert target.add_object(twin) is twin
 
     def test_remove_unlinks_the_object(self, empty_doc: IDFDocument) -> None:
         zone = empty_doc.add("Zone", "Core")
