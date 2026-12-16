@@ -1156,7 +1156,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             obj_type = obj.obj_type
             resolved_obj_type = self._resolve_schema_obj_type(obj_type)
             obj_schema = self._schema.get_object_schema(resolved_obj_type)
-            if obj_schema is None:
+            pc = self._schema.get_parsing_cache(resolved_obj_type)
+            if obj_schema is None or pc is None:
                 raise UnknownObjectTypeError(
                     obj_type, version=self.version, suggestion=closest_name(obj_type, self._schema.object_types)
                 )
@@ -1164,9 +1165,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             refuse_name_for_nameless_type(resolved_obj_type, obj.name, obj_schema)
             if obj_schema.get("maxProperties") == 1:
                 self._reject_second_singleton(resolved_obj_type)
-            pc = self._schema.get_parsing_cache(resolved_obj_type)
-            if pc is not None:
-                self._refuse_fields_of_existing(obj, resolved_obj_type, pc)
+            self._refuse_fields_of_existing(obj, resolved_obj_type, pc)
             if resolved_obj_type != obj_type:
                 # Canonical before validation, which looks the type up by its exact spelling.
                 object.__setattr__(obj, "_type", resolved_obj_type)

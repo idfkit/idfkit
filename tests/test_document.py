@@ -382,6 +382,21 @@ class TestAddExistingObject:
         zone.name = "Detached"
         assert people.zone_or_zonelist_or_space_or_spacelist_name == "Core"
 
+    def test_add_without_a_schema_files_the_object(self) -> None:
+        doc = IDFDocument(version=(24, 1, 0))  # no schema
+        zone = IDFObject(obj_type="Zone", name="Z")
+        assert doc.add(zone) is zone
+        assert doc.getobject("Zone", "Z") is zone
+
+    def test_remove_keeps_the_link_of_an_object_linked_elsewhere(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add("Zone", "Z")
+        other = new_document(version=empty_doc.version)
+        other.addidfobject(zone)  # eppy's unchecked path files it in both and links it to `other`
+        empty_doc.remove(zone)
+        assert empty_doc.getobject("Zone", "Z") is None
+        zone.name = "Renamed"
+        assert other.getobject("Zone", "Renamed") is zone
+
     def test_eppy_aliases_still_work_unvalidated(self, empty_doc: IDFDocument) -> None:
         bad = IDFObject(obj_type="Material", name="Bad", data={"thickness": -1.0})
         assert empty_doc.addidfobject(bad) is bad
