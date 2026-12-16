@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `doc.add(obj)` added an object you already hold and returned it as its own type, validated unless
+  `validate=False`, and `doc.remove(obj)` deleted one. They replace eppy's `addidfobject` and
+  `removeidfobject` in new code; both still work, and `addidfobject` still does not validate
+  ([8bc2e41](https://github.com/idfkit/idfkit/commit/8bc2e41)).
+
 ## [1.3.0] - 2026-11-22
 
 ### Added
