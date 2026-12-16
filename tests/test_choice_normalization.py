@@ -376,10 +376,14 @@ class TestAssignment:
 class TestAdoption:
     """``addidfobject`` and ``copyidfobject`` file an object built elsewhere, as ``add()`` would."""
 
-    def test_addidfobject_normalizes(self) -> None:
+    @pytest.mark.parametrize("adder", ["add", "addidfobject"])
+    def test_adding_an_object_normalizes(self, adder: str) -> None:
         doc = new_document(_V)
         obj = IDFObject("Material", "M", data={"roughness": "ROUGH", "thickness": 0.1})
-        doc.addidfobject(obj)
+        if adder == "add":
+            doc.add(obj, validate=False)
+        else:
+            doc.addidfobject(obj)
         assert doc["Material"]["M"].roughness == "Rough"
 
     def test_copy_from_opt_out_document(self, odd_case_idf: Path) -> None:
