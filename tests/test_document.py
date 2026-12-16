@@ -12,10 +12,16 @@ from typing import cast
 
 import pytest
 
-from idfkit import IDFDocument, load_idf, new_document, write_idf
+from idfkit import IDFDocument, load_idf, new_document, save_idf, write_idf
 from idfkit.cst import DocumentCST
 from idfkit.document import AnyIDFDocument
-from idfkit.exceptions import DuplicateObjectError, InvalidFieldError, UnknownObjectTypeWarning, ValidationFailedError
+from idfkit.exceptions import (
+    DuplicateObjectError,
+    InvalidFieldError,
+    UnknownObjectTypeError,
+    UnknownObjectTypeWarning,
+    ValidationFailedError,
+)
 from idfkit.objects import IDFCollection, IDFObject
 from idfkit.versions import LATEST_VERSION
 
@@ -255,6 +261,116 @@ class TestAddExistingObject:
         assert empty_doc.get_referencing("Core") == set()
         empty_doc.remove(zone)
         assert len(empty_doc["Zone"]) == 0
+
+    def test_add_refuses_a_second_singleton(self, empty_doc: IDFDocument) -> None:
+        building = empty_doc.add("Building", "B1")
+        twin = building.copy()
+        twin.name = "B2"
+        with pytest.raises(DuplicateObjectError):
+            empty_doc.add(twin)
+        with pytest.raises(DuplicateObjectError):
+            empty_doc.add(twin, validate=False)
+        assert len(empty_doc["Building"]) == 1
+
+    def test_add_refuses_an_object_this_document_holds(self, empty_doc: IDFDocument) -> None:
+        meter = empty_doc.add("Output:Meter", key_name="Electricity:Facility")
+        with pytest.raises(DuplicateObjectError):
+            empty_doc.add(meter)
+        assert len(empty_doc["Output:Meter"]) == 1
+
+    def test_add_refuses_an_object_another_document_holds(self, empty_doc: IDFDocument) -> None:
+        other = new_document(version=empty_doc.version)
+        zone = other.add("Zone", "Shared")
+        with pytest.raises(ValueError, match="another document"):
+            empty_doc.add(zone)
+        assert len(empty_doc["Zone"]) == 0
+        assert other.getobject("Zone", "Shared") is zone
+        twin = zone.copy()
+        twin.name = "Twin"
+        assert empty_doc.add(twin) is twin
+        other.remove(zone)
+        assert empty_doc.add(zone) is zone
+
+    def test_add_stores_the_schema_spelling_of_a_mis_cased_type(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add(IDFObject(obj_type="zone", name="Lower"))
+        assert zone.obj_type == "Zone"
+        assert empty_doc.getobject("Zone", "Lower") is zone
+
+    @pytest.mark.parametrize("validate", [True, False])
+    def test_add_refuses_an_unknown_type(self, empty_doc: IDFDocument, validate: bool) -> None:
+        with pytest.raises(UnknownObjectTypeError):
+            empty_doc.add(IDFObject(obj_type="Zoen", name="Z"), validate=validate)
+
+    @pytest.mark.parametrize("validate", [True, False])
+    def test_add_refuses_an_unknown_key(self, empty_doc: IDFDocument, validate: bool) -> None:
+        with pytest.raises(InvalidFieldError):
+            empty_doc.add(IDFObject(obj_type="Zone", name="Z", data={"bogus_field": 1}), validate=validate)
+        assert len(empty_doc["Zone"]) == 0
+
+    def test_add_refuses_a_name_on_a_nameless_type(self, empty_doc: IDFDocument) -> None:
+        meter = IDFObject(obj_type="Output:Meter", name="Junk", data={"key_name": "Electricity:Facility"})
+        with pytest.raises(InvalidFieldError):
+            empty_doc.add(meter, validate=False)
+        assert len(empty_doc["Output:Meter"]) == 0
+
+    def test_add_refreshes_the_schedules_cache(self, empty_doc: IDFDocument) -> None:
+        empty_doc.add("ScheduleTypeLimits", "Fraction", lower_limit_value=0.0, upper_limit_value=1.0)
+        first = empty_doc.add("Schedule:Constant", "S1", schedule_type_limits_name="Fraction", hourly_value=1.0)
+        assert list(empty_doc.schedules_dict) == ["S1"]
+        twin = first.copy()
+        twin.name = "S2"
+        empty_doc.add(twin)
+        assert empty_doc.get_schedule("S2") is twin
+        third = first.copy()
+        third.name = "S3"
+        empty_doc.addidfobject(third)
+        assert empty_doc.get_schedule("S3") is third
+
+    def test_remove_ignores_an_object_the_document_does_not_hold(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add("Zone", "Core")
+        people = empty_doc.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Core", validate=False)
+        stranger = people.copy()
+        empty_doc.remove(stranger)
+        assert empty_doc.getobject("People", "P") is people
+        assert people in empty_doc.get_referencing("Core")
+        assert empty_doc.getobject("Zone", "Core") is zone
+
+    def test_add_refuses_a_copy_from_another_release(self) -> None:
+        old = new_document(version=(9, 4, 0))
+        target = new_document(version=(24, 1, 0))
+        old.add("Zone", "Z")
+        target.add("Zone", "Z")
+        surface = old.add(
+            "BuildingSurface:Detailed",
+            "W",
+            surface_type="Wall",
+            construction_name="C",
+            zone_name="Z",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+        with pytest.raises(ValueError, match="another EnergyPlus release"):
+            target.add(surface.copy(), validate=False)
+        assert len(target["BuildingSurface:Detailed"]) == 0
+
+    def test_add_accepts_a_copy_from_a_loaded_document_of_the_same_release(self, tmp_path: Path) -> None:
+        source = new_document(version=(24, 1, 0))
+        source.add("Zone", "A")
+        source.add("Output:Meter", key_name="Electricity:Facility")
+        path = tmp_path / "source.idf"
+        save_idf(source, path)
+        loaded = load_idf(path)
+        target = new_document(version=(24, 1, 0))
+        for obj_type in ("Zone", "Output:Meter"):
+            twin = loaded[obj_type][0].copy()
+            assert target.add(twin) is twin
+
+    def test_remove_unlinks_the_object(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add("Zone", "Core")
+        people = empty_doc.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Core", validate=False)
+        empty_doc.remove(zone)
+        zone.name = "Detached"
+        assert people.zone_or_zonelist_or_space_or_spacelist_name == "Core"
 
     def test_eppy_aliases_still_work_unvalidated(self, empty_doc: IDFDocument) -> None:
         bad = IDFObject(obj_type="Material", name="Bad", data={"thickness": -1.0})

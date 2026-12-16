@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `doc.add(obj)` added an object you already hold and returned it as its own type, validated unless
-  `validate=False`, and `doc.remove(obj)` deleted one. They replace eppy's `addidfobject` and
-  `removeidfobject` in new code; both still work, and `addidfobject` still does not validate
+- `doc.add(obj)` added an object you already hold, checked as a new one is, and `doc.remove(obj)`
+  deleted one. They replaced eppy's `addidfobject` and `removeidfobject` in new code; both kept
+  working ([#372](https://github.com/idfkit/idfkit/pull/372)).
+
+### Fixed
+
+- A removed object stayed linked to its document, so renaming it edited the objects that still named
+  it; and a schedule added with `addidfobject` was missing from `schedules_dict`
   ([#372](https://github.com/idfkit/idfkit/pull/372)).
 
 ## [1.3.0] - 2026-11-22

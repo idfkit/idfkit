@@ -107,7 +107,7 @@ class EppyDocumentMixin:
         def __getitem__(self, key: str) -> IDFCollection[IDFObject]: ...
         def add(
             self,
-            obj_type: str | IDFObject,
+            obj_type: str,
             name: str = "",
             fields: dict[str, Any] | None = None,
             *,
@@ -115,6 +115,7 @@ class EppyDocumentMixin:
             **kwargs: Any,
         ) -> IDFObject: ...
         def remove(self, obj: IDFObject) -> None: ...
+        def _attach(self, obj: IDFObject) -> IDFObject: ...
         def _add(
             self,
             obj_type: str,
@@ -292,13 +293,13 @@ class EppyDocumentMixin:
         return self.add(obj_type, name, fields, validate=validate)
 
     def addidfobject(self, obj: IDFObject) -> IDFObject:
-        """Add an existing IDFObject to the document, unvalidated (eppy compatibility).
+        """Add an existing IDFObject to the document, unchecked (eppy compatibility).
 
         !!! tip
             Prefer [add][idfkit.document.IDFDocument.add]: ``doc.add(obj)`` adds an object
-            you already hold and validates it (``validate=False`` to skip that, as here).
+            you already hold and checks it as ``add()`` checks a new one.
         """
-        return self.add(obj, validate=False)
+        return self._attach(obj)
 
     def removeidfobject(self, obj: IDFObject) -> None:
         """Remove an object from the document (eppy compatibility).
@@ -335,7 +336,7 @@ class EppyDocumentMixin:
         """
         collection = self._read_collection(obj_type, stacklevel=2)
         obj = collection[index]
-        self.remove(obj)
+        self.removeidfobject(obj)
         return obj
 
     def removeidfobjects(self, objects: Sequence[IDFObject]) -> None:
@@ -345,7 +346,7 @@ class EppyDocumentMixin:
             Call [remove][idfkit.document.IDFDocument.remove] in a loop: ``doc.remove(obj)``.
         """
         for obj in objects:
-            self.remove(obj)
+            self.removeidfobject(obj)
 
     def removeallidfobjects(self, obj_type: str) -> None:
         """Remove all objects of a given type from the document (eppy compatibility).
@@ -373,7 +374,7 @@ class EppyDocumentMixin:
             0
         """
         for obj in list(self._read_collection(obj_type, stacklevel=2)):
-            self.remove(obj)
+            self.removeidfobject(obj)
 
     def copyidfobject(self, obj: IDFObject, new_name: str | None = None) -> IDFObject:
         """Create a copy of an object with optional new name (eppy compatibility).

@@ -27,6 +27,7 @@ from .cst import CSTNode, DocumentCST, SourceSpan
 from .exceptions import (
     DuplicateObjectError,
     InvalidFieldError,
+    RefusedEntry,
     UnknownObjectTypeError,
     UnknownObjectTypeWarning,
     ValidationFailedError,
@@ -923,11 +924,13 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         """
         Add an object to the document: a new one built from a type and fields, or one you already hold.
 
-        ``add(obj)`` files an existing object, such as one from ``obj.copy()`` or from another
-        document, and returns it. It takes no name or fields: set them on the object first. It is
-        validated as a new object is, unless ``validate=False``; an object that fails is not added.
-        It is linked to this document and its references are indexed. This replaces eppy's
-        ``addidfobject``, which still works and does not validate.
+        ``add(obj)`` files an object you already hold, such as a copy (``obj.copy()``, also of
+        an object from another document) or one built by hand, and returns it. It takes no name
+        or fields: set them on the object first. It is checked as a new object is: the checks
+        listed under Raises apply in either mode, and the values are validated unless
+        ``validate=False``. An object that fails is not added. A type spelled in another case is
+        stored in its schema spelling. This replaces eppy's ``addidfobject``, which still works
+        and checks nothing.
 
         Args:
             obj_type: Object type (e.g., "Zone"), or an existing object to add
@@ -966,7 +969,11 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                 as ``IDFObject.update`` refuses it); or if a name or fields are
                 passed beside an existing object
             DuplicateObjectError: Also if an object of the type already has the
-                name of an existing object being added
+                name of an existing object being added, or this document already
+                holds that object
+            ValueError: If an existing object being added belongs to another
+                document (add a copy of it), or carries the fields of another
+                EnergyPlus release (migrate its document first)
 
         Examples:
             >>> from idfkit import new_document
@@ -1136,12 +1143,95 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         return obj
 
     def _add_existing(self, obj: IDFObject, validate: bool) -> IDFObject:
-        """The body of ``add(obj)``: validate *obj* if asked, then [file][idfkit.document.IDFDocument._attach] it."""
-        if validate and self._schema:
-            errors = validate_object(obj, self._schema)
-            if errors:
-                raise ValidationFailedError(errors)
+        """The body of ``add(obj)``: check *obj* as ``add()`` checks a new object, then [_attach][idfkit.document.IDFDocument._attach] it.
+
+        In either mode, as the string form refuses them: an object this or another document
+        already holds, an unknown type, a name on a type without a Name field, a second object of
+        a singleton type, a key the type does not name and a copy from another release.
+        *validate* adds the value checks. A
+        type spelled in another case is filed under its schema spelling.
+        """
+        self._refuse_held_object(obj)
+        if self._schema is not None:
+            obj_type = obj.obj_type
+            resolved_obj_type = self._resolve_schema_obj_type(obj_type)
+            obj_schema = self._schema.get_object_schema(resolved_obj_type)
+            if obj_schema is None:
+                raise UnknownObjectTypeError(
+                    obj_type, version=self.version, suggestion=closest_name(obj_type, self._schema.object_types)
+                )
+            # The type's schema, not the object's: a hand-built object has none of its own.
+            refuse_name_for_nameless_type(resolved_obj_type, obj.name, obj_schema)
+            if obj_schema.get("maxProperties") == 1:
+                self._reject_second_singleton(resolved_obj_type)
+            pc = self._schema.get_parsing_cache(resolved_obj_type)
+            if pc is not None:
+                self._refuse_fields_of_existing(obj, resolved_obj_type, pc)
+            if resolved_obj_type != obj_type:
+                # Canonical before validation, which looks the type up by its exact spelling.
+                object.__setattr__(obj, "_type", resolved_obj_type)
+            if validate:
+                errors = validate_object(obj, self._schema)
+                if errors:
+                    raise ValidationFailedError(errors)
         return self._attach(obj)
+
+    def _refuse_fields_of_existing(self, obj: IDFObject, obj_type: str, pc: ParsingCache) -> None:
+        """Refuse an existing object whose fields this document cannot store as *obj_type*'s.
+
+        Raises:
+            ValueError: If it carries another EnergyPlus release's field list.
+            InvalidFieldError: If it has a key the type does not name, as ``add()`` refuses one.
+        """
+        field_order = object.__getattribute__(obj, "_field_order")
+        if field_order is not None and tuple(field_order) not in (pc.field_names, pc.all_field_names):
+            # A copy from another release keeps that release's field list, and the IDF
+            # writer would lay its values out by it: shifted, where a field was added.
+            msg = (
+                f"{obj_type} {obj.name!r} carries the fields of another EnergyPlus release "
+                f"than this document's {self.version}; migrate its document first, or create it here "
+                f"with doc.add({obj_type!r}, ...)"
+            )
+            raise ValueError(msg)
+        refuse_unknown_fields_for_add(obj, pc)
+        if field_order is None:
+            # Built by hand, without its type's field list, which the check above reads.
+            unknown = [key for key in obj.data if key not in pc.known_keys and key != pc.ext_wrapper_key]
+            if unknown:
+                refused = [RefusedEntry(key, "unknown", f"not a field of {obj_type}") for key in unknown]
+                obj._refuse(refused, "add")  # pyright: ignore[reportPrivateUsage]
+
+    def _refuse_held_object(self, obj: IDFObject) -> None:
+        """Refuse an object a document already holds: filing it again would put it in two places.
+
+        Raises:
+            DuplicateObjectError: If this document holds *obj* (a named one is also refused by
+                name when filed; a nameless one would otherwise be filed twice).
+            ValueError: If another document holds it; add a copy of it instead.
+        """
+        holder = object.__getattribute__(obj, "_document")
+        if not isinstance(holder, IDFDocument):
+            return
+        holder_doc = cast("IDFDocument[Any]", holder)
+        if not holder_doc._holds_object(obj):  # pyright: ignore[reportPrivateUsage]
+            return
+        if holder_doc is self:
+            raise DuplicateObjectError(obj.obj_type, obj.name)
+        msg = (
+            f"{obj.obj_type} {obj.name!r} belongs to another document; add a copy of it: doc.add(obj.copy()), "
+            "or remove it from that document first"
+        )
+        raise ValueError(msg)
+
+    def _holds_object(self, obj: IDFObject) -> bool:
+        """Whether this document's collection for *obj*'s type holds *obj* itself."""
+        existing_type = self._find_existing_collection_type(obj.obj_type)
+        if existing_type is None:
+            return False
+        collection = self._collections[existing_type]
+        if obj.name:
+            return collection.by_name.get(obj.name.upper()) is obj
+        return any(item is obj for item in collection)
 
     def _attach(self, obj: IDFObject) -> IDFObject:
         """File an existing object, unvalidated: ``add(obj, validate=False)`` and eppy's ``addidfobject``.
@@ -1152,6 +1242,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         copied from a document that opted out holds what its ``Literal`` types say.
         """
         result = self._adopt(obj)
+        if obj.obj_type.upper().startswith("SCHEDULE"):
+            self._schedules_cache = None
         # Rewritten only once the object is accepted: a refused one (a duplicate name) stays as
         # it was, in the document it came from. A rewrite is a change, so it is recorded as one.
         if self.normalize_choices and self._schema is not None:
@@ -1195,9 +1287,11 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         """Remove an object from the document.
 
         The object leaves its collection, the reference graph and the preserved formatting, so
-        ``get_referencing()`` no longer reports it. Objects that name it keep the name: rename or
-        clear those fields yourself. ``doc[obj_type].remove(obj)`` does the same. This replaces
-        eppy's ``removeidfobject``, which still works.
+        ``get_referencing()`` no longer reports it, and it is unlinked from the document, so
+        renaming it afterwards edits nothing here. Objects that name it keep the name: rename or
+        clear those fields yourself. An object the document does not hold is ignored.
+        ``doc[obj_type].remove(obj)`` does the same. This replaces eppy's ``removeidfobject``,
+        which still works.
 
         Examples:
             >>> from idfkit import new_document
@@ -1211,7 +1305,10 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         # under the schema's spelling, so a mis-cased ``obj.obj_type`` would
         # look in a collection that does not exist and leave the object in the
         # document while reporting it removed.
-        self._remove_from(self._lookup_collection(obj.obj_type), obj)
+        collection = self._lookup_collection(obj.obj_type)
+        if not any(item is obj for item in collection):
+            return
+        self._remove_from(collection, obj)
 
     def _remove_from(self, collection: IDFCollection[Any], obj: IDFObject) -> None:
         """Remove *obj* from *collection*, the reference graph and the CST.
@@ -1233,6 +1330,10 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                     node.obj = None
                     node.text = ""
                     break
+
+        # Unlink it, so renaming it afterwards no longer edits the objects that still name it here
+        if object.__getattribute__(obj, "_document") is self:
+            object.__setattr__(obj, "_document", None)
 
         # Invalidate caches
         if obj_type.upper().startswith("SCHEDULE"):
@@ -1632,7 +1733,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         """
         if self._schema is None:
             return []
-        # Upper-cased, because add(obj) keeps an object's type as the caller spelled it.
+        # Upper-cased, because addidfobject keeps an object's type as the caller spelled it.
         surface_types = _surface_types_upper(self._schema)
         return [
             obj

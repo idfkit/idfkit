@@ -77,7 +77,7 @@ doc.zones.add("Imported", ceiling_height=2.7, validate=False)
 
 
 # --8<-- [start:add-remove-existing]
-# Add an object you already hold: a copy, one from another document, one built by hand.
+# Add an object you already hold: a copy (also of one from another document), or one built by hand.
 office_zone = doc.zones.add("Office")
 twin = office_zone.copy()
 twin.name = "Office_North"  # set the name and fields first: add(obj) takes the object alone

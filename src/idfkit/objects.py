@@ -48,7 +48,7 @@ def _folded_required_reads(group: bool) -> dict[str, tuple[str, ...]]:
 def _required_reads(obj_type: str, *, group: bool) -> tuple[str, ...] | None:
     """The names *obj_type* reads as required, matching the type name case-insensitively.
 
-    An object added with ``doc.add(obj)`` keeps its type as spelled (``material``); it is filed and
+    An object added with eppy's ``addidfobject`` keeps its type as spelled (``material``); it is filed and
     normalized case-insensitively, so its required reads are found the same way.
     """
     table = GROUP_READ_REQUIRED if group else READ_REQUIRED
@@ -877,7 +877,7 @@ class IDFObject(EppyObjectMixin):
     def _is_own_field(self, python_key: str) -> bool:
         """Whether *python_key* is a fixed field of this object's release.
 
-        An object built by hand and added with ``doc.add(obj)`` has no field order of its own; its
+        An object built by hand and added to a document has no field order of its own; its
         document's schema says which fields its type has.
         """
         field_order = self._field_order
@@ -2173,7 +2173,7 @@ class IDFCollection(Generic[_T_co]):
             if other_type == obj_type and owned:
                 found.append(obj)
             elif other_type.upper() == type_upper and self._holds(obj):
-                # Also an object added under another spelling (add(obj) keeps it as given).
+                # Also an object added under another spelling (addidfobject keeps it as given).
                 found.append(obj)
         return cast("list[_T_co]", found)
 

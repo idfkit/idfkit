@@ -300,11 +300,13 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
     def add(self, obj: _AddedT, /, *, validate: bool = ...) -> _AddedT:
         """Add an object to the document: a new one built from a type and fields, or one you already hold.
 
-        ``add(obj)`` files an existing object, such as one from ``obj.copy()`` or from another
-        document, and returns it. It takes no name or fields: set them on the object first. It is
-        validated as a new object is, unless ``validate=False``; an object that fails is not added.
-        It is linked to this document and its references are indexed. This replaces eppy's
-        ``addidfobject``, which still works and does not validate.
+        ``add(obj)`` files an object you already hold, such as a copy (``obj.copy()``, also of
+        an object from another document) or one built by hand, and returns it. It takes no name
+        or fields: set them on the object first. It is checked as a new object is: the checks
+        listed under Raises apply in either mode, and the values are validated unless
+        ``validate=False``. An object that fails is not added. A type spelled in another case is
+        stored in its schema spelling. This replaces eppy's ``addidfobject``, which still works
+        and checks nothing.
 
         Args:
             obj_type: Object type (e.g., "Zone"), or an existing object to add
@@ -343,7 +345,11 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
                 as ``IDFObject.update`` refuses it); or if a name or fields are
                 passed beside an existing object
             DuplicateObjectError: Also if an object of the type already has the
-                name of an existing object being added
+                name of an existing object being added, or this document already
+                holds that object
+            ValueError: If an existing object being added belongs to another
+                document (add a copy of it), or carries the fields of another
+                EnergyPlus release (migrate its document first)
 
         Examples:
             >>> from idfkit import new_document
@@ -398,11 +404,13 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
     ) -> IDFObject:
         """Add an object to the document: a new one built from a type and fields, or one you already hold.
 
-        ``add(obj)`` files an existing object, such as one from ``obj.copy()`` or from another
-        document, and returns it. It takes no name or fields: set them on the object first. It is
-        validated as a new object is, unless ``validate=False``; an object that fails is not added.
-        It is linked to this document and its references are indexed. This replaces eppy's
-        ``addidfobject``, which still works and does not validate.
+        ``add(obj)`` files an object you already hold, such as a copy (``obj.copy()``, also of
+        an object from another document) or one built by hand, and returns it. It takes no name
+        or fields: set them on the object first. It is checked as a new object is: the checks
+        listed under Raises apply in either mode, and the values are validated unless
+        ``validate=False``. An object that fails is not added. A type spelled in another case is
+        stored in its schema spelling. This replaces eppy's ``addidfobject``, which still works
+        and checks nothing.
 
         Args:
             obj_type: Object type (e.g., "Zone"), or an existing object to add
@@ -441,7 +449,11 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
                 as ``IDFObject.update`` refuses it); or if a name or fields are
                 passed beside an existing object
             DuplicateObjectError: Also if an object of the type already has the
-                name of an existing object being added
+                name of an existing object being added, or this document already
+                holds that object
+            ValueError: If an existing object being added belongs to another
+                document (add a copy of it), or carries the fields of another
+                EnergyPlus release (migrate its document first)
 
         Examples:
             >>> from idfkit import new_document
@@ -494,9 +506,11 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
         """Remove an object from the document.
 
         The object leaves its collection, the reference graph and the preserved formatting, so
-        ``get_referencing()`` no longer reports it. Objects that name it keep the name: rename or
-        clear those fields yourself. ``doc[obj_type].remove(obj)`` does the same. This replaces
-        eppy's ``removeidfobject``, which still works.
+        ``get_referencing()`` no longer reports it, and it is unlinked from the document, so
+        renaming it afterwards edits nothing here. Objects that name it keep the name: rename or
+        clear those fields yourself. An object the document does not hold is ignored.
+        ``doc[obj_type].remove(obj)`` does the same. This replaces eppy's ``removeidfobject``,
+        which still works.
 
         Examples:
             >>> from idfkit import new_document
