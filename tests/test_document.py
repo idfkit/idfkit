@@ -291,6 +291,16 @@ class TestAddExistingObject:
         other.remove(zone)
         assert empty_doc.add(zone) is zone
 
+    def test_add_accepts_an_object_linked_to_a_document_that_does_not_hold_it(self, empty_doc: IDFDocument) -> None:
+        other = new_document(version=empty_doc.version)
+        other.add("Zone", "Elsewhere")
+        # Linked to `other` but in none of its collections: of a type it has, and of one it has not.
+        zone = IDFObject(obj_type="Zone", name="Z", document=other)
+        material = IDFObject(obj_type="Material:NoMass", name="M", document=other)
+        assert empty_doc.add(zone) is zone
+        assert empty_doc.add(material, validate=False) is material
+        assert other.getobject("Zone", "Z") is None
+
     def test_add_stores_the_schema_spelling_of_a_mis_cased_type(self, empty_doc: IDFDocument) -> None:
         zone = empty_doc.add(IDFObject(obj_type="zone", name="Lower"))
         assert zone.obj_type == "Zone"
