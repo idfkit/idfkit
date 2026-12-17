@@ -924,7 +924,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         Add a new object to the document.
 
         To add an object you already hold, such as a copy, use
-        [addidfobject][idfkit._compat.EppyDocumentMixin.addidfobject].
+        eppy's ``addidfobject``.
 
         Args:
             obj_type: Object type (e.g., "Zone")
@@ -961,7 +961,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             TypeError: If the extensible wrapper value is not a list of groups,
                 or a group has a key the group does not name (in either mode,
                 as ``IDFObject.update`` refuses it); or if ``obj_type`` is an
-                object, which [addidfobject][idfkit._compat.EppyDocumentMixin.addidfobject] adds
+                object, which eppy's ``addidfobject`` adds
 
         Examples:
             >>> from idfkit import new_document
