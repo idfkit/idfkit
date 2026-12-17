@@ -7,10 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-17
+
 ### Added
 
 - `doc.remove(obj)` deleted an object, as the native form of eppy's `removeidfobject`, which kept
   working ([#372](https://github.com/idfkit/idfkit/pull/372)).
+
+### Changed
+
+- `doc.add(obj)`, given an existing `IDFObject`, raises `TypeError` and names `addidfobject(obj)`
+  as the call to use ([#372](https://github.com/idfkit/idfkit/pull/372),
+  [#373](https://github.com/idfkit/idfkit/pull/373)).
 
 ### Fixed
 
@@ -1720,7 +1728,8 @@ Initial public release.
 - Performance benchmarks comparing idfkit against eppy and opyplus. ([#5](https://github.com/idfkit/idfkit/pull/5))
 - MkDocs Material documentation site with a full API reference, an eppy migration guide, and a getting-started Jupyter notebook. ([#2](https://github.com/idfkit/idfkit/pull/2))
 
-[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/idfkit/idfkit/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.2...v1.3.0
 [1.3.0-rc.2]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.1...v1.3.0-rc.2
 [1.3.0-rc.1]: https://github.com/idfkit/idfkit/compare/v1.2.0...v1.3.0-rc.1
