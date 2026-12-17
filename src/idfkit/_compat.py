@@ -17,7 +17,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .objects import object_not_found, refuse_name_for_nameless_type
+from .objects import object_not_found
 from .writers import OutputType
 
 if TYPE_CHECKING:
@@ -114,7 +114,8 @@ class EppyDocumentMixin:
             validate: bool = True,
             **kwargs: Any,
         ) -> IDFObject: ...
-        def removeidfobject(self, obj: IDFObject) -> None: ...
+        def remove(self, obj: IDFObject) -> None: ...
+        def _attach(self, obj: IDFObject) -> IDFObject: ...
         def _add(
             self,
             obj_type: str,
@@ -292,27 +293,20 @@ class EppyDocumentMixin:
         return self.add(obj_type, name, fields, validate=validate)
 
     def addidfobject(self, obj: IDFObject) -> IDFObject:
-        """Add an existing IDFObject to the document (eppy compatibility).
+        """Add an existing IDFObject to the document, unchecked (eppy compatibility).
 
         !!! tip
             Prefer [add][idfkit.document.IDFDocument.add] for new code.
         """
-        # A loader leaves a nameless object's name empty; a hand-built one may not.
-        refuse_name_for_nameless_type(obj.obj_type, obj.name, object.__getattribute__(obj, "_schema"))
-        # Filed first: a duplicate name is refused there, and a refused object must not be left
-        # linked to this document, where renaming it would rewrite the real object's references.
-        self._collection_for_write(obj.obj_type)._append(obj)  # pyright: ignore[reportPrivateUsage]
-        object.__setattr__(obj, "_document", self)
+        return self._attach(obj)
 
-        if object.__getattribute__(obj, "_ref_fields") is None and self._schema:
-            object.__setattr__(
-                obj,
-                "_ref_fields",
-                self._compute_ref_fields(self._schema, obj.obj_type),
-            )
+    def removeidfobject(self, obj: IDFObject) -> None:
+        """Remove an object from the document (eppy compatibility).
 
-        self._index_object_references(obj)
-        return obj
+        !!! tip
+            Prefer [remove][idfkit.document.IDFDocument.remove]: ``doc.remove(obj)``.
+        """
+        self.remove(obj)
 
     def addidfobjects(self, objects: list[IDFObject]) -> list[IDFObject]:
         """Add multiple objects to the document (eppy compatibility).
@@ -326,8 +320,8 @@ class EppyDocumentMixin:
         """Remove and return an object by type and index (eppy compatibility).
 
         !!! tip
-            Prefer [removeidfobject][idfkit.document.IDFDocument.removeidfobject]
-            with a direct object reference.
+            Prefer [remove][idfkit.document.IDFDocument.remove]
+            with a direct object reference: ``doc.remove(obj)``.
 
         Args:
             obj_type: Object type (e.g. "Zone")
@@ -348,7 +342,7 @@ class EppyDocumentMixin:
         """Remove multiple objects from the document (eppy compatibility).
 
         !!! tip
-            Call [removeidfobject][idfkit.document.IDFDocument.removeidfobject] in a loop.
+            Call [remove][idfkit.document.IDFDocument.remove] in a loop: ``doc.remove(obj)``.
         """
         for obj in objects:
             self.removeidfobject(obj)
@@ -361,7 +355,7 @@ class EppyDocumentMixin:
 
                 ```python
                 for obj in list(doc.get_collection(obj_type)):
-                    doc.removeidfobject(obj)
+                    doc.remove(obj)
                 ```
 
         Args:

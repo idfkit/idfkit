@@ -3357,14 +3357,14 @@ def _generate_document_module() -> str:
     lines.append("")
 
     # Object manipulation
+    # addidfobject and removeidfobject are not declared here: EppyDocumentMixin provides them.
     emit(
         "def add(self, obj_type: str, name: str = ..., fields: dict[str, Any] | None = ..., "
         "*, validate: bool = ..., **kwargs: Any) -> IDFObject",
         "IDFDocument.add",
     )
-    emit("def addidfobject(self, obj: IDFObject) -> IDFObject", "IDFDocument.addidfobject")
     emit("def _adopt(self, obj: IDFObject) -> IDFObject", "IDFDocument._adopt")
-    emit("def removeidfobject(self, obj: IDFObject) -> None", "IDFDocument.removeidfobject")
+    emit("def remove(self, obj: IDFObject) -> None", "IDFDocument.remove")
     emit("def rename(self, obj_type: str, old_name: str, new_name: str) -> None", "IDFDocument.rename")
     emit(
         "def notify_name_change(self, obj: IDFObject, old_name: str, new_name: str) -> None",

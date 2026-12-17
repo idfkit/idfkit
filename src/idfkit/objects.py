@@ -1997,7 +1997,7 @@ class IDFCollection(Generic[_T_co]):
     def remove(self, obj: IDFObject) -> None:
         """Remove an object from the collection and from the document that holds it.
 
-        In a document this is [removeidfobject][idfkit.document.IDFDocument.removeidfobject]:
+        In a document this is [remove][idfkit.document.IDFDocument.remove]:
         the object also leaves the reference graph, so ``get_referencing()`` no longer reports
         it and renaming an object it pointed at no longer edits it. An object not in the
         collection is ignored.

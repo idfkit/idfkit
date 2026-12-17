@@ -367,7 +367,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         file used.  Every type-name-keyed entry point on the document resolves
         the same way, so ``in``, [get_collection][idfkit.document.IDFDocument.get_collection],
         [getobject][idfkit._compat.EppyDocumentMixin.getobject] and
-        [removeidfobject][idfkit.document.IDFDocument.removeidfobject] all agree
+        [remove][idfkit.document.IDFDocument.remove] all agree
         with this one.
 
         Returns an empty collection if no objects of that type exist yet, and
@@ -518,7 +518,7 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         The only path that may add a key to ``_collections``.  Reads go through
         [_lookup_collection][idfkit.document.IDFDocument._lookup_collection] and
         never grow the document.  The key created is the schema's canonical
-        spelling, so a mis-cased ``addidfobject`` does not open a second
+        spelling, so an object added with a mis-cased type does not open a second
         collection beside the real one.
         """
         collection = self._collections.get(obj_type)
@@ -923,6 +923,9 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         """
         Add a new object to the document.
 
+        To add an object you already hold, such as a copy, use
+        [addidfobject][idfkit._compat.EppyDocumentMixin.addidfobject].
+
         Args:
             obj_type: Object type (e.g., "Zone")
             name: The object's name. Must be empty ("" or omitted) for types without
@@ -957,7 +960,8 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                 instead, e.g. ``key_name`` for Output:Meter)
             TypeError: If the extensible wrapper value is not a list of groups,
                 or a group has a key the group does not name (in either mode,
-                as ``IDFObject.update`` refuses it)
+                as ``IDFObject.update`` refuses it); or if ``obj_type`` is an
+                object, which [addidfobject][idfkit._compat.EppyDocumentMixin.addidfobject] adds
 
         Examples:
             >>> from idfkit import new_document
@@ -991,6 +995,10 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
             >>> len(model["Zone"])
             4
         """
+        if isinstance(obj_type, IDFObject):  # pyright: ignore[reportUnnecessaryIsInstance]
+            # Untyped callers only: without this, the object would be read as a type name.
+            msg = "add() takes an object type name; add an existing object with addidfobject(obj)"
+            raise TypeError(msg)
         # Merge fields and kwargs
         field_data = dict(fields) if fields else {}
         field_data.update(kwargs)
@@ -1111,19 +1119,17 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         logger.debug("Added %s '%s'", resolved_obj_type, name)
         return obj
 
-    def addidfobject(self, obj: IDFObject) -> IDFObject:
-        """Add an existing IDFObject to the document.
+    def _attach(self, obj: IDFObject) -> IDFObject:
+        """File an existing object, unvalidated: eppy's ``addidfobject``.
 
-        Overrides the eppy-compatibility method from
-        ``EppyDocumentMixin`` to keep ``_version`` in sync
-        when a ``Version`` object is added (e.g. during parsing or copy).
-
-        In a document that normalizes choices (the default), the object's choice
-        values are rewritten in the spelling its schema declares, as ``add()``
-        stores them, so an object built elsewhere or copied from a document that
-        opted out holds what its ``Literal`` types say.
+        Keeps ``_version`` in sync when a ``Version`` object is added. In a document that
+        normalizes choices (the default), the object's choice values are rewritten in the
+        spelling its schema declares, as ``add()`` stores them, so an object built elsewhere or
+        copied from a document that opted out holds what its ``Literal`` types say.
         """
         result = self._adopt(obj)
+        if obj.obj_type.upper().startswith("SCHEDULE"):
+            self._schedules_cache = None
         # Rewritten only once the object is accepted: a refused one (a duplicate name) stays as
         # it was, in the document it came from. A rewrite is a change, so it is recorded as one.
         if self.normalize_choices and self._schema is not None:
@@ -1136,37 +1142,64 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
         return result
 
     def _adopt(self, obj: IDFObject) -> IDFObject:
-        """File *obj* as [addidfobject][idfkit.document.IDFDocument.addidfobject] does, with its values taken as they
-        are.
+        """File *obj* as [_attach][idfkit.document.IDFDocument._attach] does, with its values taken as they are.
 
         For objects already in this document's spelling: the parsers', which normalize while
         they read, and the twins [copy][idfkit.document.IDFDocument.copy] makes of a document with the same setting.
         """
-        result = super().addidfobject(obj)
+        # A loader leaves a nameless object's name empty; a hand-built one may not.
+        refuse_name_for_nameless_type(obj.obj_type, obj.name, object.__getattribute__(obj, "_schema"))
+        # Filed first: a duplicate name is refused there, and a refused object must not be left
+        # linked to this document, where renaming it would rewrite the real object's references.
+        self._collection_for_write(obj.obj_type)._append(obj)  # pyright: ignore[reportPrivateUsage]
+        object.__setattr__(obj, "_document", self)
+
+        if object.__getattribute__(obj, "_ref_fields") is None and self._schema:
+            object.__setattr__(
+                obj,
+                "_ref_fields",
+                self._compute_ref_fields(self._schema, obj.obj_type),
+            )
+
+        self._index_object_references(obj)
         if obj.obj_type.upper() == "VERSION":
             vi = obj.data.get("version_identifier")
             if isinstance(vi, str) and vi.strip():
                 with contextlib.suppress(ValueError, IndexError):
                     self._version = _parse_version_identifier(vi)
-        return result
+        return obj
 
-    def removeidfobject(self, obj: IDFObject) -> None:
+    def remove(self, obj: IDFObject) -> None:
         """Remove an object from the document.
 
-        !!! tip
-            This method is also the recommended idfkit API.  Alternatively,
-            use `popidfobject()` to remove by index.
+        The object leaves its collection, the reference graph and the preserved formatting, so
+        ``get_referencing()`` no longer reports it, and it is unlinked from the document, so
+        renaming it afterwards edits nothing here. Objects that name it keep the name: rename or
+        clear those fields yourself. An object the document does not hold is ignored.
+        ``doc[obj_type].remove(obj)`` does the same. This replaces eppy's ``removeidfobject``,
+        which still works.
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> zone = model.add("Zone", "Core_ZN")
+            >>> model.remove(zone)
+            >>> len(model["Zone"])
+            0
         """
         # Resolved, not a raw dict hit: ``attach``-style callers file an object
         # under the schema's spelling, so a mis-cased ``obj.obj_type`` would
         # look in a collection that does not exist and leave the object in the
         # document while reporting it removed.
-        self._remove_from(self._lookup_collection(obj.obj_type), obj)
+        collection = self._lookup_collection(obj.obj_type)
+        if not any(item is obj for item in collection):
+            return
+        self._remove_from(collection, obj)
 
     def _remove_from(self, collection: IDFCollection[Any], obj: IDFObject) -> None:
         """Remove *obj* from *collection*, the reference graph and the CST.
 
-        The body of [removeidfobject][idfkit.document.IDFDocument.removeidfobject], and what
+        The body of [remove][idfkit.document.IDFDocument.remove], and what
         [IDFCollection.remove][idfkit.objects.IDFCollection.remove] calls for a collection of
         this document.
         """
@@ -1183,6 +1216,10 @@ class IDFDocument(EppyDocumentMixin, Generic[Strict]):
                     node.obj = None
                     node.text = ""
                     break
+
+        # Unlink it, so renaming it afterwards no longer edits the objects that still name it here
+        if object.__getattribute__(obj, "_document") is self:
+            object.__setattr__(obj, "_document", None)
 
         # Invalidate caches
         if obj_type.upper().startswith("SCHEDULE"):

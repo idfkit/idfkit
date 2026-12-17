@@ -306,6 +306,9 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
     ) -> IDFObject:
         """Add a new object to the document.
 
+        To add an object you already hold, such as a copy, use
+        [addidfobject][idfkit._compat.EppyDocumentMixin.addidfobject].
+
         Args:
             obj_type: Object type (e.g., "Zone")
             name: The object's name. Must be empty ("" or omitted) for types without
@@ -340,7 +343,8 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
                 instead, e.g. ``key_name`` for Output:Meter)
             TypeError: If the extensible wrapper value is not a list of groups,
                 or a group has a key the group does not name (in either mode,
-                as ``IDFObject.update`` refuses it)
+                as ``IDFObject.update`` refuses it); or if ``obj_type`` is an
+                object, which [addidfobject][idfkit._compat.EppyDocumentMixin.addidfobject] adds
 
         Examples:
             >>> from idfkit import new_document
@@ -374,31 +378,29 @@ class _IDFDocumentMethods(EppyDocumentMixin, Generic[Strict]):
             >>> len(model["Zone"])
             4
         """
-    def addidfobject(self, obj: IDFObject) -> IDFObject:
-        """Add an existing IDFObject to the document.
-
-        Overrides the eppy-compatibility method from
-        ``EppyDocumentMixin`` to keep ``_version`` in sync
-        when a ``Version`` object is added (e.g. during parsing or copy).
-
-        In a document that normalizes choices (the default), the object's choice
-        values are rewritten in the spelling its schema declares, as ``add()``
-        stores them, so an object built elsewhere or copied from a document that
-        opted out holds what its ``Literal`` types say.
-        """
     def _adopt(self, obj: IDFObject) -> IDFObject:
-        """File *obj* as [addidfobject][idfkit.document.IDFDocument.addidfobject] does, with its values taken as they
-        are.
+        """File *obj* as [_attach][idfkit.document.IDFDocument._attach] does, with its values taken as they are.
 
         For objects already in this document's spelling: the parsers', which normalize while
         they read, and the twins [copy][idfkit.document.IDFDocument.copy] makes of a document with the same setting.
         """
-    def removeidfobject(self, obj: IDFObject) -> None:
+    def remove(self, obj: IDFObject) -> None:
         """Remove an object from the document.
 
-        !!! tip
-            This method is also the recommended idfkit API.  Alternatively,
-            use `popidfobject()` to remove by index.
+        The object leaves its collection, the reference graph and the preserved formatting, so
+        ``get_referencing()`` no longer reports it, and it is unlinked from the document, so
+        renaming it afterwards edits nothing here. Objects that name it keep the name: rename or
+        clear those fields yourself. An object the document does not hold is ignored.
+        ``doc[obj_type].remove(obj)`` does the same. This replaces eppy's ``removeidfobject``,
+        which still works.
+
+        Examples:
+            >>> from idfkit import new_document
+            >>> model = new_document()
+            >>> zone = model.add("Zone", "Core_ZN")
+            >>> model.remove(zone)
+            >>> len(model["Zone"])
+            0
         """
     def rename(self, obj_type: str, old_name: str, new_name: str) -> None:
         """Rename an object and update all references.
@@ -646,7 +648,7 @@ class IDFDocumentAllVersions(_IDFDocumentMethods[Strict]):
         file used.  Every type-name-keyed entry point on the document resolves
         the same way, so ``in``, [get_collection][idfkit.document.IDFDocument.get_collection],
         [getobject][idfkit._compat.EppyDocumentMixin.getobject] and
-        [removeidfobject][idfkit.document.IDFDocument.removeidfobject] all agree
+        [remove][idfkit.document.IDFDocument.remove] all agree
         with this one.
 
         Returns an empty collection if no objects of that type exist yet, and
@@ -5711,7 +5713,7 @@ class IDFDocument(IDFDocumentAllVersions[Strict]):
         file used.  Every type-name-keyed entry point on the document resolves
         the same way, so ``in``, [get_collection][idfkit.document.IDFDocument.get_collection],
         [getobject][idfkit._compat.EppyDocumentMixin.getobject] and
-        [removeidfobject][idfkit.document.IDFDocument.removeidfobject] all agree
+        [remove][idfkit.document.IDFDocument.remove] all agree
         with this one.
 
         Returns an empty collection if no objects of that type exist yet, and

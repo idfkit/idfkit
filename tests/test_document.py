@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal, cast
 
 import pytest
 
@@ -17,6 +18,18 @@ from idfkit.document import AnyIDFDocument
 from idfkit.exceptions import DuplicateObjectError, InvalidFieldError, UnknownObjectTypeWarning, ValidationFailedError
 from idfkit.objects import IDFCollection, IDFObject
 from idfkit.versions import LATEST_VERSION
+
+# The ways to remove an object: the native method and eppy's alias.
+Remover = Literal["remove", "removeidfobject"]
+REMOVERS: list[Remover] = ["remove", "removeidfobject"]
+
+
+def remove_as(doc: IDFDocument, remover: Remover, obj: IDFObject) -> None:
+    """Remove *obj* with ``doc.remove`` or eppy's ``removeidfobject``."""
+    if remover == "remove":
+        doc.remove(obj)
+    else:
+        doc.removeidfobject(obj)
 
 
 class TestIDFDocumentInit:
@@ -137,10 +150,11 @@ class TestIDFDocumentObjectManipulation:
         assert len(results) == 2
         assert len(empty_doc["Zone"]) == 2
 
-    def test_removeidfobject(self, empty_doc: IDFDocument) -> None:
+    @pytest.mark.parametrize("remover", REMOVERS)
+    def test_remove(self, empty_doc: IDFDocument, remover: Remover) -> None:
         obj = empty_doc.add("Zone", "ToRemove")
         assert len(empty_doc["Zone"]) == 1
-        empty_doc.removeidfobject(obj)
+        remove_as(empty_doc, remover, obj)
         assert len(empty_doc["Zone"]) == 0
 
     def test_removeidfobjects(self, empty_doc: IDFDocument) -> None:
@@ -175,6 +189,33 @@ class TestIDFDocumentObjectManipulation:
         with pytest.warns(UnknownObjectTypeWarning):
             obj = simple_doc.getobject("Nonexistent", "X")
         assert obj is None
+
+
+class TestAddAndRemoveExisting:
+    """``doc.remove(obj)``, the native form of eppy's removeidfobject, and adding an object you hold."""
+
+    def test_add_refuses_an_object(self, empty_doc: IDFDocument) -> None:
+        """``add()`` takes a type name; an object passed by an untyped caller is pointed to ``addidfobject``."""
+        add = cast("Callable[..., object]", empty_doc.add)
+        with pytest.raises(TypeError, match=r"addidfobject\(obj\)"):
+            add(IDFObject(obj_type="Zone", name="Z"))
+        assert len(empty_doc["Zone"]) == 0
+
+    def test_remove_unlinks_the_object(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add("Zone", "Core")
+        people = empty_doc.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Core", validate=False)
+        empty_doc.remove(zone)
+        zone.name = "Detached"
+        assert people.zone_or_zonelist_or_space_or_spacelist_name == "Core"
+
+    def test_remove_keeps_the_link_of_an_object_linked_elsewhere(self, empty_doc: IDFDocument) -> None:
+        zone = empty_doc.add("Zone", "Z")
+        other = new_document(version=empty_doc.version)
+        other.addidfobject(zone)  # eppy's unchecked path files it in both and links it to `other`
+        empty_doc.remove(zone)
+        assert empty_doc.getobject("Zone", "Z") is None
+        zone.name = "Renamed"
+        assert other.getobject("Zone", "Renamed") is zone
 
 
 class TestIDFDocumentSingletons:
@@ -360,10 +401,14 @@ class TestIDFDocumentSchedules:
     def test_get_schedule_missing(self, empty_doc: IDFDocument) -> None:
         assert empty_doc.get_schedule("Nonexistent") is None
 
-    def test_schedules_cache_invalidation(self, empty_doc: IDFDocument) -> None:
+    @pytest.mark.parametrize("adder", ["add", "addidfobject"])
+    def test_schedules_cache_invalidation(self, empty_doc: IDFDocument, adder: str) -> None:
         empty_doc.add("Schedule:Constant", "S1", {"hourly_value": 1.0})
         _ = empty_doc.schedules_dict  # populates cache
-        empty_doc.add("Schedule:Constant", "S2", {"hourly_value": 0.5})
+        if adder == "addidfobject":
+            empty_doc.addidfobject(IDFObject(obj_type="Schedule:Constant", name="S2", data={"hourly_value": 0.5}))
+        else:
+            empty_doc.add("Schedule:Constant", "S2", {"hourly_value": 0.5})
         # Cache should be invalidated
         assert "S2" in empty_doc.schedules_dict
 
@@ -918,15 +963,21 @@ class TestBuildFieldOrderForAdd:
 class TestRemoveIdfObjectEdgeCases:
     """Extra remove tests to cover edge cases."""
 
-    def test_remove_obj_not_in_collections(self, empty_doc: IDFDocument) -> None:
-        obj = IDFObject(obj_type="GhostType", name="Ghost")
+    @pytest.mark.parametrize("remover", REMOVERS)
+    def test_remove_obj_not_in_collections(self, simple_doc: IDFDocument, remover: Remover) -> None:
         # Should not raise even when type not in collections
-        empty_doc.removeidfobject(obj)
+        remove_as(simple_doc, remover, IDFObject(obj_type="GhostType", name="Ghost"))
+        # An object it does not hold leaves the one it holds under that name untouched
+        material = simple_doc["Material"]["TestMaterial"]
+        remove_as(simple_doc, remover, material.copy())
+        assert simple_doc["Material"]["TestMaterial"] is material
+        assert simple_doc.get_referencing("TestMaterial")
 
-    def test_remove_invalidates_schedule_cache(self, empty_doc: IDFDocument) -> None:
+    @pytest.mark.parametrize("remover", REMOVERS)
+    def test_remove_invalidates_schedule_cache(self, empty_doc: IDFDocument, remover: Remover) -> None:
         sched = empty_doc.add("Schedule:Constant", "S1", {"hourly_value": 1.0})
         assert empty_doc.get_schedule("S1") is sched  # populate cache and verify present
-        empty_doc.removeidfobject(sched)
+        remove_as(empty_doc, remover, sched)
         # After removal the schedule must no longer appear in the lookup result
         assert empty_doc.get_schedule("S1") is None
 
@@ -944,9 +995,13 @@ class TestRemoveIdfObjectEdgeCases:
 class TestCollectionRemove:
     """``collection.remove(obj)`` removes the object from the document, as ``removeidfobject`` does."""
 
-    def test_remove_unregisters_references(self, simple_doc: IDFDocument) -> None:
+    @pytest.mark.parametrize("remover", ["collection", *REMOVERS])
+    def test_remove_unregisters_references(self, simple_doc: IDFDocument, remover: str) -> None:
         construction = simple_doc["Construction"]["TestConstruction"]
-        simple_doc["Construction"].remove(construction)
+        if remover == "collection":
+            simple_doc["Construction"].remove(construction)
+        else:
+            remove_as(simple_doc, cast("Remover", remover), construction)
         assert "TestConstruction" not in simple_doc["Construction"]
         assert construction not in simple_doc.get_referencing("TestMaterial")
 

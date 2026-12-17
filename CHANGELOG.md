@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `doc.remove(obj)` deleted an object, as the native form of eppy's `removeidfobject`, which kept
+  working ([#372](https://github.com/idfkit/idfkit/pull/372)).
+
+### Fixed
+
+- A removed object stayed linked to its document, so renaming it edited the objects that still named
+  it; and a schedule added with `addidfobject` was missing from `schedules_dict`
+  ([#372](https://github.com/idfkit/idfkit/pull/372)).
+
 ## [1.3.0] - 2026-11-22
 
 ### Added

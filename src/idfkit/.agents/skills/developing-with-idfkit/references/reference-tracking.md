@@ -53,7 +53,7 @@ idfkit registers references at three points:
 2. **On `add` / `addidfobject`** — `doc.add("People", ..., zone_or_zonelist_or_space_or_spacelist_name="Office")` registers the edge.
 3. **On field mutation** — setting `obj.zone_or_zonelist_or_space_or_spacelist_name = "Office"` swaps the edge atomically.
 
-`doc.removeidfobject(obj)` (or `doc[obj_type].remove(obj)`, which does the same) unregisters every edge originating from `obj`; edges pointing at its name stay, since those objects still name it. `obj.name = "new"` triggers `notify_name_change`, which rewrites the fields that point at `obj` and moves their edges to the new name.
+`doc.remove(obj)` (or `doc[obj_type].remove(obj)`, which does the same) unregisters every edge originating from `obj`; edges pointing at its name stay, since those objects still name it. `obj.name = "new"` triggers `notify_name_change`, which rewrites the fields that point at `obj` and moves their edges to the new name.
 
 The graph is keyed off **reference lists** declared in the EpJSON schema (e.g. `ZoneNames`, `ScheduleNames`, `BranchNames`). idfkit consults the schema to know which fields participate, so you never need to register edges manually.
 

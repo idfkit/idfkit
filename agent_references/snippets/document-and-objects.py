@@ -76,6 +76,18 @@ doc.zones.add("Imported", ceiling_height=2.7, validate=False)
 # --8<-- [end:typed-collection-add]
 
 
+# --8<-- [start:add-remove-existing]
+# Add an object you already hold: a copy (also of one from another document), or one built by hand.
+office_zone = doc.zones.add("Office")
+twin = office_zone.copy()
+twin.name = "Office_North"  # set the name first: a copy keeps the original's
+added = doc.addidfobject(twin)  # returns twin itself, filed unvalidated
+
+# Remove one
+doc.remove(twin)  # or doc.zones.remove(twin); eppy's removeidfobject(twin) is the same
+# --8<-- [end:add-remove-existing]
+
+
 # --8<-- [start:lookup]
 # By type → collection
 zones = doc["Zone"]
