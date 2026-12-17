@@ -296,8 +296,7 @@ class EppyDocumentMixin:
         """Add an existing IDFObject to the document, unchecked (eppy compatibility).
 
         !!! tip
-            Prefer [add_object][idfkit.document.IDFDocument.add_object]: ``doc.add_object(obj)``
-            adds an object you already hold and checks it as ``add()`` checks a new one.
+            Prefer [add][idfkit.document.IDFDocument.add] for new code.
         """
         return self._attach(obj)
 
@@ -313,7 +312,7 @@ class EppyDocumentMixin:
         """Add multiple objects to the document (eppy compatibility).
 
         !!! tip
-            Call [add_object][idfkit.document.IDFDocument.add_object] in a loop: ``doc.add_object(obj)``.
+            Prefer calling [add][idfkit.document.IDFDocument.add] in a loop.
         """
         return [self.addidfobject(obj) for obj in objects]
 
@@ -380,8 +379,8 @@ class EppyDocumentMixin:
         """Create a copy of an object with optional new name (eppy compatibility).
 
         !!! tip
-            Use ``obj.copy()`` to create a detached copy, set its name, then
-            add it with [add_object][idfkit.document.IDFDocument.add_object]: ``doc.add_object(copy)``.
+            Use ``obj.copy()`` to create a detached copy, then
+            [addidfobject][] to add it.
         """
         new_obj = obj.copy()
         if new_name:

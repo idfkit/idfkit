@@ -206,7 +206,7 @@ class TestDeprecatedObjectForm:
     def test_warns_and_files_the_object_as_before(self, doc: IDFDocument[Any]) -> None:
         doc["Zone"].add("Office")
         legacy = IDFObject(obj_type="Zone", name="Legacy")
-        with pytest.warns(DeprecationWarning, match=r"doc\.add_object\(obj\)"):
+        with pytest.warns(DeprecationWarning, match=r"addidfobject"):
             filed = doc["Zone"].add(legacy)  # pyright: ignore[reportArgumentType]
         assert filed is legacy
         assert doc["Zone"]["Legacy"] is legacy

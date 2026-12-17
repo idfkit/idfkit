@@ -3288,8 +3288,6 @@ def _generate_document_module() -> str:
     lines.append("from .writers import FieldComments")
     lines.append("")
     lines.append("Strict = TypeVar('Strict', bound=bool, default=bool, covariant=True)")
-    # What add_object(obj) returns: the object it was given, typed as it was (a Zone stays a Zone).
-    lines.append("_AddedT = TypeVar('_AddedT', bound=IDFObject)")
     lines.append("")
     lines.append("_PYTHON_TO_IDF: dict[str, str]")
     lines.append("_IDF_TO_PYTHON: dict[str, str]")
@@ -3365,7 +3363,6 @@ def _generate_document_module() -> str:
         "*, validate: bool = ..., **kwargs: Any) -> IDFObject",
         "IDFDocument.add",
     )
-    emit("def add_object(self, obj: _AddedT, *, validate: bool = ...) -> _AddedT", "IDFDocument.add_object")
     emit("def _adopt(self, obj: IDFObject) -> IDFObject", "IDFDocument._adopt")
     emit("def remove(self, obj: IDFObject) -> None", "IDFDocument.remove")
     emit("def rename(self, obj_type: str, old_name: str, new_name: str) -> None", "IDFDocument.rename")

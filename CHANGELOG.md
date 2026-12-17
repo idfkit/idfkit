@@ -9,8 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `doc.add_object(obj)` added an object you already hold, checked as a new one is, and
-  `doc.remove(obj)` deleted one. They replaced eppy's `addidfobject` and `removeidfobject` in new code; both kept
+- `doc.remove(obj)` deleted an object, as the native form of eppy's `removeidfobject`, which kept
   working ([#372](https://github.com/idfkit/idfkit/pull/372)).
 
 ### Fixed

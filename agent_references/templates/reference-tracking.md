@@ -38,7 +38,7 @@ EnergyPlus models are graphs of cross-references: a `BuildingSurface:Detailed.zo
 idfkit registers references at three points:
 
 1. **At parse time** — `parse_idf` / `parse_epjson` walks every reference field as it builds objects.
-2. **On `add`** (a new object or `doc.add_object(obj)`) — `doc.add("People", ..., zone_or_zonelist_or_space_or_spacelist_name="Office")` registers the edge.
+2. **On `add` / `addidfobject`** — `doc.add("People", ..., zone_or_zonelist_or_space_or_spacelist_name="Office")` registers the edge.
 3. **On field mutation** — setting `obj.zone_or_zonelist_or_space_or_spacelist_name = "Office"` swaps the edge atomically.
 
 `doc.remove(obj)` (or `doc[obj_type].remove(obj)`, which does the same) unregisters every edge originating from `obj`; edges pointing at its name stay, since those objects still name it. `obj.name = "new"` triggers `notify_name_change`, which rewrites the fields that point at `obj` and moves their edges to the new name.

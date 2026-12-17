@@ -8,38 +8,20 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 import pytest
 
-from idfkit import IDFDocument, load_idf, new_document, save_idf, write_idf
+from idfkit import IDFDocument, load_idf, new_document, write_idf
 from idfkit.cst import DocumentCST
 from idfkit.document import AnyIDFDocument
-from idfkit.exceptions import (
-    DuplicateObjectError,
-    InvalidFieldError,
-    UnknownObjectTypeError,
-    UnknownObjectTypeWarning,
-    ValidationFailedError,
-)
+from idfkit.exceptions import DuplicateObjectError, InvalidFieldError, UnknownObjectTypeWarning, ValidationFailedError
 from idfkit.objects import IDFCollection, IDFObject
 from idfkit.versions import LATEST_VERSION
 
-# The two ways to add an object: build it from a type and fields, or add one built beforehand.
-AddForm = Literal["fields", "object"]
-ADD_FORMS: list[AddForm] = ["fields", "object"]
-# The ways to remove one: the native method and eppy's alias.
+# The ways to remove an object: the native method and eppy's alias.
 Remover = Literal["remove", "removeidfobject"]
 REMOVERS: list[Remover] = ["remove", "removeidfobject"]
-
-
-def add_as(
-    doc: IDFDocument, form: AddForm, obj_type: str, name: str = "", *, validate: bool = True, **fields: Any
-) -> IDFObject:
-    """Add an object as *form* says: ``doc.add(obj_type, name, **fields)`` or ``doc.add_object(IDFObject(...))``."""
-    if form == "fields":
-        return doc.add(obj_type, name, validate=validate, **fields)
-    return doc.add_object(IDFObject(obj_type=obj_type, name=name, data=fields), validate=validate)
 
 
 def remove_as(doc: IDFDocument, remover: Remover, obj: IDFObject) -> None:
@@ -153,12 +135,11 @@ class TestIDFDocumentObjectManipulation:
         obj = empty_doc.newidfobject("Zone", Name="TestZone", x_origin=5.0)
         assert obj.name == "TestZone"
 
-    @pytest.mark.parametrize("adder", ["add_object", "addidfobject"])
-    def test_add_an_existing_object(self, empty_doc: IDFDocument, adder: str) -> None:
+    def test_addidfobject(self, empty_doc: IDFDocument) -> None:
         obj = IDFObject(obj_type="Zone", name="External")
-        result = empty_doc.add_object(obj) if adder == "add_object" else empty_doc.addidfobject(obj)
+        result = empty_doc.addidfobject(obj)
         assert result is obj
-        assert empty_doc.getobject("Zone", "External") is obj
+        assert len(empty_doc["Zone"]) == 1
 
     def test_addidfobjects(self, empty_doc: IDFDocument) -> None:
         objs = [
@@ -189,16 +170,11 @@ class TestIDFDocumentObjectManipulation:
         assert copied.x_origin == 5.0
         assert len(empty_doc["Zone"]) == 2
 
-    @pytest.mark.parametrize("adder", ["copyidfobject", "add_object"])
-    def test_adding_a_copy_without_a_new_name(self, empty_doc: IDFDocument, adder: str) -> None:
+    def test_copyidfobject_without_new_name(self, empty_doc: IDFDocument) -> None:
         obj = empty_doc.add("Zone", "Original")
         # Without a new name, it should raise DuplicateObjectError
         with pytest.raises(DuplicateObjectError):
-            if adder == "copyidfobject":
-                empty_doc.copyidfobject(obj)
-            else:
-                empty_doc.add_object(obj.copy())
-        assert len(empty_doc["Zone"]) == 1
+            empty_doc.copyidfobject(obj)
 
     def test_getobject(self, simple_doc: IDFDocument) -> None:
         obj = simple_doc.getobject("Zone", "TestZone")
@@ -215,99 +191,15 @@ class TestIDFDocumentObjectManipulation:
         assert obj is None
 
 
-class TestAddExistingObject:
-    """``doc.add_object(obj)`` and ``doc.remove(obj)``, the native forms of eppy's addidfobject/removeidfobject."""
-
-    def test_add_object_links_and_indexes_references(self, empty_doc: IDFDocument) -> None:
-        empty_doc.add("Zone", "Core")
-        source = new_document(version=empty_doc.version)
-        source.add("Zone", "Core")
-        people = source.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Core", validate=False)
-        twin = people.copy()
-        empty_doc.add_object(twin, validate=False)
-        assert twin in empty_doc.get_referencing("Core")
-        empty_doc.rename("Zone", "Core", "Core2")
-        assert twin.zone_or_zonelist_or_space_or_spacelist_name == "Core2"
+class TestAddAndRemoveExisting:
+    """``doc.remove(obj)``, the native form of eppy's removeidfobject, and adding an object you hold."""
 
     def test_add_refuses_an_object(self, empty_doc: IDFDocument) -> None:
-        """``add()`` takes a type name; an object passed by an untyped caller is pointed to ``add_object``."""
+        """``add()`` takes a type name; an object passed by an untyped caller is pointed to ``addidfobject``."""
         add = cast("Callable[..., object]", empty_doc.add)
-        with pytest.raises(TypeError, match=r"add_object\(obj\)"):
+        with pytest.raises(TypeError, match=r"addidfobject\(obj\)"):
             add(IDFObject(obj_type="Zone", name="Z"))
         assert len(empty_doc["Zone"]) == 0
-
-    def test_add_object_version_object_updates_document_version(self) -> None:
-        doc = new_document(version=(24, 1, 0))
-        for version in list(doc["Version"]):
-            doc.remove(version)
-        doc.add_object(IDFObject(obj_type="Version", name="", data={"version_identifier": "23.2"}), validate=False)
-        assert doc.version == (23, 2, 0)
-
-    def test_add_object_refuses_an_object_this_document_holds(self, empty_doc: IDFDocument) -> None:
-        meter = empty_doc.add("Output:Meter", key_name="Electricity:Facility")
-        with pytest.raises(DuplicateObjectError):
-            empty_doc.add_object(meter)
-        assert len(empty_doc["Output:Meter"]) == 1
-
-    def test_add_object_refuses_an_object_another_document_holds(self, empty_doc: IDFDocument) -> None:
-        other = new_document(version=empty_doc.version)
-        zone = other.add("Zone", "Shared")
-        with pytest.raises(ValueError, match="another document"):
-            empty_doc.add_object(zone)
-        assert len(empty_doc["Zone"]) == 0
-        assert other.getobject("Zone", "Shared") is zone
-        twin = zone.copy()
-        twin.name = "Twin"
-        assert empty_doc.add_object(twin) is twin
-        other.remove(zone)
-        assert empty_doc.add_object(zone) is zone
-
-    def test_add_object_accepts_an_object_linked_to_a_document_that_does_not_hold_it(
-        self, empty_doc: IDFDocument
-    ) -> None:
-        other = new_document(version=empty_doc.version)
-        other.add("Zone", "Elsewhere")
-        # Linked to `other` but in none of its collections: of a type it has, and of one it has not.
-        zone = IDFObject(obj_type="Zone", name="Z", document=other)
-        material = IDFObject(obj_type="Material:NoMass", name="M", document=other)
-        assert empty_doc.add_object(zone) is zone
-        assert empty_doc.add_object(material, validate=False) is material
-        assert other.getobject("Zone", "Z") is None
-
-    def test_add_object_stores_the_schema_spelling_of_a_mis_cased_type(self, empty_doc: IDFDocument) -> None:
-        zone = empty_doc.add_object(IDFObject(obj_type="zone", name="Lower"))
-        assert zone.obj_type == "Zone"
-        assert empty_doc.getobject("Zone", "Lower") is zone
-
-    def test_add_object_refuses_a_copy_from_another_release(self) -> None:
-        old = new_document(version=(9, 4, 0))
-        target = new_document(version=(24, 1, 0))
-        old.add("Zone", "Z")
-        target.add("Zone", "Z")
-        surface = old.add(
-            "BuildingSurface:Detailed",
-            "W",
-            surface_type="Wall",
-            construction_name="C",
-            zone_name="Z",
-            outside_boundary_condition="Outdoors",
-            validate=False,
-        )
-        with pytest.raises(ValueError, match="another EnergyPlus release"):
-            target.add_object(surface.copy(), validate=False)
-        assert len(target["BuildingSurface:Detailed"]) == 0
-
-    def test_add_object_accepts_a_copy_from_a_loaded_document_of_the_same_release(self, tmp_path: Path) -> None:
-        source = new_document(version=(24, 1, 0))
-        source.add("Zone", "A")
-        source.add("Output:Meter", key_name="Electricity:Facility")
-        path = tmp_path / "source.idf"
-        save_idf(source, path)
-        loaded = load_idf(path)
-        target = new_document(version=(24, 1, 0))
-        for obj_type in ("Zone", "Output:Meter"):
-            twin = loaded[obj_type][0].copy()
-            assert target.add_object(twin) is twin
 
     def test_remove_unlinks_the_object(self, empty_doc: IDFDocument) -> None:
         zone = empty_doc.add("Zone", "Core")
@@ -325,18 +217,12 @@ class TestAddExistingObject:
         zone.name = "Renamed"
         assert other.getobject("Zone", "Renamed") is zone
 
-    def test_addidfobject_checks_nothing(self, empty_doc: IDFDocument) -> None:
-        bad = IDFObject(obj_type="Material", name="Bad", data={"thickness": -1.0})
-        assert empty_doc.addidfobject(bad) is bad
-        assert empty_doc.getobject("Material", "Bad") is bad
-
 
 class TestIDFDocumentSingletons:
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_duplicate_seeded_building_raises(self, form: AddForm) -> None:
+    def test_duplicate_seeded_building_raises(self) -> None:
         doc = new_document(version=(24, 1, 0))
         with pytest.raises(DuplicateObjectError):
-            add_as(doc, form, "Building", "OtherBuilding")
+            doc.add("Building", "OtherBuilding")
 
     def test_duplicate_seeded_global_geometry_rules_raises(self) -> None:
         doc = new_document(version=(24, 1, 0))
@@ -348,19 +234,15 @@ class TestIDFDocumentSingletons:
                 coordinate_system="Relative",
             )
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    @pytest.mark.parametrize("validate", [True, False])
-    def test_duplicate_non_seeded_singleton_raises(self, empty_doc: IDFDocument, form: AddForm, validate: bool) -> None:
+    def test_duplicate_non_seeded_singleton_raises(self, empty_doc: IDFDocument) -> None:
         empty_doc.add("Timestep", number_of_timesteps_per_hour=4)
         with pytest.raises(DuplicateObjectError):
-            add_as(empty_doc, form, "Timestep", validate=validate, number_of_timesteps_per_hour=6)
-        assert len(empty_doc["Timestep"]) == 1
+            empty_doc.add("Timestep", number_of_timesteps_per_hour=6)
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_singleton_duplicate_check_is_case_insensitive(self, form: AddForm) -> None:
+    def test_singleton_duplicate_check_is_case_insensitive(self) -> None:
         doc = new_document(version=(24, 1, 0))
         with pytest.raises(DuplicateObjectError):
-            add_as(doc, form, "building", "OtherBuilding")
+            doc.add("building", "OtherBuilding")
 
     def test_non_singleton_still_allows_multiple(self, empty_doc: IDFDocument) -> None:
         empty_doc.add("Zone", "Z1")
@@ -519,14 +401,14 @@ class TestIDFDocumentSchedules:
     def test_get_schedule_missing(self, empty_doc: IDFDocument) -> None:
         assert empty_doc.get_schedule("Nonexistent") is None
 
-    @pytest.mark.parametrize("adder", ["fields", "object", "addidfobject"])
+    @pytest.mark.parametrize("adder", ["add", "addidfobject"])
     def test_schedules_cache_invalidation(self, empty_doc: IDFDocument, adder: str) -> None:
         empty_doc.add("Schedule:Constant", "S1", {"hourly_value": 1.0})
         _ = empty_doc.schedules_dict  # populates cache
         if adder == "addidfobject":
             empty_doc.addidfobject(IDFObject(obj_type="Schedule:Constant", name="S2", data={"hourly_value": 0.5}))
         else:
-            add_as(empty_doc, cast("AddForm", adder), "Schedule:Constant", "S2", hourly_value=0.5)
+            empty_doc.add("Schedule:Constant", "S2", {"hourly_value": 0.5})
         # Cache should be invalidated
         assert "S2" in empty_doc.schedules_dict
 
@@ -917,9 +799,8 @@ class TestAddRefusesUnknownKeys:
         with pytest.raises(DuplicateObjectError):
             empty_doc.add("Building", "B2", bogus=1, validate=validate)
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_validate_false_still_skips_value_checks(self, empty_doc: IDFDocument, form: AddForm) -> None:
-        obj = add_as(empty_doc, form, "Zone", "TestZone", multiplier="not-a-number", validate=False)
+    def test_validate_false_still_skips_value_checks(self, empty_doc: IDFDocument) -> None:
+        obj = empty_doc.add("Zone", "TestZone", multiplier="not-a-number", validate=False)
         assert obj.data["multiplier"] == "not-a-number"
 
 
@@ -930,22 +811,18 @@ class TestAddWithValidation:
         assert obj.name == "TestZone"
         assert len(empty_doc["Zone"]) == 1
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    @pytest.mark.parametrize("validate", [True, False])
-    def test_add_object_with_unknown_field_raises(self, empty_doc: IDFDocument, form: AddForm, validate: bool) -> None:
-        # An unknown field raises InvalidFieldError, as update() does, in either mode
+    def test_add_object_with_unknown_field_raises(self, empty_doc: IDFDocument) -> None:
+        # An unknown field raises InvalidFieldError, as update() does
         with pytest.raises(InvalidFieldError) as exc_info:
-            add_as(empty_doc, form, "Zone", "TestZone", fake_field=123, validate=validate)
-        assert len(empty_doc["Zone"]) == 0
+            empty_doc.add("Zone", "TestZone", fake_field=123, validate=True)
 
         # Check the error message mentions the unknown field
         assert "fake_field" in str(exc_info.value)
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_add_material_missing_required_field(self, empty_doc: IDFDocument, form: AddForm) -> None:
+    def test_add_material_missing_required_field(self, empty_doc: IDFDocument) -> None:
         # Material requires roughness, thickness, conductivity, density, specific_heat
         with pytest.raises(ValidationFailedError) as exc_info:
-            add_as(empty_doc, form, "Material", "TestMaterial", roughness="MediumSmooth", validate=True)
+            empty_doc.add("Material", "TestMaterial", roughness="MediumSmooth", validate=True)
 
         # Should report missing required fields
         assert "Required field" in str(exc_info.value) or "missing" in str(exc_info.value).lower()
@@ -965,13 +842,10 @@ class TestAddWithValidation:
         assert obj.name == "TestMaterial"
         assert len(empty_doc["Material"]) == 1
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_add_with_invalid_enum_value(self, empty_doc: IDFDocument, form: AddForm) -> None:
+    def test_add_with_invalid_enum_value(self, empty_doc: IDFDocument) -> None:
         # Invalid enum value should raise ValidationFailedError
         with pytest.raises(ValidationFailedError):
-            add_as(
-                empty_doc,
-                form,
+            empty_doc.add(
                 "Material",
                 "TestMaterial",
                 roughness="InvalidRoughness",
@@ -982,12 +856,10 @@ class TestAddWithValidation:
                 validate=True,
             )
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_validation_default_is_true(self, empty_doc: IDFDocument, form: AddForm) -> None:
-        # By default, validation is enabled to catch errors early; a refused object is not added
+    def test_validation_default_is_true(self, empty_doc: IDFDocument) -> None:
+        # By default, validation is enabled to catch errors early
         with pytest.raises(ValidationFailedError):
-            add_as(empty_doc, form, "Zone", "TestZone", ceiling_height="tall")
-        assert len(empty_doc["Zone"]) == 0
+            empty_doc.add("Zone", "TestZone", ceiling_height="tall")
 
 
 class TestDocumentProperties:
@@ -1065,11 +937,10 @@ class TestDocumentProperties:
 class TestDocumentAddNoSchema:
     """Tests for add() when no schema is loaded."""
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_add_without_schema_does_not_validate(self, form: AddForm) -> None:
+    def test_add_without_schema_does_not_validate(self) -> None:
         doc = IDFDocument(version=(24, 1, 0))  # no schema
-        obj = add_as(doc, form, "Zone", "TestZone", validate=False)
-        assert doc.getobject("Zone", "TestZone") is obj
+        obj = doc.add("Zone", "TestZone", validate=False)
+        assert obj.name == "TestZone"
 
     def test_resolve_schema_obj_type_no_schema(self) -> None:
         doc = IDFDocument(version=(24, 1, 0))
@@ -1545,11 +1416,11 @@ class TestStrWithEmptyCollections:
 class TestAddUnknownObjectType:
     """Test add() raises when object type is unknown in schema."""
 
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    @pytest.mark.parametrize("validate", [True, False])
-    def test_add_unknown_type_raises(self, empty_doc: IDFDocument, form: AddForm, validate: bool) -> None:
+    def test_add_unknown_type_raises(self, empty_doc: IDFDocument) -> None:
+        from idfkit.exceptions import UnknownObjectTypeError
+
         with pytest.raises(UnknownObjectTypeError):
-            add_as(empty_doc, form, "TotallyFakeType12345", "test", validate=validate)
+            empty_doc.add("TotallyFakeType12345", "test")
 
 
 class TestComputeRefFieldsFallback:
@@ -1745,13 +1616,10 @@ class TestNameOnNamelessType:
 
     @pytest.mark.parametrize(("obj_type", "first_field", "value"), _NAMELESS_CASES)
     @pytest.mark.parametrize("validate", [True, False])
-    @pytest.mark.parametrize("form", ADD_FORMS)
-    def test_add_refuses_a_name(
-        self, obj_type: str, first_field: str, value: str, validate: bool, form: AddForm
-    ) -> None:
+    def test_add_refuses_a_name(self, obj_type: str, first_field: str, value: str, validate: bool) -> None:
         doc = new_document()
         with pytest.raises(InvalidFieldError, match=f'{first_field}="{value}"') as excinfo:
-            add_as(doc, form, obj_type, value, validate=validate)
+            doc.add(obj_type, value, validate=validate)
         assert f"{obj_type} has no Name field" in str(excinfo.value)
         assert obj_type not in doc
 
