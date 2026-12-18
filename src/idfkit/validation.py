@@ -158,6 +158,7 @@ def validate_document(  # noqa: C901
     check_singletons: bool = True,
     object_types: list[str] | None = None,
     check_geometry: bool = True,
+    check_required_objects: bool = False,
 ) -> ValidationResult:
     """
     Validate an IDF document against schema.
@@ -168,10 +169,8 @@ def validate_document(  # noqa: C901
         check_references: Check reference integrity (``E009``; a missing ``ScheduleTypeLimits``,
             which EnergyPlus only warns about, is ``W006``), and that each window or glass door
             names a window construction rather than an opaque one (``E013``)
-        check_required: Check required fields, report a group-only object such as
-            ``OutdoorAir:NodeList`` that has no entries (``W004``), and warn about an object
-            type every model must hold, ``Building`` or ``GlobalGeometryRules``, that the
-            document lacks (``W007``; a warning so that a model under construction still validates)
+        check_required: Check required fields, and report a group-only object such as
+            ``OutdoorAir:NodeList`` that has no entries (``W004``)
         check_types: Check field types
         check_ranges: Check numeric ranges
         check_singletons: Check singleton (maxProperties) constraints
@@ -182,6 +181,10 @@ def validate_document(  # noqa: C901
             ceiling that faces down (``W005``): the surface is upside down, as a clockwise
             footprint extruded into an inside-out zone is, and EnergyPlus runs it with
             only a warning and a wrong zone volume
+        check_required_objects: Warn about an object type every model must hold, ``Building``
+            or ``GlobalGeometryRules``, that the document lacks (``W007``). Off by default: a model
+            under construction or a fragment validates, and the default findings stay those of the
+            idfkit-conformance corpus. EnergyPlus refuses to run a model without them.
 
     Returns:
         ValidationResult with all issues found
@@ -234,7 +237,7 @@ def validate_document(  # noqa: C901
     )
     logger.debug("Validating %d object type(s)", len(types_to_check))
 
-    if check_required:
+    if check_required_objects:
         warnings.extend(_missing_required_types(doc, schema, None if not object_types else types_to_check))
 
     # Check singleton (maxProperties) constraints

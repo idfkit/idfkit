@@ -30,8 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `write_epjson` raised `DuplicateObjectError` for two objects of one type sharing a blank name instead
   of keeping only the last ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - `validate_document` reported a bad type, choice or range inside extensible groups (`E003`–`E008`,
-  `vertices[2].vertex_z_coordinate`) and warned (`W007`) about a missing `Building` or
-  `GlobalGeometryRules` ([#379](https://github.com/idfkit/idfkit/pull/379)).
+  `vertices[2].vertex_z_coordinate`), and with `check_required_objects=True` warns (`W007`) about a
+  missing `Building` or `GlobalGeometryRules` ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - Warnings that point at the caller's line skipped frames in sibling packages whose names start like
   idfkit's (`idfkit_mcp`), pointing past their code ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - A file whose version is newer than every bundled schema warned that the newest schema was used
