@@ -7,7 +7,6 @@ constructions based on material layer properties.
 
 from __future__ import annotations
 
-import math
 import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -71,21 +70,39 @@ _LAYERED_CONSTRUCTION_TYPES = (
 # Rated constructions whose R-value comes from a C-factor or F-factor field
 _RATED_CONSTRUCTION_TYPES = ("Construction:CfactorUndergroundWall", "Construction:FfactorGroundFloor")
 
+# The mean gap temperature gas_gap_resistance assumes by default (K)
+_GAP_TEMPERATURE_K = 293.15
+
 # Infrared emissivity of uncoated glass, for a gap face with no glazing layer
 _CLEAR_GLASS_EMISSIVITY = 0.84
 
-# Standard surface film resistances (m²·K/W)
-# From ASHRAE Fundamentals, Chapter 26
+# Standard surface film resistances (m²·K/W), the ASHRAE values that EnergyPlus 24.1 adds in its
+# Envelope Summary "U-Factor with Film" (0.0299, 0.1197, 0.1074 and 0.1620 there)
 FILM_RESISTANCE = {
-    # Exterior surface (15 mph wind)
+    # Exterior surface (15 mph wind); EnergyPlus adds none to a ground-contact surface
     "exterior": 0.030,
-    # Interior surface (still air)
+    # Interior surface (still air), vertical wall
     "interior": 0.120,
     # Interior surface - horizontal, heat flow up (ceiling)
     "interior_ceiling": 0.107,
     # Interior surface - horizontal, heat flow down (floor)
-    "interior_floor": 0.160,
+    "interior_floor": 0.162,
 }
+
+# What EnergyPlus 24.1 does with a rated ground construction, measured from its .eio and Envelope
+# Summary (tests/fixtures/thermal): an F-factor floor's construction (no films) is its effective
+# R = area / (perimeter * F) less this allowance for the films, and must keep more than the 0.15 m
+# concrete layer EnergyPlus puts in it, or EnergyPlus stops with a severe error...
+_FFACTOR_FILM_ALLOWANCE = 0.165
+_FFACTOR_CONCRETE_R = 0.15 / 1.95
+# ...and with no exposed perimeter it is this R (U-factor 0.00565 W/m²·K) whatever the area and F.
+_FFACTOR_NO_PERIMETER_R = 177.0
+# A C-factor wall's construction is 1 / C plus a soil resistance: 0.12 up to 0.25 m of wall height,
+# linear in the height below 2.5 m, and 0.92 from 2.5 m.
+_CFACTOR_SOIL_R_SHALLOW = 0.12
+_CFACTOR_SOIL_R_DEEP = 0.92
+_CFACTOR_SOIL_R_INTERCEPT = 0.0607
+_CFACTOR_SOIL_R_PER_M = 0.3479
 
 # NFRC standard film coefficients for windows (W/m²·K)
 NFRC_FILM_COEFFICIENTS = {
@@ -324,18 +341,34 @@ def _gas_of(material: IDFObject) -> GasProperties | GasMixture:
     gas_type = material.get("gas_type", "Air")
     if str(gas_type).upper() != "CUSTOM":
         return get_gas_properties(gas_type)
-    return GasProperties(
-        conductivity_a=material.get("conductivity_coefficient_a", 0.0),
-        conductivity_b=material.get("conductivity_coefficient_b", 0.0),
-        conductivity_c=material.get("conductivity_coefficient_c", 0.0),
-        viscosity_a=material.get("viscosity_coefficient_a", 0.0),
-        viscosity_b=material.get("viscosity_coefficient_b", 0.0),
-        viscosity_c=material.get("viscosity_coefficient_c", 0.0),
-        specific_heat_a=material.get("specific_heat_coefficient_a", 0.0),
-        specific_heat_b=material.get("specific_heat_coefficient_b", 0.0),
-        specific_heat_c=material.get("specific_heat_coefficient_c", 0.0),
-        molecular_weight=material.get("molecular_weight", 0.0),
+    gas = GasProperties(
+        conductivity_a=material.get("conductivity_coefficient_a") or 0.0,
+        conductivity_b=material.get("conductivity_coefficient_b") or 0.0,
+        conductivity_c=material.get("conductivity_coefficient_c") or 0.0,
+        viscosity_a=material.get("viscosity_coefficient_a") or 0.0,
+        viscosity_b=material.get("viscosity_coefficient_b") or 0.0,
+        viscosity_c=material.get("viscosity_coefficient_c") or 0.0,
+        specific_heat_a=material.get("specific_heat_coefficient_a") or 0.0,
+        specific_heat_b=material.get("specific_heat_coefficient_b") or 0.0,
+        specific_heat_c=material.get("specific_heat_coefficient_c") or 0.0,
+        molecular_weight=material.get("molecular_weight") or 0.0,
     )
+    t = _GAP_TEMPERATURE_K
+    values = {
+        "molecular weight": gas.molecular_weight,
+        "conductivity": gas.conductivity(t),
+        "viscosity": gas.viscosity(t),
+        "specific heat": gas.specific_heat(t),
+    }
+    bad = [f"{name} {value:g}" for name, value in values.items() if not value > 0]
+    if bad:
+        msg = (
+            f"{material.obj_type} '{material.name}' is a Custom gas whose coefficients give a non-positive "
+            f"{', '.join(bad)} at {t} K; give its conductivity, viscosity and specific heat coefficients "
+            "and its molecular weight"
+        )
+        raise ValueError(msg)
+    return gas
 
 
 def _apply_facing_emissivities(layers: list[LayerThermalProperties], materials: list[IDFObject]) -> None:
@@ -350,8 +383,8 @@ def _apply_facing_emissivities(layers: list[LayerThermalProperties], materials: 
         layer.r_value = gas_gap_resistance(
             _gas_of(material),
             layer.thickness,
-            emissivity_1=emissivity_1 or _CLEAR_GLASS_EMISSIVITY,
-            emissivity_2=emissivity_2 or _CLEAR_GLASS_EMISSIVITY,
+            emissivity_1=_CLEAR_GLASS_EMISSIVITY if emissivity_1 is None else emissivity_1,
+            emissivity_2=_CLEAR_GLASS_EMISSIVITY if emissivity_2 is None else emissivity_2,
         )
 
 
@@ -439,14 +472,27 @@ def _nfrc_film_resistance() -> float:
     return 1.0 / NFRC_FILM_COEFFICIENTS["exterior"] + 1.0 / NFRC_FILM_COEFFICIENTS["interior"]
 
 
+def _cfactor_soil_r(height: float) -> float:
+    """The soil resistance EnergyPlus adds to a C-factor wall of *height* metres."""
+    if height <= 0.25:
+        return _CFACTOR_SOIL_R_SHALLOW
+    if height >= 2.5:
+        return _CFACTOR_SOIL_R_DEEP
+    return _CFACTOR_SOIL_R_INTERCEPT + _CFACTOR_SOIL_R_PER_M * height
+
+
 def _rated_r_value(construction: IDFObject, include_films: bool) -> float:
-    """R-value of a C-factor wall or F-factor floor, from its rating."""
+    """R-value of a C-factor wall or F-factor floor, as EnergyPlus builds it from the rating."""
     if construction.obj_type == "Construction:CfactorUndergroundWall":
         c_factor = construction.get("c_factor")
-        if not c_factor or c_factor <= 0:
-            msg = f"{construction.obj_type} '{construction.name}' needs a positive c_factor, got {c_factor!r}"
+        height = construction.get("height")
+        if not c_factor or c_factor <= 0 or not height or height <= 0:
+            msg = (
+                f"{construction.obj_type} '{construction.name}' needs a positive c_factor and height, "
+                f"got {c_factor!r}, {height!r}"
+            )
             raise ValueError(msg)
-        r_value = 1.0 / c_factor
+        r_value = 1.0 / c_factor + _cfactor_soil_r(height)
         return r_value + FILM_RESISTANCE["interior"] if include_films else r_value
 
     f_factor = construction.get("f_factor")
@@ -459,9 +505,18 @@ def _rated_r_value(construction: IDFObject, include_films: bool) -> float:
         )
         raise ValueError(msg)
     if perimeter == 0:
-        return math.inf
-    r_effective = area / (perimeter * f_factor)
-    return r_effective if include_films else max(0.0, r_effective - FILM_RESISTANCE["interior_floor"])
+        r_value = _FFACTOR_NO_PERIMETER_R
+    else:
+        r_effective = area / (perimeter * f_factor)
+        r_value = r_effective - _FFACTOR_FILM_ALLOWANCE
+        if r_value <= _FFACTOR_CONCRETE_R:
+            msg = (
+                f"{construction.obj_type} '{construction.name}': its effective R-value "
+                f"area / (perimeterexposed * f_factor) = {r_effective:.3f} m²·K/W is too low; EnergyPlus "
+                f"rejects an F-factor floor below {_FFACTOR_FILM_ALLOWANCE + _FFACTOR_CONCRETE_R:.3f}"
+            )
+            raise ValueError(msg)
+    return r_value + FILM_RESISTANCE["interior_floor"] if include_films else r_value
 
 
 def _r_value(construction: IDFObject, layers: list[LayerThermalProperties], include_films: bool) -> float:
@@ -498,16 +553,19 @@ def calculate_r_value(construction: IDFObject, include_films: bool = True) -> fl
 
     For opaque constructions, sums the thermal resistance of all layers; the films are the
     ASHRAE values for a vertical wall (``FILM_RESISTANCE["exterior"]`` and ``["interior"]``)
-    whatever the surface's orientation. Glazing assemblies use the NFRC film coefficients
-    (``NFRC_FILM_COEFFICIENTS``). For glazing constructions with SimpleGlazingSystem, the stored
-    R-value includes films; when ``include_films=False`` the NFRC film resistances are subtracted.
+    whatever the surface's orientation, which is what EnergyPlus's Envelope Summary adds for an
+    outdoor wall. For a roof it adds ``["interior_ceiling"]`` instead of ``["interior"]``, for a
+    floor ``["interior_floor"]``, and for a ground-contact surface no exterior film. Glazing
+    assemblies use the NFRC film coefficients (``NFRC_FILM_COEFFICIENTS``). For glazing
+    constructions with SimpleGlazingSystem, the stored R-value includes films; when
+    ``include_films=False`` the NFRC film resistances are subtracted.
 
-    ``Construction:CfactorUndergroundWall`` gives ``1 / c_factor`` (the C-factor rates the wall
-    surface to surface, without soil or films), plus the interior wall film when films are
-    included. ``Construction:FfactorGroundFloor`` gives the effective
-    ``area / (perimeterexposed * f_factor)`` that EnergyPlus derives (the F-factor already includes
-    soil and films), less the interior floor film when they are excluded; with no exposed
-    perimeter, ``math.inf``. Neither is the layered construction EnergyPlus builds from them.
+    ``Construction:CfactorUndergroundWall`` and ``Construction:FfactorGroundFloor`` give the R-value
+    of the construction EnergyPlus 24.1 builds from the rating, which its Envelope Summary reports:
+    for a C-factor wall, ``1 / c_factor`` plus a soil resistance that grows with ``height`` (0.12
+    up to 0.25 m, ``0.0607 + 0.3479 * height`` below 2.5 m and 0.92 from there); for an F-factor
+    floor, the effective ``area / (perimeterexposed * f_factor)`` less 0.165 for the films, or
+    177.0 with no exposed perimeter. With films, each adds its interior film (wall or floor).
 
     Args:
         construction: Construction IDFObject
@@ -520,7 +578,9 @@ def calculate_r_value(construction: IDFObject, include_films: bool = True) -> fl
     Raises:
         DanglingReferenceError: If a layer names a material the document does not have.
         ValueError: If *construction* has layers but is not in a document, so they cannot be
-            resolved, or a C-/F-factor construction lacks its rating.
+            resolved, a C-/F-factor construction lacks its rating, or an F-factor floor's
+            effective R-value is too low for EnergyPlus to build it, or a ``Custom`` gas gap lacks
+            usable coefficients.
     """
     return _r_value(construction, _construction_layers(construction), include_films)
 
@@ -540,7 +600,7 @@ def calculate_u_value(construction: IDFObject) -> float:
         construction: Construction IDFObject
 
     Returns:
-        Overall heat transfer coefficient in W/m²·K, or 0.0 when the R-value is 0 or infinite
+        Overall heat transfer coefficient in W/m²·K, or 0.0 when the R-value is 0
 
     Raises:
         DanglingReferenceError: If a layer names a material the document does not have.

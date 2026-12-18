@@ -169,8 +169,12 @@ class GasMixture:
         >>> round(mix.molecular_weight, 2)
         38.85
 
+    The fractions are used as given, not normalised, as EnergyPlus 24.1 uses a
+    ``WindowMaterial:GasMixture``'s: a run with fractions summing to 1.05 or 0.9 reports a U-factor
+    that only the unnormalised fractions reproduce.
+
     Attributes:
-        components: ``(gas, mole fraction)`` pairs; the fractions sum to 1.
+        components: ``(gas, mole fraction)`` pairs; the fractions sum to 1 within 0.01.
     """
 
     components: tuple[tuple[GasProperties, float], ...]
@@ -178,6 +182,9 @@ class GasMixture:
     def __post_init__(self) -> None:
         if not self.components:
             msg = "A gas mixture needs at least one component"
+            raise ValueError(msg)
+        if not all(math.isfinite(fraction) for _, fraction in self.components):
+            msg = f"Gas mixture fractions must be finite, got {[f for _, f in self.components]}"
             raise ValueError(msg)
         if any(fraction < 0 for _, fraction in self.components):
             msg = f"Gas mixture fractions must not be negative, got {[f for _, f in self.components]}"
@@ -192,8 +199,8 @@ class GasMixture:
         """Build a mixture from mole fractions keyed by gas type name or by ``GasProperties``.
 
         Raises:
-            ValueError: If a gas type is unknown, a fraction is negative or the fractions do not
-                sum to 1 (within 0.01).
+            ValueError: If a gas type is unknown, a fraction is negative or not finite, or the
+                fractions do not sum to 1 (within 0.01).
         """
         components: list[tuple[GasProperties, float]] = []
         for gas, fraction in fractions.items():
@@ -318,7 +325,8 @@ def gas_gap_resistance(
         Thermal resistance in m²·K/W
 
     Raises:
-        ValueError: If thickness or emissivities are not positive, or the gas type is unknown.
+        ValueError: If thickness or emissivities are not positive, the gas type is unknown, or the
+            gas's conductivity, viscosity, specific heat or molecular weight is not positive.
     """
     if thickness <= 0:
         msg = f"Gap thickness must be positive, got {thickness}"
@@ -333,6 +341,13 @@ def gas_gap_resistance(
     k = props.conductivity(temperature_k)
     mu = props.viscosity(temperature_k)
     cp = props.specific_heat(temperature_k)
+
+    if not (k > 0 and mu > 0 and cp > 0 and props.molecular_weight > 0):
+        msg = (
+            f"Gas properties must be positive at {temperature_k} K, got conductivity {k:g}, viscosity {mu:g}, "
+            f"specific heat {cp:g} and molecular weight {props.molecular_weight:g}"
+        )
+        raise ValueError(msg)
 
     # Density from ideal gas law (approximately)
     # rho = P * M / (R * T), at 101325 Pa
@@ -374,44 +389,22 @@ def gas_gap_resistance(
     return r_total
 
 
-# Pre-computed typical R-values for standard gaps at NFRC conditions
-# (20°C mean temperature, 15K temperature difference, clear glass ε=0.84)
+# Typical R-values (m²·K/W) of 6 to 15 mm gaps between clear glass (emissivity 0.84), keyed by gas
+# type and gap thickness in mm: gas_gap_resistance at its default conditions (20 °C mean
+# temperature, 15 K across the gap), so typical_gap_r_value is continuous where it leaves the table.
 TYPICAL_GAP_R_VALUES: dict[str, dict[float, float]] = {
-    # gap thickness (mm) -> R-value (m²·K/W)
-    "AIR": {
-        6: 0.11,
-        9: 0.13,
-        12: 0.14,
-        15: 0.14,
-    },
-    "ARGON": {
-        6: 0.11,
-        9: 0.14,
-        12: 0.15,
-        15: 0.16,
-    },
-    "KRYPTON": {
-        6: 0.13,
-        9: 0.16,
-        12: 0.17,
-        15: 0.17,
-    },
-    "XENON": {
-        6: 0.14,
-        9: 0.18,
-        12: 0.19,
-        15: 0.20,
-    },
+    gas: {mm: gas_gap_resistance(gas, mm / 1000) for mm in (6, 9, 12, 15)} for gas in _GAS_PROPERTIES
 }
 
 
 def typical_gap_r_value(gas_type: str, thickness_mm: float) -> float:
     """Get typical R-value for a gas gap at standard conditions.
 
-    Interpolates the pre-computed clear-glass values in ``TYPICAL_GAP_R_VALUES``,
-    which cover gaps of 6 to 15 mm. Outside that range, and for a gas type the
-    table lacks, it returns [gas_gap_resistance][idfkit.thermal.gas.gas_gap_resistance]
-    for clear glass instead of clamping to the nearest table entry.
+    Interpolates the clear-glass values in ``TYPICAL_GAP_R_VALUES``, which cover gaps
+    of 6 to 15 mm and are [gas_gap_resistance][idfkit.thermal.gas.gas_gap_resistance]
+    at those thicknesses. Outside that range, and for a gas type the table lacks, it
+    returns ``gas_gap_resistance`` for clear glass, so the result has no step at
+    the table's edges.
 
     Args:
         gas_type: Gas type (Air, Argon, Krypton, Xenon)

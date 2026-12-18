@@ -119,7 +119,7 @@ r_gap = gas_gap_resistance(
     delta_t=15.0,
 )
 
-# Quick lookup of a clear-glass R-value (table for 6-15 mm, computed outside it)
+# Quick clear-glass R-value: gas_gap_resistance, interpolated between 6, 9, 12 and 15 mm
 r = typical_gap_r_value("Argon", thickness_mm=12.0)
 
 # Low-e: pass the emissivities of the two faces bounding the gap
@@ -130,7 +130,7 @@ r_low_e = gas_gap_resistance("Argon", 0.012, emissivity_1=0.04, emissivity_2=0.8
 # --8<-- [start:gas-mixture]
 from idfkit.thermal.gas import GasMixture, GasProperties, gas_gap_resistance, get_gas_properties
 
-mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})  # fractions must sum to 1
+mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})  # sum to 1 within 0.01, used as given
 r_mix = gas_gap_resistance(mix, thickness=0.0127)
 
 argon = get_gas_properties("Argon")  # a GasProperties; build your own for a custom gas
