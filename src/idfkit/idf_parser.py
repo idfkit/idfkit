@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, cast
 
-from ._stacklevel import first_caller_outside_idfkit
+from ._caller import first_caller_outside_idfkit
 from .cst import CSTNode, DocumentCST
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import (

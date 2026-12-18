@@ -5,10 +5,10 @@ from __future__ import annotations
 import warnings
 from pathlib import Path
 
-import idfkit._stacklevel as stacklevel
-from idfkit._stacklevel import first_caller_outside_idfkit
+import idfkit._caller as caller_module
+from idfkit._caller import first_caller_outside_idfkit
 
-_PACKAGE = Path(stacklevel.__file__).resolve().parent
+_PACKAGE = Path(caller_module.__file__).resolve().parent
 
 
 def _warn_from(filename: str) -> warnings.WarningMessage:

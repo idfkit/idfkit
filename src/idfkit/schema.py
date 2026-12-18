@@ -1214,7 +1214,7 @@ class SchemaManager:
                 if schema_path is not None and closest[:2] != version[:2]:
                     # Not a patch of a known release: a newer EnergyPlus, whose objects and field
                     # order this schema may not describe.
-                    from ._stacklevel import first_caller_outside_idfkit
+                    from ._caller import first_caller_outside_idfkit
 
                     warnings.warn(
                         f"EnergyPlus {version_string(version)} is newer than every bundled schema; "

@@ -14,7 +14,7 @@ import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from ._stacklevel import first_caller_outside_idfkit
+from ._caller import first_caller_outside_idfkit
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import FileFormatError, IDFParseError, ParseDiagnostic, VersionNotFoundError, closest_name
 from .objects import IDFObject, drop_blank_group_slots, is_blank_slot

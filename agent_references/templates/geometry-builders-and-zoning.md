@@ -42,7 +42,7 @@ Each piece is concave, so there is no `zoning=` argument: every piece is one zon
 `ZoningScheme` controls how each story is partitioned:
 
 - `BY_STOREY` (default) — one zone per floor.
-- `CORE_PERIMETER` — core + one perimeter zone per side per floor. Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m). Collinear vertices are dropped first. When the depth does not fit a convex footprint (an 8 m square, a 9 m deep bar at the default depth), the floor becomes one zone with a `UserWarning`; pass a smaller `perimeter_depth`.
+- `CORE_PERIMETER` — core + one perimeter zone per footprint edge, per floor: 4 for a rectangle, 6 for an L, 8 for a U or T, 12 for an H. Zones are named by orientation (`Perimeter_North`; `Perimeter_North_1`, `_2` when several edges face one way). Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m). If the depth leaves no single core inside the footprint (a wing narrower than twice the depth), the story stays one zone and a `UserWarning` says so: lower `perimeter_depth` or use `CUSTOM`.
 - `CUSTOM` — caller supplies `ZoneFootprint` polygons for each floor. The zones, not the footprint, are built, so they should tile it: gaps, overlaps or spill-over raise a `UserWarning`. A side shared with several neighbours (a T-junction) is cut at their corners and matched. Passing `custom_zones` with another scheme raises `ValueError`.
 
 A closed ring (last vertex repeating the first, as GeoJSON and shapely write it) and repeated consecutive vertices are dropped from any footprint, so they no longer make zero-area walls.

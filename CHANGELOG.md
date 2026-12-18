@@ -73,8 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `link_blocks` split the upper floor too, so a floor over several roofs links reciprocally and an
   overhang stays `Outdoors`; a fully covered roof is no longer left exposed, and overlaps it cannot link
   warn (PR-TBD).
-- `CORE_PERIMETER` zoning warned when it fell back to one zone, and zoned footprints with a closing
-  vertex, repeated vertices or collinear vertices, which collapsed or made zero-area walls (PR-TBD).
+- Footprints given with a closing vertex (a GeoJSON ring) or a repeated vertex built a zero-area wall;
+  those vertices are now dropped (PR-TBD).
 - `CUSTOM` zoning matched walls at T-junctions and warned when the zones do not tile the footprint;
   `air_boundary=True` created its `"Air Boundary"` construction when another one existed (PR-TBD).
 - `get_scene` reported a `Shading:Zone:Detailed` whose base surface is missing as unresolved
@@ -131,6 +131,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SchemaManager.clear_cache()` could not free them (PR-TBD).
 - `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
   and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy (PR-TBD).
+
+## [1.4.1] - 2026-12-18
+
+### Changed
+
+- `CORE_PERIMETER` zoning split L-, U-, H- and T-shaped footprints into a core and one perimeter zone
+  per edge instead of one zone per story. When the perimeter depth leaves no single core, for example
+  a wing narrower than twice the depth, the story stays one zone and a `UserWarning` says so
+  ([#375](https://github.com/idfkit/idfkit/issues/375), [#376](https://github.com/idfkit/idfkit/pull/376)).
 
 ## [1.4.0] - 2026-12-17
 
@@ -1853,7 +1862,8 @@ Initial public release.
 - Performance benchmarks comparing idfkit against eppy and opyplus. ([#5](https://github.com/idfkit/idfkit/pull/5))
 - MkDocs Material documentation site with a full API reference, an eppy migration guide, and a getting-started Jupyter notebook. ([#2](https://github.com/idfkit/idfkit/pull/2))
 
-[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/idfkit/idfkit/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/idfkit/idfkit/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.2...v1.3.0
 [1.3.0-rc.2]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.1...v1.3.0-rc.2

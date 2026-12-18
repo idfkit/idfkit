@@ -1,12 +1,10 @@
-"""Where a warning raised deep inside idfkit should point: at the caller's code, not at idfkit."""
+"""Where a warning raised inside idfkit should point: the user's code, not idfkit's."""
 
 from __future__ import annotations
 
 import inspect
 import os
 from pathlib import Path
-
-__all__ = ["first_caller_outside_idfkit"]
 
 _PACKAGE = str(Path(__file__).resolve().parent)
 
@@ -18,8 +16,10 @@ _PACKAGE_PREFIX = os.path.join(_PACKAGE, "")
 def first_caller_outside_idfkit() -> int:
     """The ``stacklevel`` of the first frame outside the idfkit package, for a warning's location.
 
-    One finding is reached through several public entry points (``load_idf``, ``parse_idf``,
-    ``get_schema``), so a fixed level would point the warning into idfkit for some of them.
+    A public function often reaches the code that warns through several others (``model.save()``
+    reaches ``save_idf()`` through the compatibility layer, ``create_block()`` reaches the zoning
+    splitter through ``ZonedBlock.build()``), so a fixed level would point the warning into idfkit
+    for one route or another.  Pass the result straight to ``warnings.warn(..., stacklevel=...)``.
     """
     frame = inspect.currentframe()
     level = 0
