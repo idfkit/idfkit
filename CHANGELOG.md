@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `DesignDayManager.apply_to_model()` and `apply_ashrae_sizing()` raise
+  `MissingDesignDaysError` (a `NoDesignDaysError`) when the DDY lacks a requested design day, and
+  `ValueError` for an unknown percentile, before changing the model; they used to remove the model's
+  design days and add only those found (PR-TBD).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
