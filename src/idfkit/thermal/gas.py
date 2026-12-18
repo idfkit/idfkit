@@ -9,9 +9,9 @@ and ISO 15099 standard.
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections.abc import Mapping
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Literal, TypeAlias
 
 __all__ = [
@@ -422,10 +422,8 @@ def typical_gap_r_value(gas_type: str, thickness_mm: float) -> float:
     if not thicknesses[0] <= thickness_mm <= thicknesses[-1]:
         return gas_gap_resistance(gas_type, thickness_mm / 1000)
 
-    # Linear interpolation
-    for t, t_next in pairwise(thicknesses):
-        if thickness_mm <= t_next:
-            r1, r2 = table[t], table[t_next]
-            frac = (thickness_mm - t) / (t_next - t)
-            return r1 + frac * (r2 - r1)
-    return table[thicknesses[-1]]  # a one-entry table
+    # Linear interpolation between the two tabulated thicknesses around thickness_mm
+    upper = max(1, bisect_left(thicknesses, thickness_mm))
+    t, t_next = thicknesses[upper - 1], thicknesses[upper]
+    r1, r2 = table[t], table[t_next]
+    return r1 + (thickness_mm - t) / (t_next - t) * (r2 - r1)

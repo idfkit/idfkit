@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import math
 from pathlib import Path
 
@@ -854,6 +855,37 @@ class TestUnsupportedInputsAreLoud:
         doc.add("Material", "Ins", roughness="Rough", thickness=0.1, conductivity=0.04, density=30, specific_heat=1000)
         roof = doc.add("Construction", "GreenRoof", outside_layer="Soil", layer_2="Ins")
         assert calculate_r_value(roof, include_films=False) == pytest.approx(0.3 / 0.35 + 2.5)
+
+    @pytest.mark.parametrize(
+        ("components", "match"),
+        [((), "at least one component"), ((("ARGON", 1.1), ("AIR", -0.1)), "must not be negative")],
+    )
+    def test_gas_mixture_rejects_empty_or_negative_components(
+        self, components: tuple[tuple[str, float], ...], match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            GasMixture(tuple((get_gas_properties(gas), fraction) for gas, fraction in components))
+
+    def test_gas_gap_resistance_rejects_non_positive_gas_properties(self) -> None:
+        """A custom gas whose polynomials go negative at the gap temperature is an error, not a number."""
+        no_conductivity = dataclasses.replace(get_gas_properties("AIR"), conductivity_a=-1.0, conductivity_b=0.0)
+        with pytest.raises(ValueError, match="Gas properties must be positive"):
+            gas_gap_resistance(no_conductivity, 0.012)
+
+    @pytest.mark.parametrize(
+        ("obj_type", "fields"),
+        [
+            ("Construction:CfactorUndergroundWall", {"c_factor": 0.0, "height": 2.0}),
+            ("Construction:CfactorUndergroundWall", {"c_factor": 0.5}),
+            ("Construction:FfactorGroundFloor", {"f_factor": 0.8, "area": 0.0, "perimeterexposed": 40.0}),
+            ("Construction:FfactorGroundFloor", {"f_factor": 0.8, "area": 100.0, "perimeterexposed": -1.0}),
+        ],
+    )
+    def test_rated_construction_without_a_usable_rating_raises(self, obj_type: str, fields: dict[str, float]) -> None:
+        """A C- or F-factor construction missing its rating inputs has no R-value; it must not read as 0."""
+        construction = new_document(version=(24, 1, 0)).add(obj_type, "Rated", **fields, validate=False)
+        with pytest.raises(ValueError, match="needs a positive"):
+            calculate_r_value(construction)
 
 
 # Reference values from EnergyPlus 24.1.0 runs; see tests/fixtures/thermal/README.md
