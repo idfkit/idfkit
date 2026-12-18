@@ -94,7 +94,7 @@ packages required:
 
 from __future__ import annotations
 
-from ..exceptions import NoDesignDaysError
+from ..exceptions import MissingDesignDaysError, NoDesignDaysError
 from .designday import DesignDayManager, DesignDayType, apply_ashrae_sizing
 from .download import PartialWeatherFiles, WeatherDownloader, WeatherFiles
 from .epw import WeatherFile, load_epw, monthly_means, parse_epw
@@ -107,6 +107,7 @@ __all__ = [
     "DesignDayType",
     "GeocodingError",
     "GeocodingErrorKind",
+    "MissingDesignDaysError",
     "NoDesignDaysError",
     "PartialWeatherFiles",
     "SearchResult",

@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `polygon_intersection_parts_2d()` returned every separate piece of the overlap of two polygons,
   convex or concave ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- Schedule `values()` and `evaluate()` applied `RunPeriodControl:DaylightSavingTime`, reading a
+  schedule an hour ahead on DST days and matching EnergyPlus 24.1 output bit for bit over whole years;
+  `daylight_saving=False` gives clock values ([#381](https://github.com/idfkit/idfkit/pull/381)).
+- `get_special_day_types()` returned the day type of each `RunPeriodControl:SpecialDays` date, a later
+  entry overwriting an earlier one as in EnergyPlus ([#381](https://github.com/idfkit/idfkit/pull/381)).
 
 ### Changed
 
@@ -36,6 +41,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `set_wwr(orientation=...)` selects walls by the direction they face in the world, applying
   `Building.north_axis`, zone relative north and clockwise vertex entry, so a rotated model may glaze
   other walls ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- **Breaking:** schedule evaluation raises `MalformedScheduleError` on input EnergyPlus refuses: a
+  Schedule:File with a non-numeric cell, an incomplete Day:Interval or Day:List, a Week:Compact with
+  unassigned or duplicate day types, a Schedule:Year with missing or overlapping days ([#381](https://github.com/idfkit/idfkit/pull/381)).
+- **Breaking:** `DesignDayManager.apply_to_model()` and `apply_ashrae_sizing()` raise
+  `MissingDesignDaysError` (a `NoDesignDaysError`) when the DDY lacks a requested design day, and
+  `ValueError` for an unknown percentile, before changing the model; they used to remove the model's
+  design days and add only those found ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- **Breaking:** `IDFDocument.run()` raised `SimulationError` when EnergyPlus failed, as eppy's
+  `run()` does, instead of returning a result with `success=False`; call `simulate()` to keep the
+  result ([#383](https://github.com/idfkit/idfkit/pull/383)).
+- **Breaking:** eppy's `get_referenced_object()` followed only the field's object-list, returning
+  `None` instead of a same-named object of another type; `getrange()` raised `InvalidFieldError` for
+  a field the type lacks instead of returning `{}` ([#383](https://github.com/idfkit/idfkit/pull/383)).
 - `CORE_PERIMETER` zoning split a wing narrower than twice the perimeter depth into perimeter zones
   only, and a core cut in two into `Core_1`, `Core_2`, instead of one zone per story; footprints it
   already split kept the same zones ([#384](https://github.com/idfkit/idfkit/pull/384)).
@@ -85,6 +103,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   volume as EnergyPlus 24.1 does, warning where EnergyPlus cannot ([#380](https://github.com/idfkit/idfkit/pull/380)).
 - `rotate_building`, `scale_building` and `bounding_box` warned in `Relative` models whose zones have an
   origin or relative north, which they do not transform ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `Schedule:Compact` and `Schedule:Week:Compact` matched day types as EnergyPlus does (`Weekday`,
+  `For:Weekdays`, any case); duplicate or unknown `For:` fields and garbled `Until:` fields became
+  `compact_problems` (`E011`), and unassigned day types warn ([#381](https://github.com/idfkit/idfkit/pull/381)).
+- Schedule evaluation applied design-day `RunPeriodControl:SpecialDays`, resolved leap-year weekday
+  rules, read a common year's Feb 28 last hour and a run's last hour, and ignored a Schedule:File
+  byte-order mark, as EnergyPlus 24.1 does; the agent reference no longer claimed `ScheduleTypeLimits`
+  resolution ([#381](https://github.com/idfkit/idfkit/pull/381)).
+- Schedule evaluation raised on a `Schedule:Year` read at EnergyPlus 8.9–22.1, whose months and days
+  parse as `1.0`, and on a `Schedule:File` before 22.1, which has no daylight-saving field ([#381](https://github.com/idfkit/idfkit/pull/381)).
+- Thermal calculations ignored low-e coatings, gas mixtures, custom gases, green-roof soil and C-/F-factor
+  constructions and gave SHGC 1.0 for spectral glazing; they computed these (so glazing U-values shifted),
+  returned `None` for spectral glazing, raised for unusable custom-gas coefficients and warned when they
+  skipped a layer ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- C-factor walls and F-factor floors got the R-value EnergyPlus 24.1 builds for them, soil and film
+  allowances included, and `FILM_RESISTANCE["interior_floor"]` became 0.162, EnergyPlus's floor film
+  ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- `gas_gap_resistance()` accepted a `GasProperties` or the new `GasMixture`, and `typical_gap_r_value()`
+  no longer clamped outside 6–15 mm; its table is now `gas_gap_resistance()`, so it has no step at the
+  table edges ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- `StationIndex.nearest(max_distance_km=...)` missed stations across the ±180° meridian and some near
+  the poles ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- `HTMLResult` read the `Report:` and `For:` labels of EnergyPlus's real `eplustbl.htm`, so
+  `for_string` was filled and `tablesbyreport()` grouped tables by their actual report ([#383](https://github.com/idfkit/idfkit/pull/383)).
+- `CSVResult` stored `0.0` for blank cells, filling the Daily and Monthly columns of an hourly CSV
+  with zeros; blanks are skipped and `CSVColumn.timestamps` dates each value ([#383](https://github.com/idfkit/idfkit/pull/383)).
+- The simulation cache key ignored the EnergyPlus build and `output_prefix`, so a hit could return
+  another build's results or files named for another prefix; the key also covers ExpandObjects, Slab
+  and Basement ([#383](https://github.com/idfkit/idfkit/pull/383)).
+- `result.errors` for a run with no `.err` file read as a clean report; it now sets
+  `err_file_missing`, and `warmup_converged` is false when EnergyPlus reports a Severe
+  `CheckWarmupConvergence` error ([#383](https://github.com/idfkit/idfkit/pull/383)).
+- `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
+  and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy ([#383](https://github.com/idfkit/idfkit/pull/383)).
 
 ## [1.4.1] - 2026-12-18
 

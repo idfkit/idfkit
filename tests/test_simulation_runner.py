@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import re
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -31,6 +33,7 @@ from idfkit.simulation.runner import _build_command, _ensure_sql_output, _prepar
 if TYPE_CHECKING:
     from idfkit import IDFDocument
     from idfkit._generated_types import SimulationControl
+    from idfkit.simulation.result import SimulationResult
 
 
 @pytest.fixture
@@ -919,6 +922,90 @@ class TestSimulateCacheCoversExternalFiles:
         simulate(model, weather_file, energyplus=mock_config, output_dir=run_dir, cache=cache)
         simulate(model, weather_file, energyplus=mock_config, output_dir=run_dir, cache=cache)
         assert mock_run.call_count == 2
+
+
+class TestSimulateCacheKeyCoversRun:
+    """The key covers the EnergyPlus build and the output prefix, not just the model and flags."""
+
+    @pytest.fixture
+    def mock_run(self) -> Iterator[MagicMock]:
+        with patch("idfkit.simulation.runner.run_process") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            yield mock_run
+
+    @pytest.fixture
+    def model(self) -> IDFDocument:
+        return runnable_model()
+
+    @pytest.fixture
+    def run(
+        self, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path, model: IDFDocument
+    ) -> Callable[..., SimulationResult]:
+        """Simulate ``model`` against one shared cache, each run in its own directory under ``tmp_path``."""
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        runs = itertools.count()
+
+        def _run(energyplus: EnergyPlusConfig = mock_config, **kwargs: Any) -> SimulationResult:
+            output_dir = tmp_path / f"run-{next(runs)}"
+            return simulate(model, weather_file, energyplus=energyplus, output_dir=output_dir, cache=cache, **kwargs)
+
+        return _run
+
+    def test_other_output_prefix_is_a_miss(self, mock_run: MagicMock, run: Callable[..., SimulationResult]) -> None:
+        run(output_prefix="alpha")
+        second = run(output_prefix="beta")
+        assert not second.cached
+        assert second.output_prefix == "beta"
+        assert mock_run.call_count == 2
+        third = run(output_prefix="beta")
+        assert third.cached
+        assert third.output_prefix == "beta"
+
+    def test_other_energyplus_version_is_a_miss(
+        self,
+        mock_run: MagicMock,
+        run: Callable[..., SimulationResult],
+        mock_config: EnergyPlusConfig,
+        model: IDFDocument,
+    ) -> None:
+        run()
+        major, minor, patch_ = mock_config.version
+        other = EnergyPlusConfig(
+            executable=mock_config.executable,
+            version=(major, minor, patch_ + 1),
+            install_dir=mock_config.install_dir,
+            idd_path=mock_config.idd_path,
+        )
+        with patch("idfkit.simulation.runner.resolve_version_mismatch", return_value=(model, None)):
+            assert not run(energyplus=other).cached
+        assert mock_run.call_count == 2
+
+    def test_rebuilt_executable_is_a_miss(
+        self, mock_run: MagicMock, run: Callable[..., SimulationResult], mock_config: EnergyPlusConfig
+    ) -> None:
+        run()
+        assert run().cached
+        mock_config.executable.write_bytes(b"#!/bin/sh\n# rebuilt\n")
+        assert not run().cached
+        assert mock_run.call_count == 2
+
+    def test_other_installation_is_a_miss(
+        self,
+        mock_run: MagicMock,
+        run: Callable[..., SimulationResult],
+        mock_config: EnergyPlusConfig,
+        tmp_path: Path,
+    ) -> None:
+        run()
+        other_dir = tmp_path / "other-install"
+        other_dir.mkdir()
+        exe = other_dir / "energyplus"
+        exe.touch()
+        exe.chmod(0o755)
+        other = EnergyPlusConfig(
+            executable=exe, version=mock_config.version, install_dir=other_dir, idd_path=mock_config.idd_path
+        )
+        assert not run(energyplus=other).cached
 
 
 class TestSimulateCacheHitLocalOutputDir:

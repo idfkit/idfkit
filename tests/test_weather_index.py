@@ -1222,6 +1222,27 @@ class TestNearest:
         results = idx.nearest(0.0, 0.0, max_distance_km=50.0)
         assert results == []  # ~55 km > 50 km limit
 
+    @staticmethod
+    def _station_at(wmo: str, latitude: float, longitude: float) -> WeatherStation:
+        station = _station(_fixture_stations()[0], "TST", "", f"City{wmo}", wmo)
+        return replace(station, latitude=latitude, longitude=longitude)
+
+    @pytest.mark.parametrize("query_longitude", [179.99, -179.99])
+    def test_max_distance_finds_stations_across_the_antimeridian(self, query_longitude: float) -> None:
+        idx = StationIndex.from_stations([
+            self._station_at("911111", -16.8, 179.95),
+            self._station_at("922222", -16.8, -179.95),
+            self._station_at("933333", -16.8, 175.0),
+        ])
+        results = idx.nearest(-16.8, query_longitude, limit=3, max_distance_km=100.0)
+        assert sorted(r.station.wmo for r in results) == ["911111", "922222"]
+
+    def test_max_distance_near_the_pole_spans_every_longitude(self) -> None:
+        """At 89.8° N, 50 km reaches across the pole to the opposite meridian."""
+        idx = StationIndex.from_stations([self._station_at("944444", 89.9, -170.0)])
+        results = idx.nearest(89.8, 10.0, max_distance_km=50.0)
+        assert [r.station.wmo for r in results] == ["944444"]
+
 
 class TestFilter:
     def test_filter_by_country(self) -> None:

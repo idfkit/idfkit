@@ -192,6 +192,9 @@ class CompactDayRule:
     interpolation: Interpolation = Interpolation.NO
     """The block's ``Interpolate:`` mode. EnergyPlus applies it to this ``For:`` block only."""
 
+    for_text: str = ""
+    """The ``For:`` field as written, for messages."""
+
 
 @dataclass
 class CompactPeriod:

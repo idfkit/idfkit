@@ -9,6 +9,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from idfkit import new_document
+from idfkit.schedules import evaluate
+from idfkit.schedules.evaluate import MalformedScheduleError
 from idfkit.schedules.file import (
     ScheduleFileCache,
     _read_schedule_file,
@@ -119,10 +122,10 @@ class TestReadScheduleFile:
         fs = MagicMock()
         fs.read_text.return_value = "timestamp,value\n2024-01-01,0.5\n2024-01-02,0.75"
 
-        result = _read_schedule_file(obj, fs, Path("test.csv"))
-        # Should skip header but still parse the date string as non-numeric
-        # Actually this will fail on the date - let me fix the test
-        assert len(result) == 0  # Both rows have non-numeric first column
+        # The header is skipped, but column 1 of every data row is a date, not a number: EnergyPlus
+        # stops on the file rather than dropping the rows.
+        with pytest.raises(MalformedScheduleError, match=r"row 2.*'2024-01-01'"):
+            _read_schedule_file(obj, fs, Path("test.csv"))
 
     def test_second_column(self) -> None:
         """Test reading from second column."""
@@ -449,38 +452,6 @@ class TestFileDay:
         assert _file_day(date(2024, 3, 1), 8784, 24) == 60
         assert _file_day(date(2023, 3, 1), 8784, 24) == 60
 
-    def test_past_the_last_row_returns_the_last_value(self) -> None:
-        """A date past the file's rows gives its last value."""
-        obj = MagicMock()
-        obj.get.side_effect = lambda f: {"File Name": "test.csv", "Minutes per Item": 60}.get(f)
-        fs = MagicMock()
-        fs.read_text.return_value = "1.0\n2.0\n3.0"
-
-        assert evaluate_schedule_file(obj, datetime(2023, 6, 1), fs, Path("/base"), ScheduleFileCache()) == 3.0
-
-
-class TestEvaluateScheduleFileEmpty:
-    """Tests for evaluate_schedule_file with empty values (line 231)."""
-
-    def test_empty_schedule_file_returns_zero(self) -> None:
-        """Empty schedule file returns 0.0."""
-        obj = MagicMock()
-        obj.get.side_effect = lambda f: {
-            "File Name": "empty.csv",
-            "Column Number": 1,
-            "Rows to Skip at Top": 0,
-            "Column Separator": "Comma",
-            "Minutes per Item": 60,
-            "Interpolate to Timestep": None,
-        }.get(f)
-
-        fs = MagicMock()
-        fs.read_text.return_value = ""
-
-        cache = ScheduleFileCache()
-        result = evaluate_schedule_file(obj, datetime(2024, 1, 1, 0, 0), fs, Path("/base"), cache)
-        assert result == 0.0
-
 
 class TestGetScheduleFileValuesDefaults:
     """Tests for get_schedule_file_values without fs/cache (lines 264-265->268)."""
@@ -530,3 +501,92 @@ class TestGetScheduleFileValuesDefaults:
             result = get_schedule_file_values(obj, fs=None, base_path=None, cache=cache)
 
         assert result == [0.9]
+
+
+def _file_obj(**fields: object) -> MagicMock:
+    """A mock Schedule:File reading ``test.csv`` with the given fields."""
+    base: dict[str, object] = {"File Name": "test.csv", "Column Number": 1, "Rows to Skip at Top": 0}
+    base.update(fields)
+    obj = MagicMock()
+    obj.name = "F"
+    obj.get.side_effect = base.get
+    return obj
+
+
+def _fs(text: str) -> MagicMock:
+    fs = MagicMock()
+    fs.read_text.return_value = text
+    return fs
+
+
+class TestMalformedScheduleFile:
+    """A file EnergyPlus refuses raises instead of shifting or padding its values."""
+
+    def test_non_numeric_row_raises(self) -> None:
+        """A non-numeric cell would shift every later hour if dropped; EnergyPlus stops on it."""
+        rows = ["1.0"] * 8760
+        rows[100] = "NA"
+        with pytest.raises(MalformedScheduleError, match=r"row 101.*'NA'"):
+            _read_schedule_file(_file_obj(), _fs("\n".join(rows)), Path("test.csv"))
+
+    def test_blank_interior_row_is_skipped_with_a_warning(self) -> None:
+        """EnergyPlus's CSV reader skips a blank row, moving every later value up; idfkit does too, loudly."""
+        with pytest.warns(UserWarning, match="row 2 .*blank"):
+            result = _read_schedule_file(_file_obj(), _fs("0.5\n\n1.0"), Path("test.csv"))
+        assert result == [0.5, 1.0]
+
+    def test_trailing_blank_lines_are_fine(self) -> None:
+        """Blank lines after the last row are not data."""
+        result = _read_schedule_file(_file_obj(), _fs("0.5\n1.0\n\n\n"), Path("test.csv"))
+        assert result == [0.5, 1.0]
+
+    def test_unskipped_header_raises(self) -> None:
+        """A header left unskipped by ``Rows to Skip at Top`` is a non-numeric cell."""
+        text = "a,b\n" + "\n".join(f"x,{i}" for i in range(8760))
+        with pytest.raises(MalformedScheduleError, match="'b'"):
+            _read_schedule_file(_file_obj(**{"Column Number": 2}), _fs(text), Path("test.csv"))
+
+    @pytest.mark.parametrize(
+        ("fields", "n_rows", "short_of"),
+        [
+            pytest.param({"Minutes per Item": 60}, 48, "8760", id="shorter-than-a-year"),
+            pytest.param({"Minutes per Item": 30}, 8760, "17520", id="sub-hourly-needs-two-rows-per-hour"),
+            pytest.param({"Number of Hours of Data": 8784}, 8760, "8784", id="declared-8784-hours"),
+        ],
+    )
+    def test_too_few_rows_warns(self, fields: dict[str, object], n_rows: int, short_of: str) -> None:
+        """EnergyPlus 24.1.0 only warns on a file shorter than ``Number of Hours of Data`` ("less than specified
+        hourly values read from file") and reads the rows it has: so does idfkit."""
+        with pytest.warns(UserWarning, match=f"{n_rows} rows.*{short_of}"):
+            result = evaluate_schedule_file(
+                _file_obj(**fields),
+                datetime(2023, 1, 1),
+                _fs("\n".join(["1.5"] * n_rows)),
+                Path("/b"),
+                ScheduleFileCache(),
+            )
+        assert result == 1.5
+
+    @pytest.mark.parametrize(("n_rows", "day"), [(48, datetime(2023, 1, 3)), (0, datetime(2023, 1, 1))])
+    def test_a_day_past_the_last_row_raises(self, n_rows: int, day: datetime) -> None:
+        """Past its last row EnergyPlus reads memory the file never filled (6.9e-310 in one 24.1.0 run)."""
+        with pytest.warns(UserWarning), pytest.raises(MalformedScheduleError, match="no data for 1/"):
+            evaluate_schedule_file(_file_obj(), day, _fs("\n".join(["1.0"] * n_rows)), Path("/b"), ScheduleFileCache())
+
+    def test_byte_order_mark_is_not_part_of_the_first_value(self) -> None:
+        """A UTF-8 file saved with a byte order mark: EnergyPlus 24.1.0 reads its first row as a number."""
+        result = _read_schedule_file(_file_obj(), _fs("\ufeff1.5\n2.0"), Path("test.csv"))
+        assert result == [1.5, 2.0]
+
+    def test_minutes_per_item_must_divide_the_hour(self) -> None:
+        """EnergyPlus refuses a ``Minutes per Item`` that does not divide 60."""
+        obj = _file_obj(**{"Minutes per Item": 7})
+        with pytest.raises(MalformedScheduleError, match="Minutes per Item"):
+            evaluate_schedule_file(obj, datetime(2023, 1, 1), _fs("1.0"), Path("/b"), ScheduleFileCache())
+
+    def test_evaluate_raises_malformed(self) -> None:
+        """Through ``evaluate()`` a day past the end of a short file is a MalformedScheduleError."""
+        doc = new_document(version=(24, 1, 0))
+        sched = doc.add("Schedule:File", "S", file_name="short.csv", column_number=1, rows_to_skip_at_top=0)
+        with pytest.warns(UserWarning, match="2 rows"), pytest.raises(MalformedScheduleError):
+            evaluate(sched, datetime(2023, 1, 1), fs=_fs("1.0\n2.0"), base_path="/b")

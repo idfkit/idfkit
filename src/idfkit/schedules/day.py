@@ -10,6 +10,7 @@ import re
 from datetime import datetime, time
 from typing import TYPE_CHECKING, Any, cast
 
+from idfkit.schedules.errors import MalformedScheduleError
 from idfkit.schedules.time_utils import (
     END_OF_DAY,
     MINUTES_PER_DAY,
@@ -129,8 +130,16 @@ def evaluate_day_interval(
 
     Returns:
         The schedule value at the given time.
+
+    Raises:
+        MalformedScheduleError: If the last time is not 24:00. EnergyPlus stops on such a day
+            ("incomplete day detected"); it is not extended with the last value.
     """
     time_values = _parse_interval_time_values(obj)
+    if not time_values or time_values[-1].until_time != END_OF_DAY:
+        end = "no time" if not time_values else f"{time_values[-1].until_time:%H:%M}"
+        msg = f"Schedule:Day:Interval {obj.name!r} ends at {end}, not 24:00, so the rest of the day has no value"
+        raise MalformedScheduleError(msg)
     interpolation = _own_interpolation(obj, interpolation)
     return evaluate_time_values(time_values, dt.time(), interpolation, interval_minutes)
 
@@ -155,6 +164,10 @@ def evaluate_day_list(
 
     Returns:
         The schedule value at the given time.
+
+    Raises:
+        MalformedScheduleError: If ``Minutes per Item`` does not divide 60, or the list does not hold
+            exactly one item per ``Minutes per Item`` of the day, both of which EnergyPlus refuses.
     """
     # Get minutes per item (default 60)
     minutes_per_item = obj.get("Minutes per Item")
@@ -170,8 +183,16 @@ def evaluate_day_list(
     items = tuple(
         float(item["value"]) for item in cast("list[dict[str, Any]]", items_raw) if item.get("value") is not None
     )
-    if not items or minutes_per_item <= 0:
-        return 0.0
+    if minutes_per_item <= 0 or 60 % minutes_per_item:
+        msg = f"Schedule:Day:List {obj.name!r}: 'Minutes per Item' is {minutes_per_item}, which does not divide 60"
+        raise MalformedScheduleError(msg)
+    expected = MINUTES_PER_DAY // minutes_per_item
+    if len(items) != expected:
+        msg = (
+            f"Schedule:Day:List {obj.name!r} has {len(items)} items, but a day at {minutes_per_item} minutes "
+            f"per item needs {expected}"
+        )
+        raise MalformedScheduleError(msg)
 
     minutes = step_minute_values(items, minutes_per_item)
     start = min(int(time_to_minutes(dt.time())), MINUTES_PER_DAY - 1)

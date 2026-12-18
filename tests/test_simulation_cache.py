@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from conftest import runnable_model
 
-from idfkit import new_document
-from idfkit.simulation.cache import CacheKey, SimulationCache, default_simulation_cache_dir
+from idfkit import LATEST_VERSION, new_document
+from idfkit.simulation import simulate
+from idfkit.simulation.cache import (
+    CacheKey,
+    SimulationCache,
+    _energyplus_build_fingerprint,  # pyright: ignore[reportPrivateUsage]
+    default_simulation_cache_dir,
+)
+from idfkit.simulation.config import EnergyPlusConfig
 from idfkit.simulation.result import SimulationResult
 
 # ---------------------------------------------------------------------------
@@ -137,6 +145,50 @@ class TestComputeKey:
         k1 = cache.compute_key(m1, weather_file)
         k2 = cache.compute_key(m2, weather_file)
         assert k1 == k2
+
+
+class TestEnergyPlusBuildInKey:
+    """The key covers the EnergyPlus build, including the preprocessors that run before it."""
+
+    @staticmethod
+    def _install(root: Path) -> EnergyPlusConfig:
+        root.mkdir(parents=True, exist_ok=True)
+        grnd = root / "PreProcess" / "GrndTempCalc"
+        grnd.mkdir(parents=True)
+        for exe in (root / "energyplus", root / "ExpandObjects", grnd / "Slab", grnd / "Basement"):
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o755)
+        (grnd / "SlabGHT.idd").write_text("! Slab IDD\n")
+        (grnd / "BasementGHT.idd").write_text("! Basement IDD\n")
+        idd = root / "Energy+.idd"
+        idd.write_text("!IDD_Version 24.1.0\n")
+        return EnergyPlusConfig(executable=root / "energyplus", version=LATEST_VERSION, install_dir=root, idd_path=idd)
+
+    @pytest.mark.parametrize(
+        "preprocessor",
+        ["ExpandObjects", "PreProcess/GrndTempCalc/Slab", "PreProcess/GrndTempCalc/Basement"],
+    )
+    def test_rebuilt_preprocessor_is_a_miss(self, tmp_path: Path, preprocessor: str) -> None:
+        config = self._install(tmp_path / "ep")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        weather = tmp_path / "w.epw"
+        weather.write_text("LOCATION,Chicago\n")
+        model = new_document()
+        before = cache.compute_key(model, weather, energyplus=config)
+        (config.install_dir / preprocessor).write_text("#!/bin/sh\n# rebuilt\n")
+        assert cache.compute_key(model, weather, energyplus=config) != before
+
+    def test_hand_computed_key_matches_simulate(self, tmp_path: Path) -> None:
+        """``compute_key(model, weather, energyplus=config)`` is the key ``simulate`` stores under."""
+        config = self._install(tmp_path / "ep")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        weather = tmp_path / "w.epw"
+        weather.write_text("LOCATION,Chicago\n")
+        model = runnable_model()
+        with patch("idfkit.simulation.runner.run_process") as run_process:
+            run_process.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            simulate(model, weather, energyplus=config, output_dir=tmp_path / "run", cache=cache)
+        assert cache.contains(cache.compute_key(model, weather, energyplus=config))
 
 
 # ---------------------------------------------------------------------------
@@ -467,3 +519,15 @@ class TestCacheSize:
             cache.prune(max_bytes=-1)
         with pytest.raises(ValueError, match="max_age"):
             cache.prune(max_age=-5)
+
+
+class TestBuildFingerprintOfAMissingFile:
+    def test_missing_file_is_recorded_without_a_stat(self, tmp_path: Path) -> None:
+        """An installation file that cannot be stat'ed still enters the key, as absent."""
+        exe = tmp_path / "energyplus"
+        exe.write_text("#!/bin/sh\n")
+        config = EnergyPlusConfig(
+            executable=exe, version=LATEST_VERSION, install_dir=tmp_path, idd_path=tmp_path / "Energy+.idd"
+        )
+        *_, files = _energyplus_build_fingerprint(config)
+        assert ["Energy+.idd", None] in files
