@@ -344,7 +344,7 @@ async def test_silent_garbage_output_is_caught() -> None:
     doc = new_document(version=(24, 1, 0))
     doc.add("Zone", "Office")
 
-    with pytest.raises(MigrationError, match="empty document"):
+    with pytest.raises(MigrationError, match="no Version object"):
         await async_migrate(doc, target_version=(24, 2, 0), migrator=_GarbageAsyncMigrator())
 
 
@@ -382,3 +382,34 @@ async def test_migrated_model_has_no_filepath_with_custom_work_dir(tmp_path: Pat
     )
     assert report.migrated_model is not None
     assert report.migrated_model.filepath is None
+
+
+@pytest.mark.asyncio
+async def test_step_returning_its_input_unchanged_raises() -> None:
+    class _EchoAsyncMigrator:
+        async def migrate_step(
+            self,
+            idf_text: str,
+            from_version: tuple[int, int, int],
+            to_version: tuple[int, int, int],
+            *,
+            work_dir: Path,
+        ) -> MigrationStepResult:
+            return MigrationStepResult(idf_text=idf_text)
+
+    doc = new_document(version=(24, 1, 0))
+    doc.add("Zone", "Office")
+    with pytest.raises(MigrationError, match=r"emitted Version 24\.1") as exc_info:
+        await async_migrate(doc, target_version=(25, 1, 0), migrator=_EchoAsyncMigrator(), cache=False)
+    assert (exc_info.value.from_version, exc_info.value.to_version) == ((24, 1, 0), (24, 2, 0))
+    assert exc_info.value.completed_steps == ()
+
+
+@pytest.mark.asyncio
+async def test_step_emitting_the_wrong_version_records_prior_steps() -> None:
+    doc = new_document(version=(24, 1, 0))
+    with pytest.raises(MigrationError, match=r"emitted Version 24\.2") as exc_info:
+        await async_migrate(
+            doc, target_version=(25, 1, 0), migrator=_AsyncStubMigrator([(24, 2, 0), (24, 2, 0)]), cache=False
+        )
+    assert exc_info.value.completed_steps == (((24, 1, 0), (24, 2, 0)),)
