@@ -1,0 +1,129 @@
+name: EnergyPlus
+
+# The integration tests (`-m integration`) against every EnergyPlus release idfkit supports, one job
+# per release, all in parallel. main.yml has no EnergyPlus install, so there these tests skip
+# themselves; here each job installs its release and IDFKIT_TEST_ENERGYPLUS_VERSION makes the run
+# stop at once if that release is not the one found (tests/_energyplus_guard.py), so a broken
+# install fails the job instead of skipping every test.
+#
+# Each release is downloaded from its NREL/EnergyPlus GitHub release, refused unless its SHA-256 is
+# the one pinned below, trimmed (.github/scripts/install-energyplus.sh) and cached; about 2 GB for
+# all eighteen. Every release here was verified to simulate on ubuntu-24.04, which is why the
+# runner image is pinned rather than ubuntu-latest. The nightly run keeps the caches warm (GitHub
+# evicts a cache unused for seven days) and catches an upstream asset that changed under its tag.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: "E+ ${{ matrix.version }} integration"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      # Every release reports for itself: one failing must not cancel the seventeen that would have
+      # told you whether the problem is that release or the change under test.
+      fail-fast: false
+      matrix:
+        # One row per release in `idfkit.versions.ENERGYPLUS_VERSIONS`; tests/test_versions.py holds
+        # the two lists together. `asset` is the release's newest Ubuntu x86_64 build.
+        include:
+          - { version: "8.9.0", asset: "EnergyPlus-8.9.0-40101eaafd-Linux-x86_64.tar.gz", sha256: "bfc2ce4c77fb418193e01b46ea8a553cdd7180cc1794373f4d5287f6e6c3d900" }
+          - { version: "9.0.1", asset: "EnergyPlus-9.0.1-bb7ca4f0da-Linux-x86_64.tar.gz", sha256: "5018f22c4ce230cadda7deef7ba796af6e3ed80380f7f486b2b3b8c61fc311d9" }
+          - { version: "9.1.0", asset: "EnergyPlus-9.1.0-08d2e308bb-Linux-x86_64.tar.gz", sha256: "742b4897781ca8f4b0065c9cd97bf9c5e378968dbb059a21eb91856ba1ec404d" }
+          - { version: "9.2.0", asset: "EnergyPlus-9.2.0-921312fa1d-Linux-x86_64.tar.gz", sha256: "3725ee3ad71bc13df4f3b93441fd88e5b2d42ab42c0eb8a800f6df88244c6d91" }
+          - { version: "9.3.0", asset: "EnergyPlus-9.3.0-baff08990c-Linux-x86_64.tar.gz", sha256: "c939dc4f867224e110485a8e0712ce4cfb1e06f8462bc630b54f83a18c93876c" }
+          - { version: "9.4.0", asset: "EnergyPlus-9.4.0-998c4b761e-Linux-Ubuntu20.04-x86_64.tar.gz", sha256: "b27b9d07052b13d48613bf4c5d567a1e0a8df5ebb5bf1bedf85dd9a9a40aeb3f" }
+          - { version: "9.5.0", asset: "EnergyPlus-9.5.0-de239b2e5f-Linux-Ubuntu20.04-x86_64.tar.gz", sha256: "22ad571917fb8be6978cbb31fe1aee16edc7549667db5a95a6ca981f7ed24b7c" }
+          - { version: "9.6.0", asset: "EnergyPlus-9.6.0-f420c06a69-Linux-Ubuntu20.04-x86_64.tar.gz", sha256: "35d65de4fa14bd431f82ac071002870416f8d55a45a398083fe3906b619c73f2" }
+          - { version: "22.1.0", asset: "EnergyPlus-22.1.0-ed759b17ee-Linux-Ubuntu20.04-x86_64.tar.gz", sha256: "b8f0a446e1fb55791e113981a3524d70bf4046a49c8ae3b68c193677fd773a8b" }
+          - { version: "22.2.0", asset: "EnergyPlus-22.2.0-c249759bad-Linux-Ubuntu22.04-x86_64.tar.gz", sha256: "a7f915c08f6454c15c42acfc5f7d9d57187e2b79307c9d9ee5e84c4b21bf7951" }
+          - { version: "23.1.0", asset: "EnergyPlus-23.1.0-87ed9199d4-Linux-Ubuntu22.04-x86_64.tar.gz", sha256: "b8ad78829dc8e6999a7e1b3f805b2bd93631b4a523aeaa5c0c6ac89527773097" }
+          - { version: "23.2.0", asset: "EnergyPlus-23.2.0-7636e6b3e9-Linux-Ubuntu22.04-x86_64.tar.gz", sha256: "e7c3626a331ed93009a23e4c48b8fd25fd166969824536f2c992c513aa20293c" }
+          - { version: "24.1.0", asset: "EnergyPlus-24.1.0-9d7789a3ac-Linux-Ubuntu22.04-x86_64.tar.gz", sha256: "5a1d30c3bd1a304741c495a683c7d6ffd8c07d00dd06783e543b50a631c29017" }
+          - { version: "24.2.0", asset: "EnergyPlus-24.2.0-e7ecb2d53b-Linux-Ubuntu24.04-x86_64.tar.gz", sha256: "fe7a9d780f71b7201f6a25df4b43b7c44b8610aecb87f800b6a6d4c07d48b126" }
+          - { version: "25.1.0", asset: "EnergyPlus-25.1.0-68a4a7c774-Linux-Ubuntu24.04-x86_64.tar.gz", sha256: "faee846457ce450e8b2434e918cf70b551c4f59bea2b282711a498a6c878495a" }
+          - { version: "25.2.0", asset: "EnergyPlus-25.2.0-cf7368216c-Linux-Ubuntu24.04-x86_64.tar.gz", sha256: "4641bc1cb4fd94267eb0e66d8b84a3a2ecc6735fa8d5007206df265508e15f85" }
+          - { version: "26.1.0", asset: "EnergyPlus-26.1.0-6f2e40d102-Linux-Ubuntu24.04-x86_64.tar.gz", sha256: "b651f4197bfc147a0f66dc92c58895d1748bdadb7a0288145fa9d50375edfbca" }
+          - { version: "26.2.0", asset: "EnergyPlus-26.2.0-4bd7a1f26f-Linux-Ubuntu24.04-x86_64.tar.gz", sha256: "b848da8236482a2171a67d7eab00c82162105b653ffab3ae3b6c2217c433a8a1" }
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+
+      - name: Set up the environment
+        uses: ./.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+
+      - name: Cache EnergyPlus ${{ matrix.version }}
+        id: cache-energyplus
+        uses: actions/cache@v5
+        with:
+          path: ~/energyplus/${{ matrix.version }}
+          # The checksum names the exact asset, and the hashes of the trimming script and of the
+          # example-file list are in the key, so changing either installs the release afresh.
+          key: energyplus-${{ matrix.version }}-${{ matrix.sha256 }}-${{ hashFiles('.github/scripts/install-energyplus.sh', '.github/energyplus-example-files.txt') }}
+
+      - name: Install EnergyPlus ${{ matrix.version }}
+        if: steps.cache-energyplus.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ matrix.version }}
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: .github/scripts/install-energyplus.sh "$VERSION" "$ASSET" "$SHA256" "$HOME/energyplus/$VERSION"
+
+      - name: Locate EnergyPlus ${{ matrix.version }}
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          exe=$(find "$HOME/energyplus/$VERSION" -maxdepth 3 -name energyplus \( -type f -o -type l \) -print -quit)
+          "$exe" --version
+          echo "ENERGYPLUS_DIR=$(dirname "$exe")" >> "$GITHUB_ENV"
+
+      - name: Run the integration tests
+        env:
+          IDFKIT_TEST_ENERGYPLUS_VERSION: ${{ matrix.version }}
+        # -rs lists every skip with its reason in the log: a skip here must name a version boundary.
+        run: >-
+          uv run python -m pytest tests -m integration -n auto --dist worksteal -rs
+          --junitxml=junit-energyplus-${{ matrix.version }}.xml
+
+      - name: Upload the test report
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: junit-energyplus-${{ matrix.version }}
+          path: junit-energyplus-${{ matrix.version }}.xml
+          retention-days: 14
+
+  # One check for branch protection to require, whatever the matrix holds: it fails when any
+  # release failed or was cancelled, and is skipped by nothing.
+  all-releases:
+    name: EnergyPlus integration (all releases)
+    needs: integration
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every release to pass
+        env:
+          RESULT: ${{ needs.integration.result }}
+        run: |
+          if [ "$RESULT" != "success" ]; then
+            echo "::error::the integration tests did not pass on every EnergyPlus release (result: $RESULT)"
+            exit 1
+          fi

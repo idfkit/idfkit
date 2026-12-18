@@ -113,7 +113,7 @@ jobs:
           exit 1
 
       - name: Check out this repository for its governance pin
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: library
           sparse-checkout: pyproject.toml
@@ -129,20 +129,20 @@ jobs:
           echo "Reading the consumer register at $level."
 
       - name: Read the consumer register at that tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: idfkit/idfkit-conformance
           ref: refs/tags/${{ steps.pin.outputs.level }}
           path: conformance
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Mint app token
         id: app-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -184,7 +184,7 @@ jobs:
 
       - name: Keep the adoption report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: adoption-report
           path: adoption-report.json

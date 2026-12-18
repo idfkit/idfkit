@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import gc
 import pickle
 import subprocess
 import sys
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, cast
@@ -17,6 +19,7 @@ from idfkit.cst import DocumentCST
 from idfkit.document import AnyIDFDocument
 from idfkit.exceptions import DuplicateObjectError, InvalidFieldError, UnknownObjectTypeWarning, ValidationFailedError
 from idfkit.objects import IDFCollection, IDFObject
+from idfkit.schema import get_schema_manager
 from idfkit.versions import LATEST_VERSION
 
 # The ways to remove an object: the native method and eppy's alias.
@@ -1213,6 +1216,22 @@ class TestGetReferencesAndSurfaces:
         assert added > len(expected) + 10
         assert expected, "no surface types found in schema"
         assert {(s.obj_type, s.name) for s in doc.get_zone_surfaces("Z")} == expected
+
+    def test_get_zone_surfaces_does_not_pin_the_schema(self) -> None:
+        """A schema used by get_zone_surfaces() is collectable once the schema manager lets go of it.
+
+        Uses the oldest bundled version so no shared fixture holds the same schema.
+        """
+        doc = new_document(version=(8, 9, 0))
+        doc.add("Zone", "Z")
+        doc.get_zone_surfaces("Z")
+        ref = weakref.ref(doc.schema)
+
+        del doc
+        get_schema_manager().clear_cache()
+        gc.collect()
+
+        assert ref() is None, "get_zone_surfaces() kept the schema alive after clear_cache()"
 
     def test_get_zone_surfaces_from_parsed_idf(self, tmp_path: Path) -> None:
         """References registered by the parser, not by add(), go through the same filter."""

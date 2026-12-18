@@ -925,3 +925,30 @@ class TestEndpointEncoding:
         monkeypatch.setattr(gen.SUPPORTED, "versions", ((9, 0, 0), (9, 0, 1)))
         with pytest.raises(ValueError, match=r"share a major\.minor"):
             gen._check_version_tags()  # pyright: ignore[reportPrivateUsage]
+
+
+def test_stub_verification_does_not_keep_a_schema_alive() -> None:
+    """A schema read while verifying stubs is collectable once the schema manager lets go of it.
+
+    Uses the oldest bundled version so no shared fixture holds the same schema.
+    """
+    import gc
+    import weakref
+
+    from idfkit import new_document
+    from idfkit.codegen import verify_stubs
+    from idfkit.schema import get_schema_manager
+
+    doc = new_document(version=ENERGYPLUS_VERSIONS[0])
+    schema = doc.schema
+    assert schema is not None
+    verify_stubs._schema_fields(schema, "Zone")  # pyright: ignore[reportPrivateUsage]
+    verify_stubs._schema_group(schema, "BuildingSurface:Detailed")  # pyright: ignore[reportPrivateUsage]
+    verify_stubs._expected_creation((schema,), "Zone")  # pyright: ignore[reportPrivateUsage]
+    ref = weakref.ref(schema)
+
+    del doc, schema
+    get_schema_manager().clear_cache()
+    gc.collect()
+
+    assert ref() is None, "stub verification kept the schema alive after clear_cache()"

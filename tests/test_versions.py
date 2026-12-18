@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -379,3 +380,39 @@ class TestExampleSweepCoversEveryBundledVersion:
         bundled = {".".join(str(part) for part in version) for version in ENERGYPLUS_VERSIONS}
 
         assert set(self._matrix_versions()) - bundled == set()
+
+
+class TestIntegrationMatrixCoversEveryBundledVersion:
+    """CI runs the integration tests against every EnergyPlus release this package supports.
+
+    The `energyplus.yml` matrix and `ENERGYPLUS_VERSIONS` live in different files; this holds them
+    together, as `TestExampleSweepCoversEveryBundledVersion` does for the example sweep.
+    """
+
+    @staticmethod
+    def _matrix() -> list[dict[str, str]]:
+        import yaml
+
+        workflow = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "energyplus.yml"
+        loaded = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        return [
+            {key: str(value) for key, value in entry.items()}
+            for entry in loaded["jobs"]["integration"]["strategy"]["matrix"]["include"]
+        ]
+
+    def test_every_bundled_version_is_tested(self) -> None:
+        bundled = {".".join(str(part) for part in version) for version in ENERGYPLUS_VERSIONS}
+
+        assert bundled - {entry["version"] for entry in self._matrix()} == set()
+
+    def test_the_matrix_names_no_version_that_is_not_bundled(self) -> None:
+        bundled = {".".join(str(part) for part in version) for version in ENERGYPLUS_VERSIONS}
+
+        assert {entry["version"] for entry in self._matrix()} - bundled == set()
+
+    def test_every_row_pins_a_linux_build_of_its_own_release_by_checksum(self) -> None:
+        for entry in self._matrix():
+            assert entry["asset"].startswith(f"EnergyPlus-{entry['version']}-"), entry
+            assert "-Linux-" in entry["asset"], entry
+            assert entry["asset"].endswith(".tar.gz"), entry
+            assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]), entry

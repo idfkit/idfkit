@@ -1,0 +1,6 @@
+# The EnergyPlus example files the integration tests read. install-energyplus.sh keeps only these
+# from a release's ExampleFiles (about 260 MB otherwise), and the workflow puts this file's hash in
+# the cache key, so adding a name here fetches the releases again with that file kept.
+1ZoneUncontrolled.idf
+5ZoneAirCooled.idf
+5ZoneAirCooledWithSlab.idf

@@ -15,6 +15,7 @@ from idfkit.exceptions import EnergyPlusNotFoundError
 from idfkit.migration import migrate
 from idfkit.simulation import find_energyplus
 from idfkit.simulation.config import EnergyPlusConfig
+from idfkit.versions import find_release
 
 pytestmark = pytest.mark.integration
 
@@ -49,7 +50,8 @@ def test_noop_migration_returns_success(energyplus: EnergyPlusConfig) -> None:
     report = migrate(model, target_version=model.version, energyplus=energyplus)
     assert report.success is True
     assert report.steps == ()
-    assert report.migrated_model.version == model.version
+    # A file headed ``Version,9.0;`` loads as (9, 0, 0); its release, and the migrated document's version, is 9.0.1.
+    assert report.migrated_model.version == report.target_version == find_release(model.version)
 
 
 def test_migrate_pinned_fixture_to_installed_version(
@@ -77,7 +79,7 @@ def test_migrate_pinned_fixture_to_installed_version(
 def test_migration_renames_output_variables(energyplus: EnergyPlusConfig, updater_dir: Path) -> None:
     """The ``Report Variables`` rename tables must reach the transition binary's CWD."""
     if not (updater_dir / "Report Variables 9-3-0 to 9-4-0.csv").is_file():
-        pytest.skip("9.3 -> 9.4 transition files not shipped with this EnergyPlus")
+        pytest.skip("the 9.3 -> 9.4 transition files first ship with EnergyPlus 9.4.0")
     doc = new_document(version=(9, 3, 0))
     doc.add(
         "Output:Variable",

@@ -382,7 +382,14 @@ class TestExpandTemplatesBuiltInCode:
             template_vav_system_name=system_name,
             template_thermostat_name="T",
         )
-        doc.add("HVACTemplate:System:VAV", "AHU-1", cooling_coil_type="ChilledWater", heating_coil_type="HotWater")
+        # ExpandObjects before 9.6 reads a blank Economizer Type as "None", not the IDD default
+        # NoEconomizer, and stops on "Invalid choice in HVACTemplate:System:VAV in the Economizer Type
+        # field" (8.9.0-9.5.0 runs); 9.6 expands the blank. Those releases need the default spelled out.
+        ahu = doc.add(
+            "HVACTemplate:System:VAV", "AHU-1", cooling_coil_type="ChilledWater", heating_coil_type="HotWater"
+        )
+        if energyplus.version < (9, 6, 0):
+            ahu.economizer_type = "NoEconomizer"
         doc.add("HVACTemplate:Plant:ChilledWaterLoop", "CHW Loop")
         doc.add("HVACTemplate:Plant:Chiller", "Chiller 1", chiller_type="ElectricCentrifugalChiller", nominal_cop=6.1)
         doc.add("HVACTemplate:Plant:Tower", "CT-1", tower_type="SingleSpeed")

@@ -5,14 +5,33 @@ from __future__ import annotations
 import fnmatch
 import functools
 import json
+import os
 from pathlib import Path
 
 import pytest
+from _energyplus_guard import ENV_VAR as _ENERGYPLUS_VERSION_ENV_VAR
+from _energyplus_guard import energyplus_requirement_error
 
 from idfkit import IDFDocument, new_document
 from idfkit.objects import IDFObject
 from idfkit.references import ReferenceGraph
 from idfkit.schema import EpJSONSchema, get_schema
+from idfkit.simulation.config import find_energyplus
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Stop at once when the run was promised an EnergyPlus it cannot find (see ``_energyplus_guard``).
+
+    CI's EnergyPlus jobs set ``IDFKIT_TEST_ENERGYPLUS_VERSION``; without this, a broken install
+    would make every integration test skip itself and the job pass. Checked once, by the
+    controller rather than by every xdist worker.
+    """
+    if hasattr(session.config, "workerinput"):
+        return
+    error = energyplus_requirement_error(os.environ.get(_ENERGYPLUS_VERSION_ENV_VAR), find_energyplus)
+    if error is not None:
+        pytest.exit(error, returncode=pytest.ExitCode.USAGE_ERROR)
+
 
 # ---------------------------------------------------------------------------
 # Generated stubs, once per session
