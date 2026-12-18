@@ -11,7 +11,12 @@ from conftest import runnable_model
 
 from idfkit import LATEST_VERSION, new_document
 from idfkit.simulation import simulate
-from idfkit.simulation.cache import CacheKey, SimulationCache, default_simulation_cache_dir
+from idfkit.simulation.cache import (
+    CacheKey,
+    SimulationCache,
+    _energyplus_build_fingerprint,  # pyright: ignore[reportPrivateUsage]
+    default_simulation_cache_dir,
+)
 from idfkit.simulation.config import EnergyPlusConfig
 from idfkit.simulation.result import SimulationResult
 
@@ -514,3 +519,15 @@ class TestCacheSize:
             cache.prune(max_bytes=-1)
         with pytest.raises(ValueError, match="max_age"):
             cache.prune(max_age=-5)
+
+
+class TestBuildFingerprintOfAMissingFile:
+    def test_missing_file_is_recorded_without_a_stat(self, tmp_path: Path) -> None:
+        """An installation file that cannot be stat'ed still enters the key, as absent."""
+        exe = tmp_path / "energyplus"
+        exe.write_text("#!/bin/sh\n")
+        config = EnergyPlusConfig(
+            executable=exe, version=LATEST_VERSION, install_dir=tmp_path, idd_path=tmp_path / "Energy+.idd"
+        )
+        *_, files = _energyplus_build_fingerprint(config)
+        assert ["Energy+.idd", None] in files

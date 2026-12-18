@@ -1460,3 +1460,11 @@ class TestNewIdfObjectEppySemantics:
         zone = doc.newidfobject("Zone", name="Z", x_origin=5.0, Ceiling_Height=3.0)
         assert zone.x_origin == 5.0
         assert zone.ceiling_height == 3.0
+
+
+class TestReferencedObjectWithoutASchema:
+    def test_name_is_looked_up_in_every_collection(self) -> None:
+        doc = IDFDocument(version=(24, 1, 0))
+        zone = doc.add("Zone", "Z1")
+        people = doc.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Z1")
+        assert people.get_referenced_object("zone_or_zonelist_or_space_or_spacelist_name") is zone

@@ -397,3 +397,14 @@ class TestRealEnergyPlusLayout:
         assert [(t.report_name, t.for_string, t.title) for t in unlabelled] == [
             (t.report_name, t.for_string, t.title) for t in real
         ]
+
+
+class TestFullNameWithoutTheTitle:
+    def test_for_string_is_the_second_part_when_the_title_is_not_the_suffix(self) -> None:
+        html = (
+            "<b>Shown Title</b><br><br>\n"
+            "<!-- FullName:Zone Summary_Core_Other Title-->\n"
+            "<table><tr><td></td><td>Area</td></tr><tr><td>Z</td><td>1</td></tr></table>\n"
+        )
+        (table,) = HTMLResult.from_string(html)
+        assert (table.report_name, table.for_string) == ("Zone Summary", "Core")

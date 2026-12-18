@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from idfkit.compat._extract import extract_literals
+from idfkit.compat._extract import (
+    _eppy_alias_key,  # pyright: ignore[reportPrivateUsage]
+    extract_literals,
+)
 from idfkit.compat._models import LiteralKind
 
 
@@ -296,3 +299,22 @@ class TestExtractGetCollection:
         literals = extract_literals('doc.add("Zone", "Z")\n')
         assert literals[0].call == "add"
         assert literals[0].receiver == "doc"
+
+
+_IDFKIT_IMPORT = "from idfkit import load_idf\ndoc = load_idf('m.idf')\n"
+
+
+class TestExtractEppyCallEdgeCases:
+    def test_type_reader_takes_the_obj_type_keyword(self) -> None:
+        (literal,) = extract_literals(_IDFKIT_IMPORT + 'doc.getobject(obj_type="Zone", name="A")\n')
+        assert (literal.value, literal.kind, literal.call) == ("Zone", LiteralKind.OBJECT_TYPE, "getobject")
+
+    def test_type_reader_with_a_variable_type_is_skipped(self) -> None:
+        assert extract_literals(_IDFKIT_IMPORT + "kind = 'Zone'\ndoc.getobject(kind, 'A')\n") == []
+
+    def test_newidfobject_without_a_literal_type_is_skipped(self) -> None:
+        source = _IDFKIT_IMPORT + "kind = 'Zone'\ndoc.newidfobject()\ndoc.newidfobject(kind, Name='A')\n"
+        assert extract_literals(source) == []
+
+    def test_a_field_the_type_has_is_not_an_eppy_alias(self) -> None:
+        assert _eppy_alias_key("name", "Zone", (24, 1, 0)) is None
