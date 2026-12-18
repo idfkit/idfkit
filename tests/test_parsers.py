@@ -1301,3 +1301,111 @@ class TestTextOutsideAnyObject:
         doc = parse_idf(path)
 
         assert [z.name for z in doc["Zone"]] == ["Z1"]
+
+
+_EPLUS_INPUT = Path(__file__).parent / "fixtures" / "energyplus_idf_input"
+
+
+def _energyplus_input_error_line(case: str) -> int | None:
+    """The line of the input error EnergyPlus 24.1.0 reported for *case*, or ``None`` (fixture README)."""
+    import re
+
+    found = re.search(rb"\*\* Severe  \*\* Line: (\d+)", (_EPLUS_INPUT / f"{case}.err").read_bytes())
+    return int(found.group(1)) if found else None
+
+
+class TestInputEnergyPlusReads:
+    """What EnergyPlus 24.1.0 reads as blank, idfkit reads as blank; what it refuses, idfkit refuses.
+
+    The verdicts come from the real runs kept in ``tests/fixtures/energyplus_idf_input``.
+    """
+
+    @pytest.mark.parametrize("encoding", [None, "utf-8", "latin-1", "cp1252"])
+    def test_byte_order_mark_is_blank_whatever_the_encoding(self, encoding: str | None) -> None:
+        assert _energyplus_input_error_line("bom") is None
+
+        doc = parse_idf(_EPLUS_INPUT / "bom.idf", encoding=encoding)
+
+        assert [z.name for z in doc["Zone"]] == ["Z1", "Z2"]
+
+    def test_byte_order_mark_round_trips_under_latin_1(self, tmp_path: Path) -> None:
+        result = load_idf_with_diagnostics(_EPLUS_INPUT / "bom.idf", encoding="latin-1", preserve_formatting=True)
+
+        assert result.diagnostics == ()
+        out = tmp_path / "out.idf"
+        out.write_bytes(write_idf(result.document).encode("latin-1"))
+        assert out.read_bytes() == (_EPLUS_INPUT / "bom.idf").read_bytes()
+
+    @pytest.mark.parametrize("case", ["nbsp_latin1", "nbsp_utf8"])
+    def test_no_break_space_between_objects_raises_where_energyplus_does(self, case: str) -> None:
+        with pytest.raises(IDFParseError) as caught:
+            parse_idf(_EPLUS_INPUT / f"{case}.idf")
+
+        (diagnostic,) = caught.value.diagnostics
+        assert diagnostic.line == _energyplus_input_error_line(case) == 3
+        # The excerpt names the invisible character rather than quoting nothing.
+        assert '""' not in diagnostic.message
+        assert "\\xa0" in diagnostic.message
+
+    def test_no_break_space_after_the_last_object_raises_where_energyplus_does(self) -> None:
+        with pytest.raises(IDFParseError) as caught:
+            parse_idf(_EPLUS_INPUT / "nbsp_eof.idf")
+
+        (diagnostic,) = caught.value.diagnostics
+        assert diagnostic.line == _energyplus_input_error_line("nbsp_eof") == 4
+        assert '""' not in diagnostic.message
+        assert "\\xa0" in diagnostic.message
+
+    def test_no_break_space_is_skipped_with_a_visible_excerpt_when_not_strict(self) -> None:
+        with pytest.warns(UserWarning, match=r"\\xa0"):
+            result = load_idf_with_diagnostics(_EPLUS_INPUT / "nbsp_utf8.idf")
+
+        assert [(d.code, d.line) for d in result.diagnostics] == [("ParseError", 3)]
+        assert [z.name for z in result.document["Zone"]] == ["Z1", "Z2"]
+
+    def test_type_missing_its_comma_raises_where_energyplus_does(self) -> None:
+        with pytest.raises(IDFParseError, match="Zone Z0") as caught:
+            parse_idf(_EPLUS_INPUT / "typo.idf")
+
+        assert caught.value.diagnostics[0].line == _energyplus_input_error_line("typo") == 2
+
+    def test_type_missing_its_comma_is_one_finding_with_preserve_formatting(self) -> None:
+        with pytest.warns(UserWarning, match="Zone Z0"):
+            result = load_idf_with_diagnostics(_EPLUS_INPUT / "typo.idf", preserve_formatting=True)
+
+        assert [(d.code, d.line) for d in result.diagnostics] == [("ParseError", 2)]
+        # The skipped text is kept verbatim, and an edit elsewhere still writes it back.
+        assert write_idf(result.document) == (_EPLUS_INPUT / "typo.idf").read_text(encoding="latin-1")
+        result.document["Zone"]["Z1"].x_origin = 5
+        assert write_idf(result.document).startswith("Version,24.1;\nZone Z0;\n")
+
+
+@pytest.mark.integration
+class TestInputFixturesAgainstEnergyPlus:
+    """Re-run the fixture inputs through an installed EnergyPlus: its verdicts must still be the recorded ones."""
+
+    @pytest.mark.parametrize("case", ["bom", "nbsp_latin1", "nbsp_utf8", "nbsp_eof", "typo"])
+    def test_energyplus_reports_the_recorded_input_error(self, tmp_path: Path, case: str) -> None:
+        import re
+        import subprocess
+
+        from idfkit.exceptions import EnergyPlusNotFoundError
+        from idfkit.simulation import find_energyplus
+
+        try:
+            energyplus = find_energyplus()
+        except EnergyPlusNotFoundError:
+            pytest.skip("EnergyPlus not installed")
+        subprocess.run(  # noqa: S603 - the executable is the discovered EnergyPlus
+            [
+                str(energyplus.executable),
+                "--convert-only",
+                "--output-directory",
+                str(tmp_path),
+                str(_EPLUS_INPUT / f"{case}.idf"),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        found = re.search(rb"\*\* Severe  \*\* Line: (\d+)", (tmp_path / "eplusout.err").read_bytes())
+        assert (int(found.group(1)) if found else None) == _energyplus_input_error_line(case)

@@ -559,9 +559,37 @@ class TestEppyMethods:
         assert found.startswith("C006:")
         assert "'ceiling_hieght'" in found
 
+    def test_newidfobject_unknown_field_names_newidfobject(self) -> None:
+        """The finding names the call that refuses the field, and add()'s validate=False does not apply."""
+        (found,) = _check('doc = new_document()\ndoc.newidfobject("Zone", Name="A", ceiling_hieght=3.0)\n')
+        assert "newidfobject() refuses it" in found
+        assert "add()" not in found
+        assert "validate=False" not in found
+
     def test_newidfobject_eppy_field_spelling_is_not_reported(self) -> None:
         body = 'doc = new_document()\ndoc.newidfobject("Material", Name="M", Specific_Heat=1400, Thickness=0.1)\n'
         assert _check(body) == []
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            'doc.newidfobject("WindowMaterial:SimpleGlazingSystem", Name="G", ufactor=2.0)',
+            'doc.newidfobject("BuildingSurface:Detailed", Name="F", vertex_1_xcoordinate=0)',
+            'doc.newidfobject("ZoneList", Name="ZL", zone_1_name="Z1")',
+        ],
+    )
+    def test_newidfobject_lowercase_eppy_spelling_is_not_reported(self, call: str) -> None:
+        """newidfobject resolves eppy's punctuation-free spelling, lowercase or not, at run time."""
+        assert _check(f"doc = new_document()\n{call}\n") == []
+
+    def test_newidfobject_lowercase_eppy_spelling_is_accepted_at_run_time(self) -> None:
+        doc = new_document()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            glazing = doc.newidfobject("WindowMaterial:SimpleGlazingSystem", Name="G", ufactor=2.0)
+            surface = doc.newidfobject("BuildingSurface:Detailed", Name="F", vertex_1_xcoordinate=1.5)
+        assert glazing.u_factor == 2.0
+        assert surface.vertices[0].vertex_x_coordinate == 1.5
 
     def test_unrelated_getobject_without_idfkit_is_not_read(self) -> None:
         source = 'registry.getobject("DistrictHeating", "x")\n'
