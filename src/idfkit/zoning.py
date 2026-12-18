@@ -8,10 +8,11 @@ simulation.
 Three zoning schemes are provided:
 
 * **by_storey** - one zone per floor.
-* **core_perimeter** - four orientation-based perimeter zones plus an
-  interior core zone per floor.  Perimeter depth defaults to
-  **4.57 m (15 ft)** per ASHRAE 90.1 Appendix G and the DOE prototype
-  buildings.
+* **core_perimeter** - one perimeter zone per footprint edge (four for a
+  rectangle, named by orientation) plus an interior core zone per floor,
+  for convex and concave (L, U, H, T) footprints alike.  Perimeter depth
+  defaults to **4.57 m (15 ft)** per ASHRAE 90.1 Appendix G and the DOE
+  prototype buildings.
 * **custom** - the caller supplies named polygons for each floor.
 
 Footprint helpers for common commercial shapes (rectangle, L, U, T, H,
@@ -90,6 +91,10 @@ ASHRAE_PERIMETER_DEPTH: float = 4.57
 # to single-zone.
 _MIN_INRADIUS: float = 0.5
 
+# Shortest edge, and smallest gap between non-adjacent edges, that a
+# core-perimeter zone polygon may have (metres).
+_GEOMETRY_TOL: float = 1e-3
+
 
 # ---------------------------------------------------------------------------
 # ZoningScheme enum
@@ -101,7 +106,7 @@ class ZoningScheme(enum.Enum):
 
     Attributes:
         BY_STOREY: One zone per floor.
-        CORE_PERIMETER: Core + 4 perimeter zones per floor.
+        CORE_PERIMETER: Core + one perimeter zone per footprint edge, per floor.
         CUSTOM: User-supplied zone polygons per floor.
     """
 
@@ -625,20 +630,23 @@ def _classify_edge_orientation(
     return "West"
 
 
-def _split_core_perimeter_convex(
+def _core_perimeter_quads(
     footprint: list[tuple[float, float]],
     depth: float,
-) -> list[ZoneFootprint]:
-    """Split a convex footprint into core + perimeter zones.
+) -> list[ZoneFootprint] | None:
+    """Split a footprint into one perimeter quad per edge plus a core.
 
-    Each footprint edge produces one perimeter zone.  The inward-offset
-    polygon becomes the core zone.  If the footprint is too small for the
-    requested depth, falls back to a single zone.
+    The core is the footprint offset inward by *depth* (each edge moved
+    in, consecutive offset lines intersected).  Each footprint edge and
+    the matching core edge bound one perimeter quad.  Returns ``None``
+    when the offset degenerates (parallel neighbours, collapsed core) or a
+    quad is a bowtie.  The result is not checked further: for a concave
+    footprint, [_core_perimeter_is_valid][] decides whether it tiles.
     """
     n = len(footprint)
     inner = _inset_polygon_2d(footprint, depth)
     if inner is None:
-        return [ZoneFootprint("Whole", footprint)]
+        return None
 
     # Count zones per orientation so we can append indices if duplicates arise
     orient_count: dict[str, int] = {}
@@ -658,7 +666,7 @@ def _split_core_perimeter_convex(
         # When the offset exceeds the apothem, the inner vertices
         # swap and non-adjacent edges of the quad cross each other.
         if _quad_is_self_intersecting(perim_poly):
-            return [ZoneFootprint("Whole", footprint)]
+            return None
 
         orientation = _classify_edge_orientation(outer_p1, outer_p2)
         orient_count[orientation] = orient_count.get(orientation, 0) + 1
@@ -678,6 +686,89 @@ def _split_core_perimeter_convex(
 
     zones.append(ZoneFootprint("Core", inner))
     return zones
+
+
+def _point_segment_distance(
+    p: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+) -> float:
+    """Distance from point *p* to segment *a*-*b*."""
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    length_sq = dx * dx + dy * dy
+    if length_sq < 1e-24:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length_sq))
+    return math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))
+
+
+def _segment_distance(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+) -> float:
+    """Shortest distance between segments *a1*-*a2* and *b1*-*b2* (0 if they cross)."""
+    if _segments_intersect(a1, a2, b1, b2):
+        return 0.0
+    return min(
+        _point_segment_distance(a1, b1, b2),
+        _point_segment_distance(a2, b1, b2),
+        _point_segment_distance(b1, a1, a2),
+        _point_segment_distance(b2, a1, a2),
+    )
+
+
+def _polygon_is_simple(poly: list[tuple[float, float]], tol: float) -> bool:
+    """Whether no two non-adjacent edges of *poly* come within *tol* of each other.
+
+    This rejects crossing edges, a polygon pinched at a point and
+    collinear edges that fold back over each other.
+    """
+    n = len(poly)
+    for i in range(n):
+        a1, a2 = poly[i], poly[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue  # last edge is adjacent to the first
+            if _segment_distance(a1, a2, poly[j], poly[(j + 1) % n]) < tol:
+                return False
+    return True
+
+
+def _core_perimeter_is_valid(footprint: list[tuple[float, float]], zones: list[ZoneFootprint]) -> bool:
+    """Whether core-perimeter *zones* tile *footprint* exactly, without overlaps.
+
+    *zones* is the output of [_core_perimeter_quads][]: one quad per
+    footprint edge, then the core.  The boundary of the footprint minus
+    the boundary of the core equals the sum of the quad boundaries (the
+    connecting edges cancel), so for every point the footprint's winding
+    number minus the core's equals the sum of the quads'.  When the
+    footprint, the core and every quad are simple and counter-clockwise,
+    each winding number is 0 or 1, so the core lies inside the footprint
+    and the quads cover the rest exactly once.  Edges shorter than
+    ``_GEOMETRY_TOL`` and core edges that reverse direction (a wing
+    narrower than twice the depth) are rejected too, since they would
+    give zero-area or inside-out walls.
+    """
+    core = zones[-1].polygon
+    quads = zones[:-1]
+    n = len(footprint)
+    if not _polygon_is_simple(footprint, _GEOMETRY_TOL) or not _polygon_is_simple(core, _GEOMETRY_TOL):
+        return False
+    if _polygon_area_signed(core) < _GEOMETRY_TOL**2:
+        return False
+    for i in range(n):
+        j = (i + 1) % n
+        ox, oy = footprint[j][0] - footprint[i][0], footprint[j][1] - footprint[i][1]
+        ix, iy = core[j][0] - core[i][0], core[j][1] - core[i][1]
+        if math.hypot(ix, iy) < _GEOMETRY_TOL or ox * ix + oy * iy <= 0:
+            return False
+        quad = quads[i].polygon
+        if _polygon_area_signed(quad) < _GEOMETRY_TOL**2 or not _polygon_is_simple(quad, _GEOMETRY_TOL):
+            return False
+    return True
 
 
 def _is_convex(footprint: list[tuple[float, float]]) -> bool:
@@ -704,15 +795,31 @@ def _is_convex(footprint: list[tuple[float, float]]) -> bool:
 def _split_core_perimeter(
     footprint: list[tuple[float, float]],
     depth: float,
+    *,
+    name: str = "",
+    stacklevel: int = 1,
 ) -> list[ZoneFootprint]:
     """Split a footprint into core + perimeter zones.
 
-    Handles convex polygons directly.  For concave polygons, falls back
-    to a single zone rather than producing invalid geometry.
+    Every footprint edge gets one perimeter zone of depth *depth*, and the
+    inset footprint becomes the core.  Convex footprints and concave ones
+    (L, U, H, T and other simple outlines) are split the same way, as long
+    as the core stays one simple polygon inside the footprint.  Otherwise,
+    for example when a wing is narrower than twice *depth*, the story is
+    one zone and a ``UserWarning`` says so.  *stacklevel* is counted as
+    ``warnings.warn`` counts it, from this function's caller.
     """
-    if _is_convex(footprint):
-        return _split_core_perimeter_convex(footprint, depth)
-    # Concave footprint: fall back to single zone
+    zones = _core_perimeter_quads(footprint, depth)
+    if zones is not None and (_is_convex(footprint) or _core_perimeter_is_valid(footprint, zones)):
+        return zones
+    block = f"block {name!r}" if name else "the block"
+    warnings.warn(
+        f"CORE_PERIMETER zoning built {block} as one zone per story: a {depth:g} m perimeter does not leave "
+        "a single core inside the footprint (a wing may be narrower than twice the perimeter depth). "
+        "Reduce perimeter_depth or pass the zones with ZoningScheme.CUSTOM.",
+        UserWarning,
+        stacklevel=stacklevel + 1,
+    )
     return [ZoneFootprint("Whole", footprint)]
 
 
@@ -1066,51 +1173,59 @@ class ZonedBlock:
                 EnergyPlus version has no ``Construction:AirBoundary``
                 (versions before 9.2).  Nothing is added to the document.
         """
-        # Check before creating any surface, so an unsupported version does
-        # not leave the document holding a half-built block.
-        # A schema-less document is judged by its version, as _apply_air_boundaries' as_version is.
-        has_air_boundary = (
-            "Construction:AirBoundary" in doc.schema if doc.schema is not None else doc.version >= (9, 2, 0)
+        return _build_block(self, doc, stacklevel=2)
+
+
+def _build_block(block: ZonedBlock, doc: AnyIDFDocument, *, stacklevel: int) -> list[IDFObject]:
+    """Realise *block* in *doc*; see [ZonedBlock.build][idfkit.zoning.ZonedBlock.build].
+
+    *stacklevel* is counted as ``warnings.warn`` counts it, from this
+    function's caller: it places the warning that a footprint too small
+    for core-perimeter zoning gives.
+    """
+    # Check before creating any surface, so an unsupported version does
+    # not leave the document holding a half-built block.
+    # A schema-less document is judged by its version, as _apply_air_boundaries' as_version is.
+    has_air_boundary = "Construction:AirBoundary" in doc.schema if doc.schema is not None else doc.version >= (9, 2, 0)
+    if block.air_boundary and not has_air_boundary:
+        version = version_string(doc.version)
+        msg = (
+            f"air_boundary=True needs Construction:AirBoundary, which EnergyPlus {version} does not have "
+            "(it was added in 9.2); build the block without air_boundary or use a 9.2+ document"
         )
-        if self.air_boundary and not has_air_boundary:
-            version = version_string(doc.version)
-            msg = (
-                f"air_boundary=True needs Construction:AirBoundary, which EnergyPlus {version} does not have "
-                "(it was added in 9.2); build the block without air_boundary or use a 9.2+ document"
+        raise ValueError(msg)
+
+    fp = list(block.footprint)
+
+    # Determine zone layout per floor
+    if block.zoning == ZoningScheme.CORE_PERIMETER:
+        zone_footprints = _split_core_perimeter(fp, block.perimeter_depth, name=block.name, stacklevel=stacklevel + 1)
+    elif block.zoning == ZoningScheme.CUSTOM:
+        zone_footprints = block.custom_zones or [ZoneFootprint("Whole", fp)]
+    else:  # BY_STOREY
+        zone_footprints = [ZoneFootprint("Whole", fp)]
+
+    # Build story specs
+    story_specs: list[_StorySpec] = []
+    for i in range(block.num_stories):
+        z_bot = block.base_elevation + i * block.floor_to_floor
+        z_top = block.base_elevation + (i + 1) * block.floor_to_floor
+        story_specs.append(_StorySpec(i + 1, z_bot, z_top, zone_footprints))
+
+    # Create surfaces for each story
+    created: list[IDFObject] = []
+    for spec in story_specs:
+        created.extend(
+            _build_story_surfaces(
+                doc,
+                block.name,
+                spec,
+                block.num_stories,
+                all_story_specs=story_specs,
+                air_boundary=block.air_boundary,
             )
-            raise ValueError(msg)
-
-        fp = list(self.footprint)
-
-        # Determine zone layout per floor
-        if self.zoning == ZoningScheme.CORE_PERIMETER:
-            zone_footprints = _split_core_perimeter(fp, self.perimeter_depth)
-        elif self.zoning == ZoningScheme.CUSTOM:
-            zone_footprints = self.custom_zones or [ZoneFootprint("Whole", fp)]
-        else:  # BY_STOREY
-            zone_footprints = [ZoneFootprint("Whole", fp)]
-
-        # Build story specs
-        story_specs: list[_StorySpec] = []
-        for i in range(self.num_stories):
-            z_bot = self.base_elevation + i * self.floor_to_floor
-            z_top = self.base_elevation + (i + 1) * self.floor_to_floor
-            story_specs.append(_StorySpec(i + 1, z_bot, z_top, zone_footprints))
-
-        # Create surfaces for each story
-        created: list[IDFObject] = []
-        for spec in story_specs:
-            created.extend(
-                _build_story_surfaces(
-                    doc,
-                    self.name,
-                    spec,
-                    self.num_stories,
-                    all_story_specs=story_specs,
-                    air_boundary=self.air_boundary,
-                )
-            )
-        return created
+        )
+    return created
 
 
 # ---------------------------------------------------------------------------
@@ -1151,7 +1266,10 @@ def create_block(
         zoning: Zoning strategy (default: one zone per floor).
         perimeter_depth: Depth of perimeter zones in metres.
             Only used when ``zoning`` is ``CORE_PERIMETER``.
-            Defaults to 4.57 m (ASHRAE 90.1 / DOE prototypes).
+            Defaults to 4.57 m (ASHRAE 90.1 / DOE prototypes).  If the
+            depth leaves no single core inside the footprint (a wing
+            narrower than twice the depth, say), each story is one zone
+            and a ``UserWarning`` says so.
         custom_zones: Named zone polygons, required when ``zoning``
             is ``CUSTOM``.
         air_boundary: If ``True``, apply ``Construction:AirBoundary``
@@ -1202,7 +1320,7 @@ def create_block(
         air_boundary=air_boundary,
         base_elevation=base_elevation,
     )
-    return block.build(doc)
+    return _build_block(block, doc, stacklevel=2)
 
 
 def create_courtyard_block(
