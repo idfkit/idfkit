@@ -630,7 +630,9 @@ class EppyDocumentMixin:
         """Run an EnergyPlus simulation (eppy-compatible convenience method).
 
         This is a thin wrapper around [idfkit.simulation.simulate][]
-        provided for users migrating from eppy's ``idf.run()`` pattern.
+        provided for users migrating from eppy's ``idf.run()`` pattern. As
+        eppy's ``run()`` does, it raises when EnergyPlus fails, where
+        ``simulate()`` returns a result with ``success=False``.
 
         !!! tip
             For new code, prefer the standalone function:
@@ -653,12 +655,16 @@ class EppyDocumentMixin:
                 ``timeout``, ``energyplus``).
 
         Returns:
-            [SimulationResult][idfkit.simulation.SimulationResult] with paths to all
-            output files, error reports, and SQL queries.
+            [SimulationResult][idfkit.simulation.SimulationResult] of a
+            successful run, with paths to all output files, error reports,
+            and SQL queries.
 
         Raises:
             EnergyPlusNotFoundError: If no EnergyPlus installation is found.
-            SimulationError: If the simulation fails.
+            SimulationError: If the simulation fails (raised by
+                [raise_for_status][idfkit.simulation.SimulationResult.raise_for_status]);
+                its ``result`` holds the failed run, and its message quotes the
+                fatal and first severe errors.
 
         Examples:
             Run a design-day simulation:
@@ -671,4 +677,4 @@ class EppyDocumentMixin:
         """
         from .simulation import simulate
 
-        return simulate(self, weather, **kwargs)  # type: ignore[arg-type]
+        return simulate(self, weather, **kwargs).raise_for_status()  # type: ignore[arg-type]

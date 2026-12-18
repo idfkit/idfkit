@@ -1265,6 +1265,31 @@ class TestRun:
             doc.run(epw, annual=True)
         mock_simulate.assert_called_once_with(doc, epw, annual=True)
 
+    def test_failed_run_raises(self, tmp_path: Path) -> None:
+        """As eppy's run() raises when EnergyPlus fails, so does doc.run()."""
+        from unittest.mock import patch
+
+        from idfkit.exceptions import SimulationError
+        from idfkit.simulation import SimulationResult
+
+        failed = SimulationResult(
+            run_dir=tmp_path, success=False, exit_code=1, stdout="", stderr="boom", runtime_seconds=0.0
+        )
+        doc = new_document()
+        with patch("idfkit.simulation.simulate", return_value=failed), pytest.raises(SimulationError) as excinfo:
+            doc.run(design_day=True)
+        assert excinfo.value.result is failed
+
+    def test_successful_run_returns_result(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        from idfkit.simulation import SimulationResult
+
+        ok = SimulationResult(run_dir=tmp_path, success=True, exit_code=0, stdout="", stderr="", runtime_seconds=0.0)
+        doc = new_document()
+        with patch("idfkit.simulation.simulate", return_value=ok):
+            assert doc.run(design_day=True) is ok
+
 
 # ---------------------------------------------------------------------------
 # newidfobject: eppy spellings and deferred validation
