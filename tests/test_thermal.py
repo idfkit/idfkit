@@ -10,6 +10,7 @@ from idfkit.objects import IDFObject
 from idfkit.thermal import (
     FILM_RESISTANCE,
     NFRC_FILM_COEFFICIENTS,
+    GasMixture,
     calculate_r_value,
     calculate_shgc,
     calculate_u_value,
@@ -762,8 +763,6 @@ class TestGlazingGapPhysics:
 
 class TestGasMixtureProperties:
     def test_pure_component_mixture_matches_the_gas(self) -> None:
-        from idfkit.thermal import GasMixture
-
         mix = GasMixture.from_fractions({"Argon": 1.0})
         argon = get_gas_properties("Argon")
         assert mix.conductivity(290.0) == pytest.approx(argon.conductivity(290.0))
@@ -772,8 +771,6 @@ class TestGasMixtureProperties:
         assert mix.molecular_weight == pytest.approx(argon.molecular_weight)
 
     def test_binary_mixture_lies_between_components(self) -> None:
-        from idfkit.thermal import GasMixture
-
         mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})
         k_ar = get_gas_properties("Argon").conductivity(290.0)
         k_air = get_gas_properties("Air").conductivity(290.0)
@@ -781,14 +778,10 @@ class TestGasMixtureProperties:
         assert mix.molecular_weight == pytest.approx(0.9 * 39.948 + 0.1 * 28.97)
 
     def test_fractions_must_sum_to_one(self) -> None:
-        from idfkit.thermal import GasMixture
-
         with pytest.raises(ValueError, match="sum to 1"):
             GasMixture.from_fractions({"Argon": 0.5, "Air": 0.2})
 
     def test_gas_gap_resistance_accepts_properties_and_mixtures(self) -> None:
-        from idfkit.thermal import GasMixture
-
         argon = get_gas_properties("Argon")
         assert gas_gap_resistance(argon, 0.012) == pytest.approx(gas_gap_resistance("Argon", 0.012))
         mixed = gas_gap_resistance(GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1}), 0.012)

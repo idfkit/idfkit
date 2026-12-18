@@ -9,6 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from idfkit import new_document
+from idfkit.schedules import evaluate
 from idfkit.schedules.evaluate import MalformedScheduleError
 from idfkit.schedules.file import (
     ScheduleFileCache,
@@ -450,39 +452,6 @@ class TestFileDay:
         assert _file_day(date(2024, 3, 1), 8784, 24) == 60
         assert _file_day(date(2023, 3, 1), 8784, 24) == 60
 
-    def test_too_short_a_file_raises_instead_of_repeating_its_last_value(self) -> None:
-        """A file without a row for every hour of data raises; it used to repeat its last value."""
-        obj = MagicMock()
-        obj.get.side_effect = lambda f: {"File Name": "test.csv", "Minutes per Item": 60}.get(f)
-        fs = MagicMock()
-        fs.read_text.return_value = "1.0\n2.0\n3.0"
-
-        with pytest.raises(MalformedScheduleError, match="3 rows"):
-            evaluate_schedule_file(obj, datetime(2023, 6, 1), fs, Path("/base"), ScheduleFileCache())
-
-
-class TestEvaluateScheduleFileEmpty:
-    """Tests for evaluate_schedule_file with empty values (line 231)."""
-
-    def test_empty_schedule_file_raises(self) -> None:
-        """An empty schedule file has no values: it raises rather than giving 0.0."""
-        obj = MagicMock()
-        obj.get.side_effect = lambda f: {
-            "File Name": "empty.csv",
-            "Column Number": 1,
-            "Rows to Skip at Top": 0,
-            "Column Separator": "Comma",
-            "Minutes per Item": 60,
-            "Interpolate to Timestep": None,
-        }.get(f)
-
-        fs = MagicMock()
-        fs.read_text.return_value = ""
-
-        cache = ScheduleFileCache()
-        with pytest.raises(MalformedScheduleError, match="0 rows"):
-            evaluate_schedule_file(obj, datetime(2024, 1, 1, 0, 0), fs, Path("/base"), cache)
-
 
 class TestGetScheduleFileValuesDefaults:
     """Tests for get_schedule_file_values without fs/cache (lines 264-265->268)."""
@@ -577,46 +546,34 @@ class TestMalformedScheduleFile:
         with pytest.raises(MalformedScheduleError, match="'b'"):
             _read_schedule_file(_file_obj(**{"Column Number": 2}), _fs(text), Path("test.csv"))
 
-    def test_too_few_rows_raises(self) -> None:
-        """A file shorter than its hours of data has no value for the rest of the year."""
-        obj = _file_obj(**{"Minutes per Item": 60})
-        with pytest.raises(MalformedScheduleError, match=r"48 rows.*8760"):
+    @pytest.mark.parametrize(
+        ("fields", "n_rows", "match"),
+        [
+            pytest.param({"Minutes per Item": 60}, 48, r"48 rows.*8760", id="shorter-than-a-year"),
+            pytest.param({"Minutes per Item": 30}, 8760, "17520", id="sub-hourly-needs-two-rows-per-hour"),
+            pytest.param({"Number of Hours of Data": 8784}, 8760, "8784", id="declared-8784-hours"),
+            pytest.param({}, 0, "0 rows", id="empty-file"),
+        ],
+    )
+    def test_too_few_rows_raises(self, fields: dict[str, object], n_rows: int, match: str) -> None:
+        """A file shorter than ``Number of Hours of Data`` at ``Minutes per Item`` needs has no value for the rest."""
+        with pytest.raises(MalformedScheduleError, match=match):
             evaluate_schedule_file(
-                obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 48)), Path("/b"), ScheduleFileCache()
+                _file_obj(**fields),
+                datetime(2023, 1, 1),
+                _fs("\n".join(["1.0"] * n_rows)),
+                Path("/b"),
+                ScheduleFileCache(),
             )
-
-    def test_too_few_rows_for_sub_hourly_file_raises(self) -> None:
-        """A 30-minute file needs two rows per hour of data."""
-        obj = _file_obj(**{"Minutes per Item": 30})
-        with pytest.raises(MalformedScheduleError, match="17520"):
-            evaluate_schedule_file(
-                obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 8760)), Path("/b"), ScheduleFileCache()
-            )
-
-    def test_declared_8784_hours_needs_8784_rows(self) -> None:
-        """``Number of Hours of Data`` sets how many rows the file must hold."""
-        obj = _file_obj(**{"Number of Hours of Data": 8784})
-        with pytest.raises(MalformedScheduleError, match="8784"):
-            evaluate_schedule_file(
-                obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 8760)), Path("/b"), ScheduleFileCache()
-            )
-
-    def test_empty_file_raises(self) -> None:
-        """An empty file has no values at all."""
-        with pytest.raises(MalformedScheduleError, match="0 rows"):
-            evaluate_schedule_file(_file_obj(), datetime(2023, 1, 1), _fs(""), Path("/b"), ScheduleFileCache())
 
     def test_minutes_per_item_must_divide_the_hour(self) -> None:
         """EnergyPlus refuses a ``Minutes per Item`` that does not divide 60."""
         obj = _file_obj(**{"Minutes per Item": 7})
         with pytest.raises(MalformedScheduleError, match="Minutes per Item"):
-            evaluate_schedule_file(obj, datetime(2023, 1, 1), _fs("1.0\n" * 80000), Path("/b"), ScheduleFileCache())
+            evaluate_schedule_file(obj, datetime(2023, 1, 1), _fs("1.0"), Path("/b"), ScheduleFileCache())
 
     def test_evaluate_raises_malformed(self) -> None:
         """Through ``evaluate()`` a short file is a MalformedScheduleError."""
-        from idfkit import new_document
-        from idfkit.schedules import evaluate
-
         doc = new_document(version=(24, 1, 0))
         sched = doc.add("Schedule:File", "S", file_name="short.csv", column_number=1, rows_to_skip_at_top=0)
         with pytest.raises(MalformedScheduleError):

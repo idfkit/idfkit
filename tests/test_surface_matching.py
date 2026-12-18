@@ -11,6 +11,7 @@ from idfkit import MatchOptions, MatchReport, intersect_and_match, new_document
 from idfkit.document import IDFDocument
 from idfkit.geometry import get_surface_coords
 from idfkit.objects import IDFObject
+from idfkit.scene import get_scene
 from idfkit.surface_matching import (
     _clean_poly,
     _convex_difference,
@@ -127,12 +128,15 @@ def _wall(
     *,
     surface_type: str = "Wall",
     bc: str = "Outdoors",
+    obj_type: str = "BuildingSurface:Detailed",
 ) -> IDFObject:
+    """Add a surface; ``surface_type`` is only written for ``BuildingSurface:Detailed``, which has the field."""
+    type_field = {"surface_type": surface_type} if obj_type == "BuildingSurface:Detailed" else {}
     return doc.add(
-        "BuildingSurface:Detailed",
+        obj_type,
         name,
         {
-            "surface_type": surface_type,
+            **type_field,
             "zone_name": zone,
             "construction_name": "",
             "outside_boundary_condition": bc,
@@ -145,6 +149,16 @@ def _wall(
         },
         validate=False,
     )
+
+
+def _congruent_pair_doc() -> IDFDocument:
+    """Two zones whose walls ``A_w`` and ``B_w`` face each other exactly across the plane y=0."""
+    doc = new_document(version=(24, 1, 0))
+    doc.add("Zone", "A", {})
+    doc.add("Zone", "B", {})
+    _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
+    _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+    return doc
 
 
 def _window(doc: IDFDocument, name: str, base: str, verts: list[tuple[float, float, float]]) -> IDFObject:
@@ -228,11 +242,7 @@ class TestIntersectAndMatch:
 
     def test_congruent_match_no_split(self) -> None:
         """Two equal opposing walls match without creating new surfaces."""
-        doc = new_document(version=(24, 1, 0))
-        doc.add("Zone", "A", {})
-        doc.add("Zone", "B", {})
-        _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
-        _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        doc = _congruent_pair_doc()
         report = intersect_and_match(doc)
         assert report.pairs_matched == 1
         assert report.fragments_created == 0
@@ -329,11 +339,7 @@ class TestFenestration:
         assert doc.getobject("BuildingSurface:Detailed", "B_west").outside_boundary_condition == "Surface"
 
     def test_window_on_congruent_pair_blocks_match(self) -> None:
-        doc = new_document(version=(24, 1, 0))
-        doc.add("Zone", "A", {})
-        doc.add("Zone", "B", {})
-        _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
-        _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        doc = _congruent_pair_doc()
         _window(doc, "Win", "B_w", [(4, 0, 2.5), (4, 0, 0.5), (1, 0, 0.5), (1, 0, 2.5)])
         report = intersect_and_match(doc)
         assert report.pairs_matched == 0
@@ -343,11 +349,7 @@ class TestFenestration:
 
     @pytest.mark.parametrize("child_type", ["Window", "Door", "GlazedDoor"])
     def test_simple_fenestration_blocks_congruent_match(self, child_type: str) -> None:
-        doc = new_document(version=(24, 1, 0))
-        doc.add("Zone", "A", {})
-        doc.add("Zone", "B", {})
-        _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
-        _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        doc = _congruent_pair_doc()
         doc.add(
             child_type,
             "Opening",
@@ -421,8 +423,6 @@ class TestRelativeCoordinates:
         assert intersect_and_match(doc).pairs_matched == 1
 
     def test_rotated_zone_split_fragments_written_in_local_frame(self) -> None:
-        from idfkit.scene import get_scene
-
         doc = new_document(version=(24, 1, 0))
         doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
         doc.add("Zone", "A", {})
@@ -437,7 +437,8 @@ class TestRelativeCoordinates:
         a = doc.getobject("BuildingSurface:Detailed", "A_E")
         partner = a.outside_boundary_condition_object
         assert partner
-        world = {s.name: s.polygon for s in get_scene(doc).surfaces}
+        scene = get_scene(doc)
+        world = {s.name: s.polygon for s in scene.surfaces}
         a_world, b_world = world["A_E"], world[partner]
         assert b_world.area == pytest.approx(15.0)
         assert a_world.normal.dot(b_world.normal) == pytest.approx(-1.0, abs=1e-6)
@@ -445,7 +446,7 @@ class TestRelativeCoordinates:
             (round(v.x, 6), round(v.y, 6), round(v.z, 6)) for v in a_world.vertices
         )
         # B's total area is conserved and every B surface still lies on world x=5.
-        b_surfs = [s for s in get_scene(doc).surfaces if s.zone == "B"]
+        b_surfs = [s for s in scene.surfaces if s.zone == "B"]
         assert sum(s.polygon.area for s in b_surfs) == pytest.approx(30.0)
         assert all(abs(v.x - 5) < 1e-6 for s in b_surfs for v in s.polygon.vertices)
 
@@ -492,11 +493,7 @@ class TestConcaveOverlaps:
 
 class TestReportCounts:
     def test_unmatched_exteriors_counts_surfaces_without_coplanar_neighbour(self) -> None:
-        doc = new_document(version=(24, 1, 0))
-        doc.add("Zone", "A", {})
-        doc.add("Zone", "B", {})
-        _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
-        _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        doc = _congruent_pair_doc()
         # Alone on its plane, and two same-facing walls sharing a plane with nothing opposite.
         _wall(doc, "A_n", "A", [(5, 5, 3), (5, 5, 0), (0, 5, 0), (0, 5, 3)])
         _wall(doc, "A_e", "A", [(20, 0, 3), (20, 0, 0), (20, 5, 0), (20, 5, 3)])
@@ -506,34 +503,12 @@ class TestReportCounts:
         assert report.unmatched_exteriors == 3
 
 
-def _typed_surface(
-    doc: IDFDocument, obj_type: str, name: str, zone: str, verts: list[tuple[float, float, float]], **extra: object
-) -> IDFObject:
-    return doc.add(
-        obj_type,
-        name,
-        {
-            "zone_name": zone,
-            "construction_name": "",
-            "outside_boundary_condition": "Outdoors",
-            "sun_exposure": "SunExposed",
-            "wind_exposure": "WindExposed",
-            "number_of_vertices": len(verts),
-            "vertices": [
-                {"vertex_x_coordinate": x, "vertex_y_coordinate": y, "vertex_z_coordinate": z} for (x, y, z) in verts
-            ],
-            **extra,
-        },
-        validate=False,
-    )
-
-
 class TestOtherDetailedSurfaceTypes:
     def test_wall_detailed_matches_building_surface(self) -> None:
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "A", {})
         doc.add("Zone", "B", {})
-        _typed_surface(doc, "Wall:Detailed", "A_E", "A", [(5, 0, 3), (5, 0, 0), (5, 10, 0), (5, 10, 3)])
+        _wall(doc, "A_E", "A", [(5, 0, 3), (5, 0, 0), (5, 10, 0), (5, 10, 3)], obj_type="Wall:Detailed")
         _wall(doc, "B_W", "B", [(5, 10, 3), (5, 10, 0), (5, 0, 0), (5, 0, 3)])
         report = intersect_and_match(doc)
         assert report.pairs_matched == 1
@@ -545,8 +520,8 @@ class TestOtherDetailedSurfaceTypes:
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "Lo", {})
         doc.add("Zone", "Up", {})
-        _typed_surface(doc, "RoofCeiling:Detailed", "c", "Lo", [(0, 0, 3), (5, 0, 3), (5, 5, 3), (0, 5, 3)])
-        _typed_surface(doc, "Floor:Detailed", "f", "Up", [(0, 0, 3), (0, 5, 3), (5, 5, 3), (5, 0, 3)])
+        _wall(doc, "c", "Lo", [(0, 0, 3), (5, 0, 3), (5, 5, 3), (0, 5, 3)], obj_type="RoofCeiling:Detailed")
+        _wall(doc, "f", "Up", [(0, 0, 3), (0, 5, 3), (5, 5, 3), (5, 0, 3)], obj_type="Floor:Detailed")
         assert intersect_and_match(doc).pairs_matched == 1
         assert doc.getobject("Floor:Detailed", "f").outside_boundary_condition_object == "c"
         assert intersect_and_match(doc, MatchOptions(surface_classes=("WALL",))).pairs_matched == 0
@@ -555,7 +530,7 @@ class TestOtherDetailedSurfaceTypes:
         doc = new_document(version=(24, 1, 0))
         for z in ("A", "B", "C"):
             doc.add("Zone", z, {})
-        _typed_surface(doc, "Wall:Detailed", "A_S", "A", [(0, 0, 3), (0, 0, 0), (10, 0, 0), (10, 0, 3)])
+        _wall(doc, "A_S", "A", [(0, 0, 3), (0, 0, 0), (10, 0, 0), (10, 0, 3)], obj_type="Wall:Detailed")
         _wall(doc, "B_N", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
         _wall(doc, "C_N", "C", [(10, 0, 3), (10, 0, 0), (5, 0, 0), (5, 0, 3)])
         report = intersect_and_match(doc)

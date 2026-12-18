@@ -11,7 +11,12 @@ import pytest
 
 from idfkit import IDFDocument, load_epjson, new_document, parse_idf
 from idfkit.document import AnyIDFDocument
-from idfkit.exceptions import ValidationFailedError, closest_names
+from idfkit.exceptions import (
+    EnergyPlusNotFoundError,
+    UnknownObjectTypeError,
+    ValidationFailedError,
+    closest_names,
+)
 from idfkit.objects import IDFCollection, IDFObject
 from idfkit.schema import get_schema
 from idfkit.validation import (
@@ -1314,7 +1319,6 @@ class TestEmptyGroupOnlyObjectInEnergyPlus:
         import subprocess
 
         from idfkit import load_idf, save_idf
-        from idfkit.exceptions import EnergyPlusNotFoundError
         from idfkit.simulation import find_energyplus
 
         try:
@@ -2050,8 +2054,6 @@ class TestObjectTypesArgument:
         assert validate_document(doc, object_types=["MATERIAL"]).total_issues == exact
 
     def test_unknown_object_type_raises(self) -> None:
-        from idfkit.exceptions import UnknownObjectTypeError
-
         doc = self._doc_with_bad_material()
         with pytest.raises(UnknownObjectTypeError, match="Did you mean 'Material'"):
             validate_document(doc, object_types=["Materail"])

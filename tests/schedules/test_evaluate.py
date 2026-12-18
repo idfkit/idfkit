@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -26,19 +25,7 @@ from idfkit.schedules.evaluate import (
 from idfkit.schedules.holidays import get_holidays, get_special_days_by_type
 from idfkit.schedules.types import DayType, DayTypeInput, Interpolation, parse_day_type
 
-
-def _list_items(get: Callable[[str], object]) -> list[dict[str, object]]:
-    """Canonical Schedule:Day:List items for a mock whose ``get`` answers ``Value N``."""
-    return [{"value": v} for n in range(1, 1441) if (v := get(f"Value {n}")) is not None]
-
-
-def _full_day(items: list[dict[str, object]], minutes_per_item: int) -> list[dict[str, object]]:
-    """Pad Day:List *items* with their last value to one per ``minutes_per_item`` of the day.
-
-    EnergyPlus refuses a Day:List that does not fill the day, so a test that only cares about the
-    first items fills the rest this way.
-    """
-    return items + [items[-1]] * (1440 // minutes_per_item - len(items))
+from ._day_list import list_items
 
 
 class TestExceptions:
@@ -338,7 +325,7 @@ class TestEvalSimpleDay:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _full_day(_list_items(get_field), 60)}
+        obj.data = {"extensions": list_items(get_field, 60)}
         del obj._document
 
         result = evaluate(obj, datetime(2024, 1, 1, 0, 0))
@@ -561,7 +548,7 @@ class TestEvaluateWithInterpolation:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _full_day(_list_items(get_field), 60)}
+        obj.data = {"extensions": list_items(get_field, 60)}
         del obj._document
 
         result = values(
@@ -1122,32 +1109,36 @@ def _dst_doc(start: str = "2nd Sunday in March", end: str = "1st Sunday in Novem
     return doc
 
 
-def _occ(doc: IDFDocument[Literal[True]]) -> IDFObject:
-    sched = doc.get_collection("Schedule:Compact").get("Occ")
+def _compact_named(doc: IDFDocument[Literal[True]], name: str) -> IDFObject:
+    sched = doc.get_collection("Schedule:Compact").get(name)
     assert sched is not None
     return sched
+
+
+# One leap year of hourly rows, each holding its hour of the day.
+_HOUR_OF_DAY_ROWS = "\n".join(str(float(h % 24)) for h in range(8784))
 
 
 class TestDaylightSaving:
     """During RunPeriodControl:DaylightSavingTime EnergyPlus reads a schedule one hour ahead (HourOfDay + DST)."""
 
     def test_values_read_one_hour_ahead_during_dst(self) -> None:
-        july = values(_occ(_dst_doc()), year=2024, start_date=(7, 1), end_date=(7, 1))
+        july = values(_compact_named(_dst_doc(), "Occ"), year=2024, start_date=(7, 1), end_date=(7, 1))
         assert july[7] == 1.0  # 07:00 standard time is 08:00 daylight time
         assert july[6] == 0.0
 
     def test_values_unchanged_outside_dst(self) -> None:
-        january = values(_occ(_dst_doc()), year=2024, start_date=(1, 15), end_date=(1, 15))
+        january = values(_compact_named(_dst_doc(), "Occ"), year=2024, start_date=(1, 15), end_date=(1, 15))
         assert january[7] == 0.0
         assert january[8] == 1.0
 
     def test_dst_starts_and_ends_on_whole_days(self) -> None:
         """EnergyPlus applies DST from the start date's first hour through the end date's last hour."""
-        doc = _dst_doc()
-        assert values(_occ(doc), year=2024, start_date=(3, 9), end_date=(3, 9))[7] == 0.0
-        assert values(_occ(doc), year=2024, start_date=(3, 10), end_date=(3, 10))[7] == 1.0  # 2nd Sunday
-        assert values(_occ(doc), year=2024, start_date=(11, 3), end_date=(11, 3))[7] == 1.0  # 1st Sunday
-        assert values(_occ(doc), year=2024, start_date=(11, 4), end_date=(11, 4))[7] == 0.0
+        occ = _compact_named(_dst_doc(), "Occ")
+        assert values(occ, year=2024, start_date=(3, 9), end_date=(3, 9))[7] == 0.0
+        assert values(occ, year=2024, start_date=(3, 10), end_date=(3, 10))[7] == 1.0  # 2nd Sunday
+        assert values(occ, year=2024, start_date=(11, 3), end_date=(11, 3))[7] == 1.0  # 1st Sunday
+        assert values(occ, year=2024, start_date=(11, 4), end_date=(11, 4))[7] == 0.0
 
     def test_last_hour_reads_the_next_days_first_hour(self) -> None:
         doc = _dst_doc()
@@ -1156,14 +1147,12 @@ class TestDaylightSaving:
             "Sat",
             ["Through: 12/31", "For: Saturday", "Until: 24:00", "5", "For: AllOtherDays", "Until: 24:00", "1"],
         )
-        sched = doc.get_collection("Schedule:Compact").get("Sat")
-        assert sched is not None
-        friday = values(sched, year=2024, start_date=(7, 5), end_date=(7, 5))
+        friday = values(_compact_named(doc, "Sat"), year=2024, start_date=(7, 5), end_date=(7, 5))
         assert friday[22] == 1.0
         assert friday[23] == 5.0  # Friday 23:00 standard is Saturday 00:00 daylight
 
     def test_sub_hourly_timesteps_shift_by_an_hour(self) -> None:
-        july = values(_occ(_dst_doc()), year=2024, timestep=4, start_date=(7, 1), end_date=(7, 1))
+        july = values(_compact_named(_dst_doc(), "Occ"), year=2024, timestep=4, start_date=(7, 1), end_date=(7, 1))
         assert july[4 * 7 - 1] == 0.0
         assert july[4 * 7] == 1.0
 
@@ -1176,32 +1165,34 @@ class TestDaylightSaving:
             "Hol",
             ["Through: 12/31", "For: Holiday", "Until: 24:00", "9", "For: AllOtherDays", "Until: 24:00", "1"],
         )
-        sched = doc.get_collection("Schedule:Compact").get("Hol")
-        assert sched is not None
+        sched = _compact_named(doc, "Hol")
         dec31 = values(sched, year=2024, start_date=(12, 31), end_date=(12, 31))
         assert dec31[22] == 1.0
         assert dec31[23] == 9.0
         assert evaluate(sched, datetime(2024, 12, 31, 23, 30)) == 9.0
-        assert values(_occ(doc), year=2024, start_date=(1, 15), end_date=(1, 15))[7] == 1.0
+        assert values(_compact_named(doc, "Occ"), year=2024, start_date=(1, 15), end_date=(1, 15))[7] == 1.0
 
     def test_evaluate_reads_one_hour_ahead(self) -> None:
-        assert evaluate(_occ(_dst_doc()), datetime(2024, 7, 1, 7, 30)) == 1.0
-        assert evaluate(_occ(_dst_doc()), datetime(2024, 1, 15, 7, 30)) == 0.0
+        occ = _compact_named(_dst_doc(), "Occ")
+        assert evaluate(occ, datetime(2024, 7, 1, 7, 30)) == 1.0
+        assert evaluate(occ, datetime(2024, 1, 15, 7, 30)) == 0.0
 
     def test_design_days_are_not_shifted(self) -> None:
         """A design day has its own DST indicator (off by default); the run-period DST does not apply."""
-        july = values(_occ(_dst_doc()), year=2024, start_date=(7, 21), end_date=(7, 21), day_type="summer")
+        occ = _compact_named(_dst_doc(), "Occ")
+        july = values(occ, year=2024, start_date=(7, 21), end_date=(7, 21), day_type="summer")
         assert july[7] == 0.0
 
     def test_daylight_saving_false_gives_clock_values(self) -> None:
-        july = values(_occ(_dst_doc()), year=2024, start_date=(7, 1), end_date=(7, 1), daylight_saving=False)
+        occ = _compact_named(_dst_doc(), "Occ")
+        july = values(occ, year=2024, start_date=(7, 1), end_date=(7, 1), daylight_saving=False)
         assert july[7] == 0.0
-        assert evaluate(_occ(_dst_doc()), datetime(2024, 7, 1, 7, 30), daylight_saving=False) == 0.0
+        assert evaluate(occ, datetime(2024, 7, 1, 7, 30), daylight_saving=False) == 0.0
 
     def test_no_dst_object_no_shift(self) -> None:
         doc = new_document(version=(24, 1, 0))
         _compact(doc, "Occ", ["Through: 12/31", "For: AllDays", "Until: 08:00", "0", "Until: 24:00", "1"])
-        assert values(_occ(doc), year=2024, start_date=(7, 1), end_date=(7, 1))[7] == 0.0
+        assert values(_compact_named(doc, "Occ"), year=2024, start_date=(7, 1), end_date=(7, 1))[7] == 0.0
 
     @pytest.mark.parametrize(("adjust", "expected"), [("Yes", 8.0), ("", 8.0), ("No", 7.0)])
     def test_schedule_file_adjust_for_daylight_savings(self, adjust: str, expected: float) -> None:
@@ -1216,7 +1207,7 @@ class TestDaylightSaving:
             adjust_schedule_for_daylight_savings=adjust,
         )
         fs = MagicMock()
-        fs.read_text.return_value = "\n".join(str(float(h % 24)) for h in range(8784))
+        fs.read_text.return_value = _HOUR_OF_DAY_ROWS
         july = values(sched, year=2024, start_date=(7, 1), end_date=(7, 1), fs=fs, base_path="/b")
         assert july[7] == expected
         assert evaluate(sched, datetime(2024, 7, 1, 7), fs=fs, base_path="/b") == expected
@@ -1226,7 +1217,7 @@ class TestDesignDaySpecialDays:
     """RunPeriodControl:SpecialDays of a design-day type are not applied, and say so."""
 
     @staticmethod
-    def _doc() -> IDFDocument[Literal[True]]:
+    def _schedule() -> IDFObject:
         doc = new_document(version=(24, 1, 0))
         doc.add(
             "RunPeriodControl:SpecialDays", "SDD", start_date="7/15", duration=1, special_day_type="SummerDesignDay"
@@ -1236,29 +1227,17 @@ class TestDesignDaySpecialDays:
             "C",
             ["Through: 12/31", "For: SummerDesignDay", "Until: 24:00", "9", "For: AllOtherDays", "Until: 24:00", "1"],
         )
-        return doc
+        return _compact_named(doc, "C")
 
     def test_values_warn_on_a_design_day_special_day(self) -> None:
-        doc = self._doc()
-        sched = doc.get_collection("Schedule:Compact").get("C")
-        assert sched is not None
         with pytest.warns(UserWarning, match=r"'SDD'.*SummerDesignDay.*7/15|SummerDesignDay.*'SDD'"):
-            result = values(sched, year=2024, start_date=(7, 15), end_date=(7, 15))
+            result = values(self._schedule(), year=2024, start_date=(7, 15), end_date=(7, 15))
         assert result == [1.0] * 24
 
     def test_evaluate_warns_on_a_design_day_special_day(self) -> None:
-        doc = self._doc()
-        sched = doc.get_collection("Schedule:Compact").get("C")
-        assert sched is not None
         with pytest.warns(UserWarning, match="SummerDesignDay"):
-            evaluate(sched, datetime(2024, 7, 15, 12))
+            evaluate(self._schedule(), datetime(2024, 7, 15, 12))
 
+    @pytest.mark.filterwarnings("error")
     def test_no_warning_outside_the_special_day(self) -> None:
-        import warnings
-
-        doc = self._doc()
-        sched = doc.get_collection("Schedule:Compact").get("C")
-        assert sched is not None
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            values(sched, year=2024, start_date=(7, 16), end_date=(7, 16))
+        values(self._schedule(), year=2024, start_date=(7, 16), end_date=(7, 16))

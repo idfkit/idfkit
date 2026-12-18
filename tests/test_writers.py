@@ -11,6 +11,7 @@ import pytest
 
 from idfkit import IDFDocument, load_epjson, new_document, parse_idf, save_epjson, save_idf, write_epjson, write_idf
 from idfkit.epjson_parser import parse_epjson  # pyright: ignore[reportPrivateUsage]
+from idfkit.exceptions import DuplicateObjectError, IDFParseError
 from idfkit.writers import (
     EpJSONWriter,
     IDFWriter,
@@ -578,8 +579,6 @@ class TestEpJSONWriterBlankNameCollisions:
     )
 
     def test_second_blank_named_object_is_not_silently_dropped(self, tmp_path: Path) -> None:
-        from idfkit.exceptions import DuplicateObjectError
-
         path = tmp_path / "blank.idf"
         path.write_text(self._IDF)
         doc = parse_idf(path)
@@ -1294,8 +1293,6 @@ class TestIDFParserBlankOverflow:
         assert len(doc[text.split(",", 1)[0]]) == 1
 
     def test_the_error_counts_only_the_extra_values(self, tmp_path: Path) -> None:
-        from idfkit.exceptions import IDFParseError
-
         path = tmp_path / "model.idf"
         path.write_text("Version,24.1;\nTimestep,4,5,,;\n")
 

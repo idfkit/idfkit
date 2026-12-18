@@ -21,6 +21,7 @@ from idfkit.schema import (  # pyright: ignore[reportPrivateUsage]
     get_schema_manager,
     load_schema_json,
 )
+from idfkit.versions import LATEST_VERSION
 
 # ---------------------------------------------------------------------------
 # EpJSONSchema
@@ -426,16 +427,11 @@ class TestSchemaManagerAdditional:
         schema = manager.get_schema((24, 1, 99))
         assert schema.version == (24, 1, 99)
 
+    @pytest.mark.filterwarnings("error")
     def test_patch_fallback_within_a_release_does_not_warn(self) -> None:
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            SchemaManager().get_schema((24, 1, 99))
+        SchemaManager().get_schema((24, 1, 99))
 
     def test_version_newer_than_every_bundled_schema_warns(self) -> None:
-        from idfkit.versions import LATEST_VERSION
-
         newer = (LATEST_VERSION[0] + 1, 1, 0)
         latest = ".".join(str(c) for c in LATEST_VERSION)
         with pytest.warns(UserWarning, match=rf"{newer[0]}\.1\.0.*schema of EnergyPlus {latest}"):

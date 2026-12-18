@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal
 from unittest.mock import MagicMock
 
 import pytest
 
+from idfkit import new_document
+from idfkit.document import IDFDocument
+from idfkit.schedules import evaluate, values
 from idfkit.schedules.day_types import get_applicable_day_types
 from idfkit.schedules.errors import MalformedScheduleError
 from idfkit.schedules.types import (
@@ -771,20 +775,16 @@ class TestWeekCompactEnergyPlusDayTypes:
     """``DayType List`` fields are read with Schedule:Compact's ``For:`` rules, as EnergyPlus reads them."""
 
     @staticmethod
-    def _doc() -> object:
-        from idfkit import new_document
-
+    def _doc() -> IDFDocument[Literal[True]]:
         doc = new_document(version=(24, 1, 0))
-        doc.add("Schedule:Day:Hourly", "On", **{f"hour_{i}": 1.0 for i in range(1, 25)})
-        doc.add("Schedule:Day:Hourly", "Half", **{f"hour_{i}": 0.5 for i in range(1, 25)})
+        doc.add("Schedule:Day:Hourly", "On", {f"hour_{i}": 1.0 for i in range(1, 25)})
+        doc.add("Schedule:Day:Hourly", "Half", {f"hour_{i}": 0.5 for i in range(1, 25)})
         return doc
 
     @pytest.mark.parametrize("day_types", ["For:Weekdays", "weekdays", "Weekdays,Holiday", "For: Weekday"])
     def test_spellings_energyplus_accepts(self, day_types: str) -> None:
-        from idfkit.schedules import evaluate
-
         doc = self._doc()
-        week = doc.add(  # type: ignore[attr-defined]
+        week = doc.add(
             "Schedule:Week:Compact",
             "W",
             data=[
@@ -805,10 +805,8 @@ class TestWeekCompactEnergyPlusDayTypes:
         ids=["duplicate", "missing-days", "no-day-type"],
     )
     def test_assignments_energyplus_refuses_raise(self, pairs: list[tuple[str, str]], match: str) -> None:
-        from idfkit.schedules import MalformedScheduleError, evaluate, values
-
         doc = self._doc()
-        week = doc.add(  # type: ignore[attr-defined]
+        week = doc.add(
             "Schedule:Week:Compact",
             "W",
             data=[{"daytype_list": t, "schedule_day_name": n} for t, n in pairs],

@@ -1704,18 +1704,14 @@ class TestCustomZoningGaps:
         ]
         doc = new_document()
         create_block(doc, "T", footprint_rectangle(20, 10), 3.0, zoning=ZoningScheme.CUSTOM, custom_zones=zones)
-        on_x10 = []
+        on_x10: list[IDFObject] = []
         for s in doc["BuildingSurface:Detailed"]:
             poly = get_surface_coords(s)
             if s.surface_type == "Wall" and poly is not None and {round(v.x, 6) for v in poly.vertices} == {10.0}:
                 on_x10.append(s)
         assert on_x10
-        for s in on_x10:
-            assert s.outside_boundary_condition == "Surface", s.name
-            other = doc.getobject("BuildingSurface:Detailed", s.outside_boundary_condition_object)
-            assert other is not None
-            assert other.outside_boundary_condition_object == s.name
-            assert _close(calculate_surface_area(other), calculate_surface_area(s))
+        assert all(s.outside_boundary_condition == "Surface" for s in on_x10), [s.name for s in on_x10]
+        _assert_reciprocal(doc, on_x10)
 
     def test_zones_not_tiling_the_footprint_warn(self) -> None:
         doc = new_document()
@@ -1729,20 +1725,17 @@ class TestCustomZoningGaps:
                 custom_zones=[self._WEST, self._EAST],
             )
 
+    @pytest.mark.filterwarnings("error")
     def test_tiling_zones_do_not_warn(self) -> None:
-        import warnings
-
         doc = new_document()
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            create_block(
-                doc,
-                "D",
-                footprint_rectangle(20, 10),
-                3.0,
-                zoning=ZoningScheme.CUSTOM,
-                custom_zones=[self._WEST, self._EAST],
-            )
+        create_block(
+            doc,
+            "D",
+            footprint_rectangle(20, 10),
+            3.0,
+            zoning=ZoningScheme.CUSTOM,
+            custom_zones=[self._WEST, self._EAST],
+        )
 
 
 class TestAirBoundaryWithOtherExisting:

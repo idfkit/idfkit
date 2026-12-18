@@ -536,10 +536,6 @@ class TestEppyMethods:
     _V23 = (23, 1, 0)
     _V24 = (24, 1, 0)
 
-    def _codes(self, body: str) -> list[tuple[int, str]]:
-        source = _IMP + "doc = load_idf('m.idf')\n" + textwrap.dedent(body)
-        return [(d.line, d.code) for d in check_compatibility(source, "t.py", [self._V23, self._V24])]
-
     @pytest.mark.parametrize(
         "call",
         [
@@ -550,7 +546,8 @@ class TestEppyMethods:
         ],
     )
     def test_type_missing_in_a_target_is_c001(self, call: str) -> None:
-        assert self._codes(call + "\n") == [(3, "C001")]
+        found = _diagnostics(f"doc = load_idf('m.idf')\n{call}\n", targets=[self._V23, self._V24])
+        assert [(d.line, d.code) for d in found] == [(3, "C001")]
 
     def test_newidfobject_misspelt_type_is_c006(self) -> None:
         (found,) = _check('doc = new_document()\ndoc.newidfobject("Zoen", Name="Office")\n')

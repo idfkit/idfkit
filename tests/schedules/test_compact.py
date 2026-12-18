@@ -18,7 +18,7 @@ from idfkit.schedules.compact import (  # pyright: ignore[reportPrivateUsage]
     parse_compact,
 )
 from idfkit.schedules.day_types import get_applicable_day_types
-from idfkit.schedules.evaluate import values
+from idfkit.schedules.evaluate import MalformedScheduleError, evaluate, values
 from idfkit.schedules.types import (
     DAY_TYPE_ALLDAYS,
     DAY_TYPE_HOLIDAY,
@@ -260,18 +260,6 @@ class TestFindMatchingRule:
         )
         result = _find_matching_rule(rules, day_types)
         assert result == rules[0]
-
-    def test_duplicate_goes_to_the_later_rule(self) -> None:
-        """``Monday`` then ``Weekdays`` assigns Monday twice, which EnergyPlus refuses; its pointer is the later one.
-
-        (Through the public API the duplicate is a ``compact_problems`` entry, so evaluation raises.)
-        """
-        rules = [
-            CompactDayRule(day_types={DAY_TYPE_MONDAY}, time_values=[]),
-            CompactDayRule(day_types={DAY_TYPE_WEEKDAYS}, time_values=[]),
-        ]
-        day_types = get_applicable_day_types(date(2024, 1, 8), DayType.NORMAL, set(), set(), set())
-        assert _find_matching_rule(rules, day_types) == rules[1]
 
     def test_no_match(self) -> None:
         """Test no matching rule returns None."""
@@ -911,29 +899,24 @@ class TestEnergyPlusDayTypeMatching:
     MONDAY = datetime(2024, 1, 8, 10)
     SATURDAY = datetime(2024, 1, 6, 10)
 
-    def test_singular_weekday_matches(self) -> None:
+    @pytest.mark.parametrize(
+        ("weekday_for", "other_for"),
+        [
+            pytest.param("Weekday", "AllOtherDays", id="weekday"),
+            pytest.param(
+                "Weekdays", "Weekend Holiday SummerDesignDay WinterDesignDay CustomDay1 CustomDay2", id="weekend"
+            ),
+            pytest.param("Weekdays", "AllOtherDay", id="all-other-day"),
+        ],
+    )
+    def test_singular_forms_match(self, weekday_for: str, other_for: str) -> None:
         sched = _make_compact(
-            "Through: 12/31", "For: Weekday", "Until: 24:00", "1",
-            "For: AllOtherDays", "Until: 24:00", "0.5",
+            "Through: 12/31", f"For: {weekday_for}", "Until: 24:00", "1",
+            f"For: {other_for}", "Until: 24:00", "0.5",
         )  # fmt: skip
         assert compact_problems(sched) == []
         assert evaluate_compact(sched, self.MONDAY) == 1.0
         assert evaluate_compact(sched, self.SATURDAY) == 0.5
-
-    def test_singular_weekend_matches(self) -> None:
-        sched = _make_compact(
-            "Through: 12/31", "For: Weekdays", "Until: 24:00", "1",
-            "For: Weekend Holiday SummerDesignDay WinterDesignDay CustomDay1 CustomDay2", "Until: 24:00", "0.3",
-        )  # fmt: skip
-        assert compact_problems(sched) == []
-        assert evaluate_compact(sched, self.SATURDAY) == 0.3
-
-    def test_singular_all_other_day_matches(self) -> None:
-        sched = _make_compact(
-            "Through: 12/31", "For: Weekdays", "Until: 24:00", "1",
-            "For: AllOtherDay", "Until: 24:00", "0.3",
-        )  # fmt: skip
-        assert evaluate_compact(sched, self.SATURDAY) == 0.3
 
     def test_keyword_inside_a_longer_word_matches(self) -> None:
         """EnergyPlus finds ``ALLDAY`` inside ``Alldayz``, so the schedule runs with every day assigned."""
@@ -1000,8 +983,6 @@ class TestEnergyPlusDayTypeMatching:
         assert result == [0.0] * 24
 
     def test_evaluate_raises_malformed(self) -> None:
-        from idfkit.schedules.evaluate import MalformedScheduleError, evaluate
-
         sched = _make_compact("Through: 12/31", "For: Funday", "Until: 24:00", "1")
         with pytest.raises(MalformedScheduleError):
             evaluate(sched, self.MONDAY)

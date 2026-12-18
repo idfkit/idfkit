@@ -1224,23 +1224,8 @@ class TestNearest:
 
     @staticmethod
     def _station_at(wmo: str, latitude: float, longitude: float) -> WeatherStation:
-        return WeatherStation(
-            country="TST",
-            state="",
-            city=f"City{wmo}",
-            wmo=wmo,
-            source="",
-            latitude=latitude,
-            longitude=longitude,
-            timezone=12.0,
-            elevation=0.0,
-            url="",
-            ashrae_climate_zone="1A",
-            heating_design_db_c=18.0,
-            cooling_design_db_c=32.0,
-            hdd18=0,
-            cdd10=5000,
-        )
+        station = _station(_fixture_stations()[0], "TST", "", f"City{wmo}", wmo)
+        return replace(station, latitude=latitude, longitude=longitude)
 
     @pytest.mark.parametrize("query_longitude", [179.99, -179.99])
     def test_max_distance_finds_stations_across_the_antimeridian(self, query_longitude: float) -> None:

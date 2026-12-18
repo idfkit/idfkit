@@ -11,6 +11,7 @@ from idfkit.geometry import (
     calculate_zone_height,
     calculate_zone_volume,
     get_surface_coords,
+    set_surface_coords,
 )
 from idfkit.zoning import footprint_l_shape
 
@@ -23,17 +24,14 @@ def _as_split_types(source: IDFDocument) -> IDFDocument:
     for s in source["BuildingSurface:Detailed"]:
         p = get_surface_coords(s)
         assert p is not None
-        doc.add(
+        obj = doc.add(
             kinds[s.surface_type],
             s.name,
             zone_name="A",
             outside_boundary_condition=s.outside_boundary_condition,
-            number_of_vertices=len(p.vertices),
-            vertices=[
-                {"vertex_x_coordinate": v.x, "vertex_y_coordinate": v.y, "vertex_z_coordinate": v.z} for v in p.vertices
-            ],
             validate=False,
         )
+        set_surface_coords(obj, p)
     return doc
 
 
@@ -61,14 +59,11 @@ class TestOpenShell:
         # EnergyPlus's own fallback for an open zone: floor area times height.
         assert volumes[0] == pytest.approx(300.0)
 
+    @pytest.mark.filterwarnings("error")
     def test_closed_l_shape_does_not_warn(self) -> None:
-        import warnings
-
         doc = new_document(version=(24, 1, 0))
         create_block(doc, "L", footprint_l_shape(30, 30, 15, 15), 3.0)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            assert calculate_zone_volume(doc, "L") == pytest.approx(3 * calculate_zone_floor_area(doc, "L"))
+        assert calculate_zone_volume(doc, "L") == pytest.approx(3 * calculate_zone_floor_area(doc, "L"))
 
     def test_simplified_surfaces_are_reported(self) -> None:
         doc = new_document(version=(24, 1, 0))

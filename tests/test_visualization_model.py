@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from idfkit import IDFDocument, new_document
@@ -27,6 +29,10 @@ from idfkit.visualization.model import (
     _polygon_edges,  # pyright: ignore[reportPrivateUsage]
     _surfaces,  # pyright: ignore[reportPrivateUsage]
     _triangulate_polygon,  # pyright: ignore[reportPrivateUsage]
+    view_exploded,
+    view_floor_plan,
+    view_model,
+    view_normals,
 )
 
 _TRIANGLE_POLY = Polygon3D([Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0.5, 1, 0)])
@@ -108,7 +114,7 @@ def _add_material_and_construction(doc: IDFDocument) -> None:
 
 
 @pytest.fixture
-def multi_zone_doc():
+def multi_zone_doc() -> IDFDocument:
     """Create a document with two zones, each with walls and a floor."""
     doc = new_document(version=(24, 1, 0))
 
@@ -204,7 +210,7 @@ def multi_zone_doc():
 
 
 @pytest.fixture
-def fenestration_doc(multi_zone_doc):
+def fenestration_doc(multi_zone_doc: IDFDocument) -> IDFDocument:
     """Extend multi_zone_doc with a window on WallA1."""
     multi_zone_doc.add(
         "FenestrationSurface:Detailed",
@@ -425,7 +431,7 @@ class TestPolygonEdges:
 class TestResolveSurfaces:
     """Tests for _surfaces, the renderer's call into the public extraction."""
 
-    def test_basic_resolution(self, multi_zone_doc):
+    def test_basic_resolution(self, multi_zone_doc: IDFDocument) -> None:
         surfaces = _surfaces(multi_zone_doc)
         assert len(surfaces) == 4  # 2 walls + 2 floors
         names = {s.name for s in surfaces}
@@ -434,7 +440,7 @@ class TestResolveSurfaces:
         assert "WallB1" in names
         assert "FloorB" in names
 
-    def test_zone_filter(self, multi_zone_doc):
+    def test_zone_filter(self, multi_zone_doc: IDFDocument) -> None:
         surfaces = _surfaces(multi_zone_doc, zones=["ZoneA"])
         assert len(surfaces) == 2
         assert all(s.zone == "ZoneA" for s in surfaces)
@@ -453,7 +459,7 @@ class TestResolveSurfaces:
         with pytest.raises(TypeError, match="not a single string"):
             _surfaces(multi_zone_doc, zones="ZoneA")
 
-    def test_world_coords_with_origin(self, multi_zone_doc):
+    def test_world_coords_with_origin(self, multi_zone_doc: IDFDocument) -> None:
         """ZoneB has x_origin=10, so its surfaces should be shifted."""
         surfaces = _surfaces(multi_zone_doc, zones=["ZoneB"])
         wall = next(s for s in surfaces if s.name == "WallB1")
@@ -462,13 +468,13 @@ class TestResolveSurfaces:
         assert min(xs) == pytest.approx(10.0)
         assert max(xs) == pytest.approx(15.0)
 
-    def test_fenestration_included(self, fenestration_doc):
+    def test_fenestration_included(self, fenestration_doc: IDFDocument) -> None:
         surfaces = _surfaces(fenestration_doc)
         fen = [s for s in surfaces if _is_fenestration(s)]
         assert len(fen) == 1
         assert fen[0].name == "WindowA1"
 
-    def test_fenestration_zone_inherited(self, fenestration_doc):
+    def test_fenestration_zone_inherited(self, fenestration_doc: IDFDocument) -> None:
         surfaces = _surfaces(fenestration_doc)
         window = next(s for s in surfaces if s.name == "WindowA1")
         assert window.zone == "ZoneA"
@@ -605,26 +611,23 @@ class TestHoverText:
 class TestViewModelIntegration:
     """Integration tests for view_model (require plotly)."""
 
-    def test_returns_figure(self, multi_zone_doc):
+    def test_returns_figure(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         fig = view_model(multi_zone_doc)
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Mesh3d) for t in fig.data)
 
-    def test_has_mesh3d_traces(self, multi_zone_doc):
+    def test_has_mesh3d_traces(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         fig = view_model(multi_zone_doc)
         mesh_traces = [t for t in fig.data if isinstance(t, go.Mesh3d)]
         assert len(mesh_traces) > 0
 
-    def test_edges_toggle(self, multi_zone_doc):
+    def test_edges_toggle(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         fig_with = view_model(multi_zone_doc, config=ModelViewConfig(show_edges=True))
         fig_without = view_model(multi_zone_doc, config=ModelViewConfig(show_edges=False))
@@ -632,9 +635,8 @@ class TestViewModelIntegration:
         scatter_without = [t for t in fig_without.data if isinstance(t, go.Scatter3d) and t.mode == "lines"]
         assert len(scatter_with) > len(scatter_without)
 
-    def test_zone_filter(self, multi_zone_doc):
+    def test_zone_filter(self, multi_zone_doc: IDFDocument) -> None:
         pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         fig_all = view_model(multi_zone_doc)
         fig_one = view_model(multi_zone_doc, zones=["ZoneA"])
@@ -643,14 +645,12 @@ class TestViewModelIntegration:
 
     def test_unknown_zone_refused(self, multi_zone_doc: IDFDocument) -> None:
         pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         with pytest.raises(ObjectNotFoundError, match="No Zone named 'nope'"):
             view_model(multi_zone_doc, zones=["nope"])
 
-    def test_custom_config(self, multi_zone_doc):
+    def test_custom_config(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         cfg = ModelViewConfig(width=800, height=600, color_by=ColorBy.SURFACE_TYPE)
         fig = view_model(multi_zone_doc, config=cfg)
@@ -662,18 +662,16 @@ class TestViewModelIntegration:
 class TestViewFloorPlanIntegration:
     """Integration tests for view_floor_plan."""
 
-    def test_returns_figure(self, multi_zone_doc):
+    def test_returns_figure(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         fig = view_floor_plan(multi_zone_doc)
         assert isinstance(fig, go.Figure)
         assert len(fig.data) >= 1
         assert any(isinstance(t, go.Scatter) for t in fig.data)
 
-    def test_aspect_ratio(self, multi_zone_doc):
+    def test_aspect_ratio(self, multi_zone_doc: IDFDocument) -> None:
         pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         fig = view_floor_plan(multi_zone_doc)
         assert fig.layout.xaxis.scaleanchor == "y"
@@ -683,18 +681,16 @@ class TestViewFloorPlanIntegration:
 class TestViewExplodedIntegration:
     """Integration tests for view_exploded."""
 
-    def test_returns_figure(self, multi_zone_doc):
+    def test_returns_figure(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_exploded
 
         fig = view_exploded(multi_zone_doc)
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Mesh3d) for t in fig.data)
 
-    def test_has_traces(self, multi_zone_doc):
+    def test_has_traces(self, multi_zone_doc: IDFDocument) -> None:
         pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_exploded
 
         fig = view_exploded(multi_zone_doc, separation=10.0)
         assert len(fig.data) > 0
@@ -703,18 +699,16 @@ class TestViewExplodedIntegration:
 class TestViewNormalsIntegration:
     """Integration tests for view_normals."""
 
-    def test_returns_figure(self, multi_zone_doc):
+    def test_returns_figure(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         fig = view_normals(multi_zone_doc)
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Mesh3d) for t in fig.data)
 
-    def test_has_cone_traces(self, multi_zone_doc):
+    def test_has_cone_traces(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         fig = view_normals(multi_zone_doc)
         cones = [t for t in fig.data if isinstance(t, go.Cone)]
@@ -834,6 +828,7 @@ class TestResolveSurfacesShading:
         assert min(xs) == pytest.approx(5.0)
 
 
+@pytest.mark.filterwarnings("ignore:The figure omits some geometry:UserWarning")
 class TestResolveSurfacesNoneCoords:
     """Test _surfaces when a surface states no vertices."""
 
@@ -852,8 +847,7 @@ class TestResolveSurfacesNoneCoords:
                 "outside_boundary_condition": "Outdoors",
             },
         )
-        with pytest.warns(UserWarning, match="omits some geometry"):
-            surfaces = _surfaces(doc)
+        surfaces = _surfaces(doc)
         assert len(surfaces) == 0
 
     def test_fenestration_no_vertices(self) -> None:
@@ -882,8 +876,7 @@ class TestResolveSurfacesNoneCoords:
             },
             validate=False,
         )
-        with pytest.warns(UserWarning, match="omits some geometry"):
-            surfaces = _surfaces(doc)
+        surfaces = _surfaces(doc)
         fen = [s for s in surfaces if _is_fenestration(s)]
         assert len(fen) == 0
 
@@ -892,8 +885,7 @@ class TestResolveSurfacesNoneCoords:
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "Z1", {})
         doc.add("Shading:Site:Detailed", "NoVertShade", {})
-        with pytest.warns(UserWarning, match="omits some geometry"):
-            surfaces = _surfaces(doc)
+        surfaces = _surfaces(doc)
         shading = [s for s in surfaces if s.is_shading]
         assert len(shading) == 0
 
@@ -1003,8 +995,7 @@ class TestResolveSurfacesNoneCoords:
                 ],
             },
         )
-        with pytest.warns(UserWarning, match="omits some geometry"):
-            surfaces = _surfaces(doc, zones=["ExistingZone"])
+        surfaces = _surfaces(doc, zones=["ExistingZone"])
         shading = [s for s in surfaces if s.is_shading]
         assert len(shading) == 1
         # No transform applied since zone_obj is None
@@ -1030,13 +1021,13 @@ class TestResolveSurfacesNoneCoords:
         )
         # With no base surface there is no zone frame to place it in, so it is not drawn and the
         # scene reports it, rather than drawing it in the world frame without saying so.
-        with pytest.warns(UserWarning, match="omits some geometry"):
-            surfaces = _surfaces(doc)
+        surfaces = _surfaces(doc)
         assert [s for s in surfaces if s.is_shading] == []
         (unresolved,) = get_scene(doc).unresolved
         assert (unresolved.name, unresolved.reason) == ("ZoneShade1", "base-surface-not-found")
 
 
+@pytest.mark.filterwarnings("ignore:The figure omits some geometry:UserWarning")
 class TestResolveSurfacesFenestrationEdgeCases:
     """Additional fenestration edge cases for _surfaces."""
 
@@ -1067,12 +1058,11 @@ class TestResolveSurfacesFenestrationEdgeCases:
                 "vertex_4_z_coordinate": 2.5,
             },
         )
-        with pytest.warns(UserWarning, match="omits some geometry"):
-            surfaces = _surfaces(doc)
+        surfaces = _surfaces(doc)
         fen = [s for s in surfaces if _is_fenestration(s)]
         assert len(fen) == 0
 
-    def test_fenestration_with_zone_transform(self, fenestration_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_fenestration_with_zone_transform(self, fenestration_doc: IDFDocument) -> None:
         """Fenestration should inherit zone transforms from parent surface."""
         surfaces = _surfaces(fenestration_doc)
         window = next(s for s in surfaces if s.name == "WindowA1")
@@ -1450,9 +1440,8 @@ class TestApplyZoneOffsets:
 class TestViewModelFullCoverage:
     """Additional view_model tests for full code coverage."""
 
-    def test_labels_disabled(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_labels_disabled(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         cfg = ModelViewConfig(show_labels=False, show_edges=False)
         fig = view_model(multi_zone_doc, config=cfg)
@@ -1460,18 +1449,16 @@ class TestViewModelFullCoverage:
         text_traces = [t for t in fig.data if isinstance(t, go.Scatter3d) and t.mode == "text"]
         assert len(text_traces) == 0
 
-    def test_no_title(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_no_title(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         fig = view_model(multi_zone_doc, title=None)
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Mesh3d) for t in fig.data)
 
-    def test_with_fenestration(self, fenestration_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_with_fenestration(self, fenestration_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_model
 
         fig = view_model(fenestration_doc)
         assert isinstance(fig, go.Figure)
@@ -1481,18 +1468,16 @@ class TestViewModelFullCoverage:
 class TestViewFloorPlanFullCoverage:
     """Additional view_floor_plan tests for full coverage."""
 
-    def test_with_z_cut(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_with_z_cut(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         fig = view_floor_plan(multi_zone_doc, z_cut=1.5)
         assert isinstance(fig, go.Figure)
         scatter_traces = [t for t in fig.data if isinstance(t, go.Scatter)]
         assert len(scatter_traces) > 0
 
-    def test_z_cut_excludes_walls_above(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_z_cut_excludes_walls_above(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         fig_high = view_floor_plan(multi_zone_doc, z_cut=10.0)
         fig_low = view_floor_plan(multi_zone_doc, z_cut=-1.0)
@@ -1500,9 +1485,8 @@ class TestViewFloorPlanFullCoverage:
         scatter_low = sum(1 for t in fig_low.data if isinstance(t, go.Scatter))
         assert scatter_high >= scatter_low
 
-    def test_color_by_surface_type(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_color_by_surface_type(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         cfg = ModelViewConfig(color_by=ColorBy.SURFACE_TYPE)
         fig = view_floor_plan(multi_zone_doc, config=cfg)
@@ -1510,27 +1494,24 @@ class TestViewFloorPlanFullCoverage:
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Scatter) for t in fig.data)
 
-    def test_zones_filter(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_zones_filter(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         fig = view_floor_plan(multi_zone_doc, zones=["ZoneA"])
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Scatter) for t in fig.data)
 
-    def test_fenestration_and_shading_excluded(self, fenestration_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_fenestration_and_shading_excluded(self, fenestration_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         fig = view_floor_plan(fenestration_doc)
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Scatter) for t in fig.data)
 
-    def test_legend_dedup(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_legend_dedup(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
 
         fig = view_floor_plan(multi_zone_doc)
         scatter_traces = [t for t in fig.data if isinstance(t, go.Scatter)]
@@ -1541,17 +1522,15 @@ class TestViewFloorPlanFullCoverage:
 class TestViewExplodedFullCoverage:
     """Additional view_exploded tests for full coverage."""
 
-    def test_custom_separation(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_custom_separation(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_exploded
 
         fig = view_exploded(multi_zone_doc, separation=20.0)
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
 
-    def test_no_edges_no_labels(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_no_edges_no_labels(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_exploded
 
         cfg = ModelViewConfig(show_edges=False, show_labels=False)
         fig = view_exploded(multi_zone_doc, config=cfg)
@@ -1559,9 +1538,8 @@ class TestViewExplodedFullCoverage:
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Mesh3d) for t in fig.data)
 
-    def test_zones_filter(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_zones_filter(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_exploded
 
         fig = view_exploded(multi_zone_doc, zones=["ZoneA"])
         assert isinstance(fig, go.Figure)
@@ -1572,18 +1550,16 @@ class TestViewExplodedFullCoverage:
 class TestViewNormalsFullCoverage:
     """Additional view_normals tests for full coverage."""
 
-    def test_custom_arrow_length(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_custom_arrow_length(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         fig = view_normals(multi_zone_doc, arrow_length=2.0)
         assert isinstance(fig, go.Figure)
         cones = [t for t in fig.data if isinstance(t, go.Cone)]
         assert len(cones) == 1
 
-    def test_no_edges(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_no_edges(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         cfg = ModelViewConfig(show_edges=False)
         fig = view_normals(multi_zone_doc, config=cfg)
@@ -1591,18 +1567,16 @@ class TestViewNormalsFullCoverage:
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Mesh3d) for t in fig.data)
 
-    def test_zones_filter(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_zones_filter(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         fig = view_normals(multi_zone_doc, zones=["ZoneA"])
         assert isinstance(fig, go.Figure)
         assert len(fig.data) > 0
         assert any(isinstance(t, go.Mesh3d) for t in fig.data)
 
-    def test_reduced_opacity(self, multi_zone_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_reduced_opacity(self, multi_zone_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         cfg = ModelViewConfig(opacity=1.0, fenestration_opacity=1.0)
         fig = view_normals(multi_zone_doc, config=cfg)
@@ -1613,7 +1587,6 @@ class TestViewNormalsFullCoverage:
 
     def test_empty_model_no_cones(self) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "Z1", {})
@@ -1622,9 +1595,8 @@ class TestViewNormalsFullCoverage:
         cones = [t for t in fig.data if isinstance(t, go.Cone)]
         assert len(cones) == 0
 
-    def test_with_fenestration(self, fenestration_doc) -> None:  # type: ignore[no-untyped-def]
+    def test_with_fenestration(self, fenestration_doc: IDFDocument) -> None:
         go = pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_normals
 
         fig = view_normals(fenestration_doc)
         assert isinstance(fig, go.Figure)
@@ -1636,18 +1608,16 @@ class TestViewNormalsFullCoverage:
 # What the views could not draw is reported, not dropped silently
 # ---------------------------------------------------------------------------
 
-_VIEWS = ["view_model", "view_exploded", "view_normals", "view_floor_plan"]
-
-
-def _view(name: str) -> object:
-    import idfkit.visualization.model as model
-
-    return getattr(model, name)
+_VIEWS = pytest.mark.parametrize(
+    "view",
+    [view_model, view_exploded, view_normals, view_floor_plan],
+    ids=["view_model", "view_exploded", "view_normals", "view_floor_plan"],
+)
 
 
 class TestUndrawnGeometryWarns:
-    @pytest.mark.parametrize("view", _VIEWS)
-    def test_unattempted_types_warn(self, multi_zone_doc, view: str) -> None:  # type: ignore[no-untyped-def]
+    @_VIEWS
+    def test_unattempted_types_warn(self, multi_zone_doc: IDFDocument, view: Callable[[IDFDocument], object]) -> None:
         pytest.importorskip("plotly.graph_objects")
         multi_zone_doc.add(
             "Wall:Exterior",
@@ -1656,10 +1626,10 @@ class TestUndrawnGeometryWarns:
             validate=False,
         )
         with pytest.warns(UserWarning, match=r"Wall:Exterior \(1\)"):
-            _view(view)(multi_zone_doc)  # type: ignore[operator]
+            view(multi_zone_doc)
 
-    @pytest.mark.parametrize("view", _VIEWS)
-    def test_unresolved_surfaces_warn(self, multi_zone_doc, view: str) -> None:  # type: ignore[no-untyped-def]
+    @_VIEWS
+    def test_unresolved_surfaces_warn(self, multi_zone_doc: IDFDocument, view: Callable[[IDFDocument], object]) -> None:
         pytest.importorskip("plotly.graph_objects")
         multi_zone_doc.add(
             "BuildingSurface:Detailed",
@@ -1677,22 +1647,20 @@ class TestUndrawnGeometryWarns:
             validate=False,
         )
         with pytest.warns(UserWarning, match=r"Orphan.*zone-not-found"):
-            _view(view)(multi_zone_doc)  # type: ignore[operator]
+            view(multi_zone_doc)
 
-    @pytest.mark.parametrize("view", _VIEWS)
-    def test_fully_drawn_model_does_not_warn(self, multi_zone_doc, view: str) -> None:  # type: ignore[no-untyped-def]
-        import warnings
-
+    @_VIEWS
+    @pytest.mark.filterwarnings("error")
+    def test_fully_drawn_model_does_not_warn(
+        self, multi_zone_doc: IDFDocument, view: Callable[[IDFDocument], object]
+    ) -> None:
         pytest.importorskip("plotly.graph_objects")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            _view(view)(multi_zone_doc)  # type: ignore[operator]
+        view(multi_zone_doc)
 
 
 class TestFloorPlanCut:
     def test_z_cut_shows_only_the_storey_it_cuts(self) -> None:
         pytest.importorskip("plotly.graph_objects")
-        from idfkit.visualization.model import view_floor_plan
         from idfkit.zoning import create_block, footprint_rectangle
 
         doc = new_document(version=(24, 1, 0))

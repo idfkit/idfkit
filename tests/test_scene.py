@@ -24,7 +24,17 @@ from pathlib import Path
 
 import pytest
 
-from idfkit import Polygon3D, Vector3D, get_scene, load_idf, new_document, write_idf
+from idfkit import (
+    Polygon3D,
+    Vector3D,
+    create_block,
+    footprint_rectangle,
+    get_scene,
+    load_idf,
+    new_document,
+    write_idf,
+)
+from idfkit.geometry import set_surface_coords
 from idfkit.scene import _READ, _UNREAD, Scene
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -878,32 +888,13 @@ class TestAgainstTheEngine:
 
 class TestZoneShadingWithMissingBaseSurface:
     def test_zone_shading_naming_a_missing_base_surface_is_unresolved(self) -> None:
-        from idfkit import create_block, footprint_rectangle
-
         doc = new_document(version=(24, 1, 0))
         doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
         create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
         doc.getobject("Zone", "A").x_origin = 100.0
-        v = [
-            {"vertex_x_coordinate": x, "vertex_y_coordinate": y, "vertex_z_coordinate": 3}
-            for x, y in [(0, 0), (10, 0), (10, -2), (0, -2)]
-        ]
-        doc.add(
-            "Shading:Zone:Detailed",
-            "Good",
-            base_surface_name="A Wall 1",
-            number_of_vertices=4,
-            vertices=v,
-            validate=False,
-        )
-        doc.add(
-            "Shading:Zone:Detailed",
-            "Typo",
-            base_surface_name="A Wal 1",
-            number_of_vertices=4,
-            vertices=v,
-            validate=False,
-        )
+        shade = Polygon3D([Vector3D(x, y, 3) for x, y in [(0, 0), (10, 0), (10, -2), (0, -2)]])
+        for name, base in [("Good", "A Wall 1"), ("Typo", "A Wal 1")]:
+            set_surface_coords(doc.add("Shading:Zone:Detailed", name, base_surface_name=base, validate=False), shade)
         scene = get_scene(doc)
         assert [s.name for s in scene.surfaces if s.is_shading] == ["Good"]
         (unresolved,) = scene.unresolved

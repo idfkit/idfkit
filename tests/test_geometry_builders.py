@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from idfkit import IDFDocument, new_document
-from idfkit.geometry import Polygon3D, Vector3D, get_surface_coords, set_surface_coords, set_wwr
+from idfkit.geometry import Polygon3D, Vector3D, get_surface_coords, rotate_building, set_surface_coords, set_wwr
 from idfkit.geometry_builders import (
     add_shading_block,
     bounding_box,
@@ -867,32 +869,20 @@ class TestTransformsWarnOnZoneOrigins:
         doc.getobject("Zone", "B").x_origin = 10.0
         return doc
 
-    def test_rotate_building_warns(self) -> None:
-        from idfkit.geometry import rotate_building
-
+    @pytest.mark.parametrize(
+        "transform",
+        [lambda doc: rotate_building(doc, 90), lambda doc: scale_building(doc, 2.0), bounding_box],
+        ids=["rotate_building", "scale_building", "bounding_box"],
+    )
+    def test_transform_warns(self, transform: Callable[[IDFDocument], object]) -> None:
         doc = self._two_zone_relative_doc()
         with pytest.warns(UserWarning, match="translate_to_world"):
-            rotate_building(doc, 90)
+            transform(doc)
 
-    def test_scale_building_warns(self) -> None:
-        doc = self._two_zone_relative_doc()
-        with pytest.warns(UserWarning, match="translate_to_world"):
-            scale_building(doc, 2.0)
-
-    def test_bounding_box_warns(self) -> None:
-        doc = self._two_zone_relative_doc()
-        with pytest.warns(UserWarning, match="translate_to_world"):
-            bounding_box(doc)
-
+    @pytest.mark.filterwarnings("error")
     def test_world_model_does_not_warn(self) -> None:
-        import warnings
-
-        from idfkit.geometry import rotate_building
-
         doc = new_document(version=(24, 1, 0))
         create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            rotate_building(doc, 90)
-            scale_building(doc, 2.0)
-            bounding_box(doc)
+        rotate_building(doc, 90)
+        scale_building(doc, 2.0)
+        bounding_box(doc)
