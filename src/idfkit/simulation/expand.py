@@ -143,16 +143,23 @@ _BASEMENT_PREFIX = "GroundHeatTransfer:Basement:"
 # ---------------------------------------------------------------------------
 
 
-def _has_objects_in_group(model: AnyIDFDocument, group: str, prefix: str) -> bool:
-    """Return ``True`` if *model* contains objects belonging to *group*.
+def _in_group(model: AnyIDFDocument, obj_type: str, group: str, prefix: str) -> bool:
+    """Return ``True`` if *obj_type* belongs to the IDD *group*.
 
-    Uses the schema ``group`` field when available, falling back to a name
-    prefix match.
+    Uses the schema ``group`` field when it records one, falling back to a name prefix match. The
+    epJSON schemas EnergyPlus shipped before 9.5 record no group for any type, so 8.9-9.4 models
+    are classified by prefix.
     """
     schema = model.schema
-    if schema is not None:
-        return any(schema.get_group(obj_type) == group for obj_type in model)
-    return any(obj_type.startswith(prefix) for obj_type in model)
+    found = schema.get_group(obj_type) if schema is not None else None
+    if found is not None:
+        return found == group
+    return obj_type.startswith(prefix)
+
+
+def _has_objects_in_group(model: AnyIDFDocument, group: str, prefix: str) -> bool:
+    """Return ``True`` if *model* contains objects belonging to *group* (see `_in_group`)."""
+    return any(_in_group(model, obj_type, group, prefix) for obj_type in model)
 
 
 def _needs_expansion(model: AnyIDFDocument) -> bool:
@@ -171,11 +178,8 @@ def ground_heat_object_types(
     type leaves an empty collection in the document, and such a type needs
     no preprocessing.
     """
-    schema = model.schema
     present = [t for t in model if t.startswith(prefixes) and len(model.get_collection(t)) > 0]
-    if schema is not None:
-        present = [t for t in present if schema.get_group(t) == _GHT_GROUP]
-    return sorted(present)
+    return sorted(t for t in present if _in_group(model, t, _GHT_GROUP, t))
 
 
 def _control_enables(model: AnyIDFDocument, field: str) -> bool:

@@ -904,7 +904,8 @@ class EpJSONSchema:
                 (e.g. ``"Zone"``, ``"HVACTemplate:Zone:IdealLoadsAirSystem"``).
 
         Returns:
-            The group name, or ``None`` if *obj_type* is not in the schema.
+            The group name, or ``None`` if *obj_type* is not in the schema or the schema records
+            no group: the epJSON schemas of EnergyPlus 8.9 through 9.4 record none for any type.
 
         Examples:
             ```python

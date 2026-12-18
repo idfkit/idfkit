@@ -134,9 +134,12 @@ _PYTHON_TO_IDF = {
 _IDF_TO_PYTHON = {v.upper(): k for k, v in _PYTHON_TO_IDF.items()}
 
 
-@functools.lru_cache(maxsize=32)
 def _surface_types_upper(schema: EpJSONSchema) -> frozenset[str]:
-    """The upper-cased types that provide ``SurfaceNames`` in *schema*: what a zone's surfaces are."""
+    """The upper-cased types that provide ``SurfaceNames`` in *schema*: what a zone's surfaces are.
+
+    Not cached: a cache keyed on the schema would keep every schema it saw alive after
+    ``SchemaManager.clear_cache()``, and the set is a dozen strings built from a dict lookup.
+    """
     return frozenset(t.upper() for t in schema.get_types_providing_reference("SurfaceNames"))
 
 
