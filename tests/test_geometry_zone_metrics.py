@@ -112,6 +112,21 @@ _COMPUTED = {k: v for k, v in _EPLUS_VOLUMES["cases"].items() if v["err_severe"]
 _NOT_COMPUTED = {k: v for k, v in _EPLUS_VOLUMES["cases"].items() if v["err_severe"] is not None}
 
 
+class TestClockwiseVertexEntry:
+    @pytest.mark.filterwarnings("error")
+    def test_clockwise_model_has_the_volume_of_the_same_counterclockwise_one(self) -> None:
+        """EnergyPlus reverses every ring of a ``Clockwise`` model on input; the volume does not change."""
+        doc = new_document(version=(24, 1, 0))
+        create_block(doc, "B", footprint_rectangle(10, 6, origin=(2.0, 3.0)), 3.0)
+        for surface in doc["BuildingSurface:Detailed"]:
+            poly = get_surface_coords(surface)
+            assert poly is not None
+            set_surface_coords(surface, Polygon3D(list(reversed(poly.vertices))))
+        doc["GlobalGeometryRules"].first().vertex_entry_direction = "Clockwise"
+
+        assert calculate_zone_volume(doc, "B") == pytest.approx(180.0)
+
+
 class TestMatchesEnergyPlus:
     @pytest.mark.parametrize("name", sorted(_COMPUTED))
     def test_volume_matches_energyplus(self, name: str) -> None:
