@@ -1004,6 +1004,20 @@ class EpJSONSchema:
         """
         return list(self._properties.keys())
 
+    @property
+    def required_object_types(self) -> list[str]:
+        """The object types every model must hold at least one of (the schema's top-level ``required``).
+
+        EnergyPlus refuses to run a model missing one of them.
+
+        Examples:
+            >>> from idfkit import get_schema, LATEST_VERSION
+            >>> get_schema(LATEST_VERSION).required_object_types
+            ['Building', 'GlobalGeometryRules']
+        """
+        required: Any = self._raw.get("required", [])
+        return [str(t) for t in cast("list[Any]", required)] if isinstance(required, list) else []
+
     def accessor_resolver(self, build: Callable[[EpJSONSchema], AccessorResolver]) -> AccessorResolver:
         """Return this schema's attribute resolver, building it on first use.
 
