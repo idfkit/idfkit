@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from .document import AnyIDFDocument, IDFDocument
     from .objects import IDFObject
+    from .schema import EpJSONSchema
 
 
 #: eppy's geometry attributes of a surface, read through [idfkit.geometry][] on a surface with vertices.
@@ -69,9 +70,14 @@ class EppyObjectMixin:
         _field_order: list[str] | None
         _wrapper_key: str | None
         _ext_inner_names: tuple[str, ...]
+        _extensibles: frozenset[str]
 
         def _set_name(self, value: str) -> None: ...
         def _field_key(self, key: str) -> str: ...
+        def _resolve_key(self, key: str) -> str: ...
+        def _flat_extensible(self, python_key: str) -> tuple[str | None, int]: ...
+        def _is_known_field(self, python_key: str, field_order: list[str]) -> bool: ...
+        def _unknown_field_hint(self, key: str) -> str | None: ...
         def get(self, key: str, default: Any = None) -> Any: ...
 
     # -- Properties ----------------------------------------------------------
@@ -289,7 +295,11 @@ class EppyObjectMixin:
 
         Returns a dict which may contain keys ``minimum``,
         ``exclusiveMinimum``, ``maximum``, ``exclusiveMaximum``, and
-        ``type``.
+        ``type``; empty for a field with no constraints.
+
+        Raises:
+            InvalidFieldError: If the object's type has no field *field_name*
+                (as eppy fails on one), naming the closest field.
 
         Examples:
             Check valid thickness bounds before setting a new value:
@@ -306,6 +316,9 @@ class EppyObjectMixin:
         result: dict[str, Any] = {}
         field_idd = self.get_field_idd(field_name)
         if not field_idd:
+            # A field the type does not have raises, as eppy fails on one, whether or not the
+            # document is strict; a real field without its own schema entry reads {}.
+            self._require_field(field_name)
             return result
 
         for key in ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "type"):
@@ -320,6 +333,33 @@ class EppyObjectMixin:
                         result[key] = sub[key]
 
         return result
+
+    def _require_field(self, field_name: str) -> None:
+        """Raise ``InvalidFieldError``, naming the closest field, when the type has no field *field_name*.
+
+        A field is any spelling attribute access reads: idfkit's, eppy's (``Vertex_1_Xcoordinate``)
+        or a flat extensible one (``vertex_4_x_coordinate``). Without a schema there is nothing to
+        check against, and nothing is raised.
+        """
+        field_order = self._field_order
+        if not self._schema or field_order is None:
+            return
+        python_key = self._resolve_key(field_name)
+        if python_key == "name" or python_key in self._data or self._is_known_field(python_key, field_order):
+            return
+        if self._wrapper_key is not None and python_key == self._wrapper_key:
+            return
+        from .exceptions import InvalidFieldError
+
+        doc = self._document
+        raise InvalidFieldError(
+            self._type,
+            field_name,
+            available_fields=list(field_order),
+            version=doc.version if doc is not None else None,
+            extensible_fields=self._extensibles,
+            hint=self._unknown_field_hint(field_name),
+        )
 
     def checkrange(self, field_name: str) -> bool:
         """Validate that the current value of *field_name* is within range.
@@ -377,13 +417,17 @@ class EppyObjectMixin:
         """Follow a reference field to the referenced object (eppy compatibility).
 
         Given a field that contains an object name (e.g. ``zone_name``),
-        resolve and return the referenced object.
+        resolve and return the referenced object. As in eppy, only the object
+        types the field's schema ``object_list`` names are searched: a field
+        with no ``object_list`` (``Name``, a numeric field) references nothing,
+        and an object of another type that shares the name is not returned.
 
         Args:
             field_name: The reference field to follow.
 
         Returns:
-            The referenced IDFObject, or ``None`` if not found.
+            The referenced IDFObject, or ``None`` if the field is empty, has no
+            ``object_list``, or names no object of a type it may reference.
 
         Examples:
             Follow a surface -> construction reference:
@@ -413,25 +457,36 @@ class EppyObjectMixin:
         if not ref_name or not isinstance(ref_name, str):
             return None
 
-        # Try schema-based resolution
         schema = doc.schema
-        if schema is not None:
-            object_lists = schema.get_field_object_list(self._type, python_key)
-            if object_lists:
-                for obj_list in object_lists:
-                    types = schema.get_types_providing_reference(obj_list)
-                    for otype in types:
-                        result = doc.getobject(otype, ref_name)
-                        if result is not None:
-                            return result
+        if schema is None:
+            # No schema to say what the field may reference: match the name in any collection.
+            for collection in doc.collections.values():
+                result = collection.get(ref_name)
+                if result is not None:
+                    return result
+            return None
 
-        # Fallback: scan all collections
-        for collection in doc.collections.values():
-            result = collection.get(ref_name)
-            if result is not None:
-                return result
-
+        # Follow only the field's object-list, as eppy does: an object of another
+        # type that happens to share the name is not the referenced object.
+        for obj_list in self._reference_object_lists(schema, field_name, python_key):
+            for otype in schema.get_types_providing_reference(obj_list):
+                result = doc.getobject(otype, ref_name)
+                if result is not None:
+                    return result
         return None
+
+    def _reference_object_lists(self, schema: EpJSONSchema, field_name: str, python_key: str) -> list[str]:
+        """The object-lists the field *field_name* (data key *python_key*) takes its name from.
+
+        eppy names a field inside an extensible group by its flat key (ZoneList's ``Zone_1_Name``),
+        whose object-list is the group field's (``zone_name``).
+        """
+        obj_lists = schema.get_field_object_list(self._type, python_key)
+        if obj_lists is None:
+            base, _ = self._flat_extensible(self._resolve_key(field_name))
+            if base is not None:
+                obj_lists = schema.get_reference_field_object_list(self._type, base)
+        return obj_lists or []
 
     def getreferingobjs(  # noqa: C901
         self,

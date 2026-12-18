@@ -21,8 +21,11 @@ _SEVERE_RE = re.compile(r"^\s*\*\*\s+Severe\s+\*\*")
 _WARNING_RE = re.compile(r"^\s*\*\*\s+Warning\s+\*\*")
 _INFO_RE = re.compile(r"^\s*\*\*\s+~~~\s+\*\*")
 
-# Markers for simulation status
-_WARMUP_CONVERGED_RE = re.compile(r"Warmup Converged", re.IGNORECASE)
+# Markers for simulation status. EnergyPlus 24.1 writes nothing to the .err file
+# when warmup converges, and a Severe message ("CheckWarmupConvergence: Loads
+# Initialization, Zone=... did not converge after N warmup days.") per zone and
+# environment when it does not; the run still completes.
+_WARMUP_NOT_CONVERGED_RE = re.compile(r"^CheckWarmupConvergence:")
 _SIM_COMPLETE_RE = re.compile(r"EnergyPlus Completed Successfully", re.IGNORECASE)
 
 
@@ -50,9 +53,21 @@ class ErrorReport:
         severe: Severe error messages.
         warnings: Warning messages.
         info: Informational messages.
-        warmup_converged: Whether warmup convergence was reported.
+        warmup_converged: Whether warmup converged, as far as the .err file
+            tells: ``True`` when the run completed successfully and wrote no
+            ``CheckWarmupConvergence:`` message. EnergyPlus reports a warmup
+            that did not converge as a Severe error (``... did not converge
+            after N warmup days.``) and still completes the run; it writes no
+            line when warmup converges (the per-zone result is in the .eio
+            file's ``Warmup Convergence Information``). ``False`` for a run
+            that did not complete or that carries such a message.
         simulation_complete: Whether the simulation completed successfully.
         raw_text: The original unparsed file text.
+        err_file_missing: ``True`` when the run left no ``.err`` file to
+            parse (EnergyPlus crashed or never started), so the empty
+            message lists and zero counts say nothing about the run;
+            [summary][idfkit.simulation.parsers.err.ErrorReport.summary] says
+            so in its first line. ``False`` for a parsed file.
     """
 
     fatal: tuple[ErrorMessage, ...]
@@ -62,6 +77,21 @@ class ErrorReport:
     warmup_converged: bool
     simulation_complete: bool
     raw_text: str
+    err_file_missing: bool = False
+
+    @classmethod
+    def missing(cls) -> ErrorReport:
+        """The report of a run that left no ``.err`` file: empty, with ``err_file_missing`` set."""
+        return cls(
+            fatal=(),
+            severe=(),
+            warnings=(),
+            info=(),
+            warmup_converged=False,
+            simulation_complete=False,
+            raw_text="",
+            err_file_missing=True,
+        )
 
     @property
     def has_fatal(self) -> bool:
@@ -107,6 +137,8 @@ class ErrorReport:
             A multi-line summary string.
         """
         lines: list[str] = []
+        if self.err_file_missing:
+            lines.append("No .err file: EnergyPlus wrote no error report, so the counts below are not from the run")
         lines.append(
             f"Fatal: {len(self.fatal)}, Severe: {len(self.severe)}, "
             f"Warnings: {len(self.warnings)}, Info: {len(self.info)}"
@@ -191,24 +223,6 @@ def _detect_severity(line: str) -> str | None:
     return None
 
 
-def _check_status_flags(line: str, warmup_converged: bool, simulation_complete: bool) -> tuple[bool, bool]:
-    """Update simulation status flags from a line.
-
-    Args:
-        line: A line from the .err file.
-        warmup_converged: Current warmup convergence state.
-        simulation_complete: Current simulation completion state.
-
-    Returns:
-        Updated (warmup_converged, simulation_complete) flags.
-    """
-    if _WARMUP_CONVERGED_RE.search(line):
-        warmup_converged = True
-    if _SIM_COMPLETE_RE.search(line):
-        simulation_complete = True
-    return warmup_converged, simulation_complete
-
-
 def _append_message(
     buckets: dict[str, list[ErrorMessage]],
     severity: str,
@@ -240,7 +254,6 @@ def _parse_err(text: str) -> ErrorReport:
         Parsed ErrorReport.
     """
     buckets: dict[str, list[ErrorMessage]] = {"Fatal": [], "Severe": [], "Warning": [], "Info": []}
-    warmup_converged = False
     simulation_complete = False
 
     current_severity: str | None = None
@@ -248,7 +261,7 @@ def _parse_err(text: str) -> ErrorReport:
     current_details: list[str] = []
 
     for line in text.splitlines():
-        warmup_converged, simulation_complete = _check_status_flags(line, warmup_converged, simulation_complete)
+        simulation_complete = simulation_complete or _SIM_COMPLETE_RE.search(line) is not None
 
         severity = _detect_severity(line)
         if severity is not None:
@@ -268,6 +281,10 @@ def _parse_err(text: str) -> ErrorReport:
     # Flush the last message
     if current_severity is not None and current_message is not None:
         _append_message(buckets, current_severity, current_message, current_details)
+
+    # Matched in every bucket: 24.1 writes it as Severe, and the severity is not part of what it means.
+    not_converged = any(_WARMUP_NOT_CONVERGED_RE.search(m.message) for msgs in buckets.values() for m in msgs)
+    warmup_converged = simulation_complete and not not_converged
 
     return ErrorReport(
         fatal=tuple(buckets["Fatal"]),

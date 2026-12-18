@@ -376,6 +376,7 @@ async def _simulate_local(
                     output_suffix=output_suffix,
                     readvars=readvars,
                     extra_args=extra_args,
+                    output_prefix=output_prefix,
                 )
             if cache is not None and cache_key is not None:
                 cached = cache.get(cache_key)

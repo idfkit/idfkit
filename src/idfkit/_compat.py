@@ -41,6 +41,9 @@ class _IDFObjectsView:
     """Case-insensitive view over document collections (eppy compatibility).
 
     Allows ``doc.idfobjects["ZONE"]`` to work the same as ``doc["Zone"]``.
+    Membership (``"MATERIAL" in doc.idfobjects``) is true for every schema
+    type, as in eppy; iteration, ``keys()``, ``values()`` and ``items()`` cover
+    only the types the document holds.
     """
 
     __slots__ = ("_doc", "_read")
@@ -57,20 +60,32 @@ class _IDFObjectsView:
         return self._read(key, stacklevel=2)
 
     def __contains__(self, key: object) -> bool:
+        """Whether *key* names an object type, in any case, as in eppy.
+
+        eppy's ``idfobjects`` holds every type of the IDD, so a type with no
+        objects is in it too; ``idfobjects[key]`` then reads an empty
+        collection. A type the schema lacks is in the view only when the
+        document holds objects of it.
+        """
         if not isinstance(key, str):
             return False
-        collections = self._doc.collections
+        schema = self._doc.schema
+        if schema is not None and schema.resolve_type_name(key) is not None:
+            return True
         key_upper = key.upper()
-        for obj_type, collection in collections.items():
-            if obj_type.upper() == key_upper:
-                return len(collection) > 0
-        return False
+        return any(obj_type.upper() == key_upper and len(c) > 0 for obj_type, c in self._doc.collections.items())
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._doc.collections)
 
     def keys(self) -> list[str]:
-        """Return object type names."""
+        """Return the names of the object types the document holds, in the schema's spelling.
+
+        Unlike eppy, whose ``idfobjects.keys()`` lists every IDD type in upper
+        case, only types with a collection in the document are listed, so
+        ``"ZONE" in view.keys()`` is ``False`` where ``"ZONE" in view`` is
+        ``True``: test membership on the view itself.
+        """
         return list(self._doc.collections.keys())
 
     def values(self) -> list[IDFCollection[IDFObject]]:
@@ -104,6 +119,8 @@ class EppyDocumentMixin:
 
         @property
         def collections(self) -> dict[str, IDFCollection[IDFObject]]: ...
+        @property
+        def schema(self) -> EpJSONSchema | None: ...
         def __getitem__(self, key: str) -> IDFCollection[IDFObject]: ...
         def add(
             self,
@@ -630,7 +647,9 @@ class EppyDocumentMixin:
         """Run an EnergyPlus simulation (eppy-compatible convenience method).
 
         This is a thin wrapper around [idfkit.simulation.simulate][]
-        provided for users migrating from eppy's ``idf.run()`` pattern.
+        provided for users migrating from eppy's ``idf.run()`` pattern. As
+        eppy's ``run()`` does, it raises when EnergyPlus fails, where
+        ``simulate()`` returns a result with ``success=False``.
 
         !!! tip
             For new code, prefer the standalone function:
@@ -653,12 +672,16 @@ class EppyDocumentMixin:
                 ``timeout``, ``energyplus``).
 
         Returns:
-            [SimulationResult][idfkit.simulation.SimulationResult] with paths to all
-            output files, error reports, and SQL queries.
+            [SimulationResult][idfkit.simulation.SimulationResult] of a
+            successful run, with paths to all output files, error reports,
+            and SQL queries.
 
         Raises:
             EnergyPlusNotFoundError: If no EnergyPlus installation is found.
-            SimulationError: If the simulation fails.
+            SimulationError: If the simulation fails (raised by
+                [raise_for_status][idfkit.simulation.SimulationResult.raise_for_status]);
+                its ``result`` holds the failed run, and its message quotes the
+                fatal and first severe errors.
 
         Examples:
             Run a design-day simulation:
@@ -671,4 +694,4 @@ class EppyDocumentMixin:
         """
         from .simulation import simulate
 
-        return simulate(self, weather, **kwargs)  # type: ignore[arg-type]
+        return simulate(self, weather, **kwargs).raise_for_status()  # type: ignore[arg-type]
