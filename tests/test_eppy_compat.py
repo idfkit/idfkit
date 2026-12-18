@@ -682,14 +682,12 @@ class TestHTMLParser:
 # ---------------------------------------------------------------------------
 
 
-class TestGetReferencedObjectFallback:
-    """Test the fallback path in get_referenced_object (no schema match)."""
+class TestGetReferencedObjectFollowsObjectList:
+    """get_referenced_object follows only the field's object-list, as eppy does."""
 
-    def test_fallback_scan_finds_object(self) -> None:
-        """When schema lookup fails, collection scan should still find the target."""
+    def test_finds_object_through_object_list(self) -> None:
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "TargetZone")
-        # Create a standalone object with a reference-like field
         obj = IDFObject(
             obj_type="People",
             name="P1",
@@ -699,6 +697,32 @@ class TestGetReferencedObjectFallback:
         found = obj.get_referenced_object("zone_or_zonelist_or_space_or_spacelist_name")
         assert found is not None
         assert found.name == "TargetZone"
+
+    @staticmethod
+    def _wall_doc() -> IDFObject:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Material", "Ins", roughness="Rough", thickness=0.1, conductivity=0.04, density=30, specific_heat=1400)
+        doc.add("Schedule:Constant", "Office", hourly_value=1, validate=False)
+        return doc.add(
+            "BuildingSurface:Detailed",
+            "W",
+            surface_type="Wall",
+            construction_name="Ins",
+            zone_name="Office",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+
+    def test_same_name_of_wrong_type_is_not_returned(self) -> None:
+        """A zone_name naming only a schedule does not resolve to that schedule."""
+        assert self._wall_doc().get_referenced_object("zone_name") is None
+
+    def test_construction_name_naming_a_material_is_none(self) -> None:
+        assert self._wall_doc().get_referenced_object("construction_name") is None
+
+    def test_field_without_object_list_is_none(self) -> None:
+        """Name has no object-list, so it references nothing (not the object itself)."""
+        assert self._wall_doc().get_referenced_object("Name") is None
 
 
 class TestGetReferingObjsIddGroups:

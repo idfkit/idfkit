@@ -53,6 +53,11 @@ class ErrorReport:
         warmup_converged: Whether warmup convergence was reported.
         simulation_complete: Whether the simulation completed successfully.
         raw_text: The original unparsed file text.
+        err_file_missing: ``True`` when the run left no ``.err`` file to
+            parse (EnergyPlus crashed or never started), so the empty
+            message lists and zero counts say nothing about the run;
+            [summary][idfkit.simulation.parsers.err.ErrorReport.summary] says
+            so in its first line. ``False`` for a parsed file.
     """
 
     fatal: tuple[ErrorMessage, ...]
@@ -62,6 +67,21 @@ class ErrorReport:
     warmup_converged: bool
     simulation_complete: bool
     raw_text: str
+    err_file_missing: bool = False
+
+    @classmethod
+    def missing(cls) -> ErrorReport:
+        """The report of a run that left no ``.err`` file: empty, with ``err_file_missing`` set."""
+        return cls(
+            fatal=(),
+            severe=(),
+            warnings=(),
+            info=(),
+            warmup_converged=False,
+            simulation_complete=False,
+            raw_text="",
+            err_file_missing=True,
+        )
 
     @property
     def has_fatal(self) -> bool:
@@ -107,6 +127,8 @@ class ErrorReport:
             A multi-line summary string.
         """
         lines: list[str] = []
+        if self.err_file_missing:
+            lines.append("No .err file: EnergyPlus wrote no error report, so the counts below are not from the run")
         lines.append(
             f"Fatal: {len(self.fatal)}, Severe: {len(self.severe)}, "
             f"Warnings: {len(self.warnings)}, Info: {len(self.info)}"

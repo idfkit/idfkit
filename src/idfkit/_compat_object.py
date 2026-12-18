@@ -377,13 +377,17 @@ class EppyObjectMixin:
         """Follow a reference field to the referenced object (eppy compatibility).
 
         Given a field that contains an object name (e.g. ``zone_name``),
-        resolve and return the referenced object.
+        resolve and return the referenced object. As in eppy, only the object
+        types the field's schema ``object_list`` names are searched: a field
+        with no ``object_list`` (``Name``, a numeric field) references nothing,
+        and an object of another type that shares the name is not returned.
 
         Args:
             field_name: The reference field to follow.
 
         Returns:
-            The referenced IDFObject, or ``None`` if not found.
+            The referenced IDFObject, or ``None`` if the field is empty, has no
+            ``object_list``, or names no object of a type it may reference.
 
         Examples:
             Follow a surface -> construction reference:
@@ -413,24 +417,22 @@ class EppyObjectMixin:
         if not ref_name or not isinstance(ref_name, str):
             return None
 
-        # Try schema-based resolution
         schema = doc.schema
-        if schema is not None:
-            object_lists = schema.get_field_object_list(self._type, python_key)
-            if object_lists:
-                for obj_list in object_lists:
-                    types = schema.get_types_providing_reference(obj_list)
-                    for otype in types:
-                        result = doc.getobject(otype, ref_name)
-                        if result is not None:
-                            return result
+        if schema is None:
+            # No schema to say what the field may reference: match the name in any collection.
+            for collection in doc.collections.values():
+                result = collection.get(ref_name)
+                if result is not None:
+                    return result
+            return None
 
-        # Fallback: scan all collections
-        for collection in doc.collections.values():
-            result = collection.get(ref_name)
-            if result is not None:
-                return result
-
+        # Follow only the field's object-list, as eppy does: an object of another
+        # type that happens to share the name is not the referenced object.
+        for obj_list in schema.get_field_object_list(self._type, python_key) or ():
+            for otype in schema.get_types_providing_reference(obj_list):
+                result = doc.getobject(otype, ref_name)
+                if result is not None:
+                    return result
         return None
 
     def getreferingobjs(  # noqa: C901
