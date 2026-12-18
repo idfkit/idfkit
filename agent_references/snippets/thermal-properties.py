@@ -130,7 +130,7 @@ r_low_e = gas_gap_resistance("Argon", 0.012, emissivity_1=0.04, emissivity_2=0.8
 # --8<-- [start:gas-mixture]
 from idfkit.thermal.gas import GasMixture, GasProperties, gas_gap_resistance, get_gas_properties
 
-mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})  # sum to 1 within 0.01, used as given
+mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})  # used as given, not normalised
 r_mix = gas_gap_resistance(mix, thickness=0.0127)
 
 argon = get_gas_properties("Argon")  # a GasProperties; build your own for a custom gas

@@ -139,7 +139,7 @@ r_low_e = gas_gap_resistance("Argon", 0.012, emissivity_1=0.04, emissivity_2=0.8
 ```python
 from idfkit.thermal.gas import GasMixture, GasProperties, gas_gap_resistance, get_gas_properties
 
-mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})  # sum to 1 within 0.01, used as given
+mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})  # used as given, not normalised
 r_mix = gas_gap_resistance(mix, thickness=0.0127)
 
 argon = get_gas_properties("Argon")  # a GasProperties; build your own for a custom gas
@@ -160,7 +160,7 @@ r_custom = gas_gap_resistance(custom, thickness=0.0127)
 
 `typical_gap_r_value` interpolates `TYPICAL_GAP_R_VALUES`, which is `gas_gap_resistance` for clear glass at 6, 9, 12 and 15 mm, and computes `gas_gap_resistance` outside that range, so it has no step at the edges.
 
-A `GasMixture`'s fractions must sum to 1 within 0.01 and are used as given, not normalised, as EnergyPlus uses them. A `Custom` `WindowMaterial:Gas` whose coefficients give a non-positive conductivity, viscosity, specific heat or molecular weight raises `ValueError` naming it.
+A `GasMixture`'s fractions are used as given, not normalised and whatever they sum to, as EnergyPlus uses them; each must be finite and not negative, and one positive. A `Custom` `WindowMaterial:Gas` whose coefficients give a non-positive conductivity, viscosity, specific heat or molecular weight raises `ValueError` naming it.
 
 ## Worked example: comparing wall assemblies
 
