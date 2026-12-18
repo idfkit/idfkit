@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import math
+from pathlib import Path
+
 import pytest
 
-from idfkit import IDFDocument, new_document
+from idfkit import IDFDocument, load_idf, new_document
 from idfkit.exceptions import DanglingReferenceError
 from idfkit.objects import IDFObject
 from idfkit.thermal import (
@@ -61,17 +65,9 @@ class TestGasProperties:
         k_high = props.conductivity(323.15)  # 50°C
         assert k_high > k_low
 
-    def test_typical_gap_r_value_air(self) -> None:
-        r = typical_gap_r_value("Air", 12)
-        assert r == pytest.approx(0.14, rel=0.1)
-
-    def test_typical_gap_r_value_argon(self) -> None:
-        r = typical_gap_r_value("Argon", 12)
-        assert r == pytest.approx(0.15, rel=0.1)
-
-    def test_typical_gap_r_value_krypton(self) -> None:
-        r = typical_gap_r_value("Krypton", 12)
-        assert r == pytest.approx(0.17, rel=0.1)
+    @pytest.mark.parametrize("gas", ["Air", "Argon", "Krypton"])
+    def test_typical_gap_r_value_at_a_table_entry(self, gas: str) -> None:
+        assert typical_gap_r_value(gas, 12) == pytest.approx(gas_gap_resistance(gas, 0.012))
 
     def test_typical_gap_r_value_interpolates(self) -> None:
         r_6 = typical_gap_r_value("Argon", 6)
@@ -824,20 +820,19 @@ class TestUnsupportedInputsAreLoud:
             assert props.visible_transmittance is None
             assert props.u_value > 0
 
-    def test_cfactor_underground_wall_u_value_from_c_factor(self) -> None:
+    def test_cfactor_underground_wall_adds_the_soil_energyplus_adds(self) -> None:
         doc = new_document(version=(24, 1, 0))
         wall = doc.add("Construction:CfactorUndergroundWall", "CW", c_factor=0.5, height=2.0)
-        assert calculate_r_value(wall, include_films=False) == pytest.approx(2.0)
-        assert calculate_r_value(wall) == pytest.approx(2.0 + FILM_RESISTANCE["interior"])
-        assert calculate_u_value(wall) == pytest.approx(1.0 / (2.0 + FILM_RESISTANCE["interior"]))
+        r_no_films = 2.0 + 0.0607 + 0.3479 * 2.0
+        assert calculate_r_value(wall, include_films=False) == pytest.approx(r_no_films)
+        assert calculate_u_value(wall) == pytest.approx(1.0 / (r_no_films + FILM_RESISTANCE["interior"]))
 
     def test_ffactor_ground_floor_u_value_from_f_factor(self) -> None:
         doc = new_document(version=(24, 1, 0))
         floor = doc.add("Construction:FfactorGroundFloor", "FF", f_factor=0.8, area=100.0, perimeterexposed=40.0)
-        r_eff = 100.0 / (40.0 * 0.8)
-        assert calculate_r_value(floor) == pytest.approx(r_eff)
-        assert calculate_u_value(floor) == pytest.approx(1.0 / r_eff)
-        assert calculate_r_value(floor, include_films=False) == pytest.approx(r_eff - FILM_RESISTANCE["interior_floor"])
+        r_no_films = 100.0 / (40.0 * 0.8) - 0.165
+        assert calculate_r_value(floor, include_films=False) == pytest.approx(r_no_films)
+        assert calculate_u_value(floor) == pytest.approx(1.0 / (r_no_films + FILM_RESISTANCE["interior_floor"]))
 
     def test_construction_type_without_layers_warns(self) -> None:
         doc = new_document(version=(24, 1, 0))
@@ -859,3 +854,181 @@ class TestUnsupportedInputsAreLoud:
         doc.add("Material", "Ins", roughness="Rough", thickness=0.1, conductivity=0.04, density=30, specific_heat=1000)
         roof = doc.add("Construction", "GreenRoof", outside_layer="Soil", layer_2="Ins")
         assert calculate_r_value(roof, include_films=False) == pytest.approx(0.3 / 0.35 + 2.5)
+
+
+# Reference values from EnergyPlus 24.1.0 runs; see tests/fixtures/thermal/README.md
+_EPLUS = Path(__file__).parent / "fixtures" / "thermal"
+
+
+def _eplus_rows(name: str) -> list[dict[str, str]]:
+    with (_EPLUS / name).open(newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _eplus_constructions() -> IDFDocument:
+    return load_idf(_EPLUS / "constructions.idf")
+
+
+_OPAQUE = _eplus_rows("envelope_summary_opaque.csv")
+_RATED = [row for row in _OPAQUE if row["construction"].startswith(("C_", "F_"))]
+# The film resistance EnergyPlus adds, per tilt and boundary, from a 0.01 m²·K/W no-mass layer
+_EPLUS_FILMS = {
+    (row["tilt"], row["boundary"]): 1 / float(row["u_with_film"]) - 0.01
+    for row in _OPAQUE
+    if row["construction"] == "O_THIN"
+}
+
+
+class TestMatchesEnergyPlus:
+    """idfkit.thermal against the values EnergyPlus 24.1.0 reports in its Envelope Summary."""
+
+    @pytest.mark.parametrize("row", _RATED, ids=[row["construction"] for row in _RATED])
+    def test_rated_construction_u_factor(self, row: dict[str, str]) -> None:
+        """C-factor walls (soil included, by height) and F-factor floors, with and without the interior film."""
+        doc = _eplus_constructions()
+        kind = (
+            "Construction:CfactorUndergroundWall"
+            if row["construction"].startswith("C_")
+            else "Construction:FfactorGroundFloor"
+        )
+        construction = doc[kind][row["construction"]]
+        u_no_film = 1 / calculate_r_value(construction, include_films=False)
+        # EnergyPlus prints 3 decimals; its interior wall film is 0.1197, idfkit's 0.120
+        assert u_no_film == pytest.approx(float(row["u_no_film"]), abs=6e-4)
+        assert calculate_u_value(construction) == pytest.approx(float(row["u_with_film"]), rel=1e-3, abs=6e-4)
+
+    def test_ffactor_floor_energyplus_rejects_raises(self) -> None:
+        """EnergyPlus stops on an F-factor floor whose effective R leaves no room for its films and slab."""
+        assert "has calculated R value <= 0.0" in (_EPLUS / "ffactor_nonpositive_r.err").read_text()
+        doc = new_document(version=(24, 1, 0))
+        floor = doc.add(
+            "Construction:FfactorGroundFloor", "F_20_A10_P40", f_factor=2.0, area=10.0, perimeterexposed=40.0
+        )
+        with pytest.raises(ValueError, match="F_20_A10_P40"):
+            calculate_r_value(floor)
+
+    def test_film_resistances(self) -> None:
+        """FILM_RESISTANCE matches the films EnergyPlus adds for a wall, a roof and a floor."""
+        assert FILM_RESISTANCE["interior"] == pytest.approx(_EPLUS_FILMS["90.00", "Ground"], abs=1e-3)
+        assert FILM_RESISTANCE["interior_floor"] == pytest.approx(_EPLUS_FILMS["180.00", "Ground"], abs=1e-3)
+        exterior = _EPLUS_FILMS["90.00", "Outdoors"] - _EPLUS_FILMS["90.00", "Ground"]
+        assert FILM_RESISTANCE["exterior"] == pytest.approx(exterior, abs=1e-3)
+        assert FILM_RESISTANCE["interior_ceiling"] == pytest.approx(
+            _EPLUS_FILMS["0.00", "Outdoors"] - exterior, abs=1e-3
+        )
+
+    @pytest.mark.parametrize("name", ["O_MASS", "O_NOMASS", "O_AIRGAP", "O_THIN"])
+    def test_layered_wall_u_factor(self, name: str) -> None:
+        """The vertical-wall films idfkit adds to every opaque construction are EnergyPlus's wall films."""
+        row = next(
+            r for r in _OPAQUE if r["construction"] == name and r["tilt"] == "90.00" and r["boundary"] == "Outdoors"
+        )
+        construction = _eplus_constructions()["Construction"][name]
+        assert calculate_u_value(construction) == pytest.approx(float(row["u_with_film"]), rel=3e-3)
+        assert 1 / calculate_r_value(construction, include_films=False) == pytest.approx(
+            float(row["u_no_film"]), rel=1e-3
+        )
+
+    @pytest.mark.parametrize(
+        "row", _eplus_rows("envelope_summary_fenestration.csv"), ids=lambda row: row["construction"]
+    )
+    def test_glazing_against_energyplus(self, row: dict[str, str]) -> None:
+        """The simplified glazing model's documented accuracy against EnergyPlus's glass U-factor, SHGC and VT."""
+        construction = _eplus_constructions()["Construction"][row["construction"]]
+        props = get_thermal_properties(construction)
+        assert props.u_value == pytest.approx(float(row["glass_u"]), rel=0.13)
+        if props.shgc is not None:  # None for the spectral-data pane
+            assert props.shgc == pytest.approx(float(row["glass_shgc"]), abs=0.1)
+            assert props.visible_transmittance == pytest.approx(float(row["glass_vt"]), rel=0.02)
+
+    def test_gas_mixture_fractions_are_used_as_given(self) -> None:
+        """EnergyPlus does not normalise mixture fractions; neither does idfkit (within its 0.01 tolerance)."""
+        rows = {
+            (r["argon_fraction"], r["air_fraction"]): float(r["glass_u"])
+            for r in _eplus_rows("gas_mixture_fractions.csv")
+        }
+
+        def u(argon: float, air: float) -> float:
+            mix = GasMixture.from_fractions({"Argon": argon, "Air": air})
+            return 1 / (_nfrc_films() + 2 * 0.006 / 0.9 + gas_gap_resistance(mix, 0.013))
+
+        eplus_shift = rows["0.909", "0.1"] - rows["0.9", "0.1"]
+        assert u(0.909, 0.1) - u(0.9, 0.1) == pytest.approx(eplus_shift, abs=1e-3)
+        assert GasMixture.from_fractions({"Argon": 0.909, "Air": 0.1}).molecular_weight == pytest.approx(
+            0.909 * 39.948 + 0.1 * 28.97
+        )
+
+
+def _nfrc_films() -> float:
+    return 1 / NFRC_FILM_COEFFICIENTS["exterior"] + 1 / NFRC_FILM_COEFFICIENTS["interior"]
+
+
+class TestReviewFindings:
+    def test_typical_gap_r_value_is_continuous_at_the_table_edges(self) -> None:
+        for gas in ("Air", "Argon", "Krypton", "Xenon"):
+            assert typical_gap_r_value(gas, 5.999) == pytest.approx(typical_gap_r_value(gas, 6.0), abs=1e-3)
+            assert typical_gap_r_value(gas, 15.001) == pytest.approx(typical_gap_r_value(gas, 15.0), abs=1e-3)
+
+    def test_typical_gap_table_is_gas_gap_resistance_for_clear_glass(self) -> None:
+        for gas, table in TYPICAL_GAP_R_VALUES.items():
+            for thickness_mm, r_value in table.items():
+                assert r_value == pytest.approx(gas_gap_resistance(gas, thickness_mm / 1000))
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("conductivity_coefficient_a", None),
+            ("viscosity_coefficient_a", None),
+            ("specific_heat_coefficient_a", None),
+            ("molecular_weight", None),
+            ("conductivity_coefficient_a", -1.0),
+        ],
+    )
+    def test_custom_gas_without_usable_coefficients_raises(self, field: str, value: float | None) -> None:
+        doc = new_document(version=(24, 1, 0))
+        _glazing(doc, "Clear")
+        argon = get_gas_properties("Argon")
+        fields: dict[str, object] = {
+            "gas_type": "Custom",
+            "thickness": 0.012,
+            "conductivity_coefficient_a": argon.conductivity_a,
+            "conductivity_coefficient_b": argon.conductivity_b,
+            "viscosity_coefficient_a": argon.viscosity_a,
+            "viscosity_coefficient_b": argon.viscosity_b,
+            "specific_heat_coefficient_a": argon.specific_heat_a,
+            "molecular_weight": argon.molecular_weight,
+        }
+        if value is None:
+            fields.pop(field)
+            if field == "conductivity_coefficient_a":
+                fields.pop("conductivity_coefficient_b")
+            if field == "viscosity_coefficient_a":
+                fields.pop("viscosity_coefficient_b")
+        else:
+            fields.update({field: value, "conductivity_coefficient_b": 0.0})
+        doc.add("WindowMaterial:Gas", "BadGas", fields)
+        c = doc.add("Construction", "C", outside_layer="Clear", layer_2="BadGas", layer_3="Clear")
+        with pytest.raises(ValueError, match="BadGas"):
+            calculate_u_value(c)
+
+    def test_gas_mixture_rejects_non_finite_fractions(self) -> None:
+        with pytest.raises(ValueError, match="finite"):
+            GasMixture.from_fractions({"Argon": math.nan, "Air": 1.0})
+        with pytest.raises(ValueError, match="finite"):
+            GasMixture.from_fractions({"Argon": math.inf, "Air": 0.1})
+
+    def test_zero_emissivity_is_not_replaced_by_clear_glass(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        _glazing(doc, "Clear")
+        doc.add(
+            "WindowMaterial:Glazing",
+            "Zero",
+            optical_data_type="SpectralAverage",
+            thickness=0.006,
+            back_side_infrared_hemispherical_emissivity=0.0,
+            validate=False,
+        )
+        doc.add("WindowMaterial:Gas", "Air13", gas_type="Air", thickness=0.013)
+        c = doc.add("Construction", "C", outside_layer="Zero", layer_2="Air13", layer_3="Clear")
+        with pytest.raises(ValueError, match="Emissivities"):
+            calculate_u_value(c)
