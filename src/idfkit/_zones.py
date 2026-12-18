@@ -7,6 +7,7 @@ return ``0.0`` or an empty figure. Resolving the zone first turns that into the 
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,3 +36,42 @@ def resolve_zone_name(doc: AnyIDFDocument, zone: str | IDFObject) -> str:
         msg = f"Expected a zone name or a Zone object, got a {zone.obj_type} object ({zone.name!r})"
         raise TypeError(msg)
     return doc["Zone"][zone.name].name
+
+
+def placed_zones(doc: AnyIDFDocument) -> list[str]:
+    """Names of the zones whose origin or relative north moves their surfaces, in a Relative model.
+
+    In a ``Relative`` model (the EnergyPlus default) a zone's vertices are stated in its own frame,
+    which its ``X/Y/Z Origin`` and ``Direction of Relative North`` place in the building. A
+    transform that edits vertices only does not move those frames. Empty in a ``World`` model.
+    """
+    rules = doc["GlobalGeometryRules"].first() if "GlobalGeometryRules" in doc else None
+    system = str((rules.data.get("coordinate_system") if rules else None) or "Relative")
+    if system.strip().casefold() != "relative" or "Zone" not in doc:
+        return []
+    placed: list[str] = []
+    for zone in doc["Zone"]:
+        for field in ("x_origin", "y_origin", "z_origin", "direction_of_relative_north"):
+            try:
+                value = float(zone.data.get(field) or 0.0)
+            except (TypeError, ValueError):
+                value = 0.0
+            if value:
+                placed.append(zone.name)
+                break
+    return placed
+
+
+def warn_if_zones_placed(doc: AnyIDFDocument, caller: str, *, stacklevel: int = 3) -> None:
+    """Warn that *caller* works on raw vertices while some zones are placed by an origin or rotation."""
+    placed = placed_zones(doc)
+    if not placed:
+        return
+    shown = ", ".join(repr(name) for name in placed[:5]) + (", ..." if len(placed) > 5 else "")
+    warnings.warn(
+        f"{caller} works on vertices as stated, but this Relative model places {len(placed)} zone(s) "
+        f"({shown}) by a zone origin or relative north, which it does not transform; call "
+        "translate_to_world(doc) first to work in world coordinates",
+        UserWarning,
+        stacklevel=stacklevel,
+    )

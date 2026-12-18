@@ -51,7 +51,7 @@ Internally these read the vertex list off the surface object and build a `Polygo
 --8<-- "agent_references/snippets/geometry-and-surfaces.py:zone-calculations"
 ```
 
-Zone volume is computed from the bounding surfaces — it works for any prismatic and most non-prismatic geometries.
+Zone volume is computed from the bounding surfaces (`BuildingSurface:Detailed`, `Wall:Detailed`, `Floor:Detailed`, `RoofCeiling:Detailed`) — it works for any closed shell. When the zone's surfaces do not close (no roof, an omitted interzone wall) it warns and returns floor area × height, EnergyPlus's own fallback. Simplified surfaces (`Wall:Exterior`, `Floor:Adiabatic`, …) have no vertices and are skipped with a warning.
 
 Each helper takes the zone's name (any case) or the `Zone` object. A name no `Zone` has raises `ObjectNotFoundError` (a `KeyError`) with the closest zone names, as `doc["Zone"][name]` does, rather than returning `0.0`.
 
@@ -61,7 +61,7 @@ Each helper takes the zone's name (any case) or the `Zone` object. A name no `Zo
 --8<-- "agent_references/snippets/geometry-and-surfaces.py:transforms"
 ```
 
-These walk every `BuildingSurface:Detailed`, `Shading:*`, and `FenestrationSurface:Detailed` and transform vertices in place. Zone origins update too.
+These walk every `BuildingSurface:Detailed`, `Shading:*`, and `FenestrationSurface:Detailed` and transform vertices in place. Zone origins, zone relative north and `Building.north_axis` are **not** updated. In a `Relative` model whose zones have a non-zero origin or relative north, `rotate_building`, `scale_building` and `bounding_box` therefore warn (`UserWarning`): call `translate_to_world(doc)` first to work in world coordinates.
 
 ## Window-to-wall ratio (WWR)
 
@@ -71,7 +71,7 @@ These walk every `BuildingSurface:Detailed`, `Shading:*`, and `FenestrationSurfa
 --8<-- "agent_references/snippets/geometry-and-surfaces.py:wwr"
 ```
 
-`wwr` is a single float in the open interval `(0, 1)`. The existing windows on matched walls are removed; new `FenestrationSurface:Detailed` objects are inserted with the target ratio, centred on each wall.
+`wwr` is a single float in the open interval `(0, 1)`. Only `Outdoors` walls are touched. On each, the existing windows (detailed and simplified `Window`) are removed and one new `FenestrationSurface:Detailed` of area `wwr × wall area` is inserted inside the wall: a convex triangle or quadrilateral wall gets a scaled copy of itself, any other shape (a gable) an upright rectangle; a wall where no such rectangle fits is skipped with a `UserWarning`. Doors are kept (a warning flags one the new window overlaps). `orientation=` selects by true orientation: it applies `Building.north_axis`, zone relative north (in `Relative` models) and a `Clockwise` vertex entry direction. `calculate_surface_azimuth` does not; it reads the model frame. For world-frame azimuths use `get_scene(doc)`.
 
 ## Surface matching
 

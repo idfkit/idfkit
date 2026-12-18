@@ -15,7 +15,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
 
 from ._surface_types import VERTEX_SURFACE_TYPES as _VERTEX_SURFACE_TYPES
-from ._zones import resolve_zone_name
+from ._zones import resolve_zone_name, warn_if_zones_placed
 
 __all__ = [
     "Polygon2D",
@@ -1156,7 +1156,11 @@ def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | No
     """Rotate all building surfaces around the Z axis.
 
     Only vertex coordinates are modified; ``Building.north_axis`` and
-    ``Zone`` rotation fields are **not** updated.
+    ``Zone`` origin and rotation fields are **not** updated.  In a
+    ``Relative`` model whose zones have a non-zero origin or relative north,
+    each zone then turns in its own frame rather than with the building, so a
+    ``UserWarning`` is raised: call
+    [translate_to_world][idfkit.geometry.translate_to_world] first.
 
     Args:
         doc: The document to modify in-place.
@@ -1165,6 +1169,7 @@ def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | No
         anchor: Point to rotate around.  If ``None``, the origin ``(0, 0, 0)``
             is used.
     """
+    warn_if_zones_placed(doc, "rotate_building")
     if anchor is None:
         anchor = Vector3D.origin()
 

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ._surface_types import VERTEX_SURFACE_TYPES, is_fenestration_door
+from ._zones import warn_if_zones_placed
 from .geometry import (
     Polygon3D,
     Vector3D,
@@ -319,10 +320,17 @@ def bounding_box(doc: AnyIDFDocument) -> tuple[tuple[float, float], tuple[float,
         are either coplanar with (windows) or outside (shading) the
         thermal envelope.
 
+    The vertices are read as stated: in a ``Relative`` model whose zones
+    have a non-zero origin or relative north they are not where the zones
+    are, so a ``UserWarning`` is raised; call
+    [translate_to_world][idfkit.geometry.translate_to_world] first, or use
+    [get_scene][idfkit.scene.get_scene] bounds.
+
     Returns:
         ``((min_x, min_y), (max_x, max_y))`` or ``None`` if no
         surfaces with valid coordinates exist.
     """
+    warn_if_zones_placed(doc, "bounding_box")
     min_x = float("inf")
     min_y = float("inf")
     max_x = float("-inf")
@@ -359,7 +367,13 @@ def scale_building(
             (e.g. ``(2.0, 1.0, 1.0)`` doubles X only).
         anchor: Point to scale around.  If ``None``, the origin
             ``(0, 0, 0)`` is used.
+
+    Only vertices change.  In a ``Relative`` model whose zones have a
+    non-zero origin or relative north, the zone origins are not scaled, so a
+    ``UserWarning`` is raised: call
+    [translate_to_world][idfkit.geometry.translate_to_world] first.
     """
+    warn_if_zones_placed(doc, "scale_building")
     if isinstance(factor, tuple):
         fx, fy, fz = factor
     else:

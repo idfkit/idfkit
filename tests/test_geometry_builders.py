@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from idfkit import new_document
+from idfkit import IDFDocument, new_document
 from idfkit.geometry import Polygon3D, Vector3D, get_surface_coords, set_surface_coords, set_wwr
 from idfkit.geometry_builders import (
     add_shading_block,
@@ -826,3 +826,46 @@ class TestCounterClockwiseFootprint:
         top = polys[-1]
         assert top is not None
         assert abs(top.tilt) < 1e-6
+
+
+class TestTransformsWarnOnZoneOrigins:
+    """In a Relative model, zone origins place each zone; the building transforms move vertices only."""
+
+    @staticmethod
+    def _two_zone_relative_doc() -> IDFDocument:
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
+        create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
+        create_block(doc, "B", footprint_rectangle(10, 10), 3.0)
+        doc.getobject("Zone", "B").x_origin = 10.0
+        return doc
+
+    def test_rotate_building_warns(self) -> None:
+        from idfkit.geometry import rotate_building
+
+        doc = self._two_zone_relative_doc()
+        with pytest.warns(UserWarning, match="translate_to_world"):
+            rotate_building(doc, 90)
+
+    def test_scale_building_warns(self) -> None:
+        doc = self._two_zone_relative_doc()
+        with pytest.warns(UserWarning, match="translate_to_world"):
+            scale_building(doc, 2.0)
+
+    def test_bounding_box_warns(self) -> None:
+        doc = self._two_zone_relative_doc()
+        with pytest.warns(UserWarning, match="translate_to_world"):
+            bounding_box(doc)
+
+    def test_world_model_does_not_warn(self) -> None:
+        import warnings
+
+        from idfkit.geometry import rotate_building
+
+        doc = new_document(version=(24, 1, 0))
+        create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            rotate_building(doc, 90)
+            scale_building(doc, 2.0)
+            bounding_box(doc)
