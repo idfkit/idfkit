@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fragment with no partner subsurface (PR-TBD).
 - `view_floor_plan(z_cut=...)` drew a section of only the zones that height cuts, instead of every
   storey's floor (PR-TBD).
+- **Breaking:** `DesignDayManager.apply_to_model()` and `apply_ashrae_sizing()` raise
+  `MissingDesignDaysError` (a `NoDesignDaysError`) when the DDY lacks a requested design day, and
+  `ValueError` for an unknown percentile, before changing the model; they used to remove the model's
+  design days and add only those found (PR-TBD).
 
 ### Fixed
 
@@ -52,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (PR-TBD).
 - `view_model`, `view_exploded`, `view_normals` and `view_floor_plan` warned, naming them, about
   objects they could not draw instead of omitting them silently (PR-TBD).
+- Thermal calculations ignored low-e coatings, gas mixtures, custom gases, green-roof soil and C-/F-factor
+  constructions and gave SHGC 1.0 for spectral glazing; they computed these (so glazing U-values shifted),
+  returned `None` for spectral glazing and warned when they skipped a layer (PR-TBD).
+- `gas_gap_resistance()` accepted a `GasProperties` or the new `GasMixture`, and `typical_gap_r_value()`
+  computed gaps outside its 6–15 mm table instead of clamping them (PR-TBD).
+- `StationIndex.nearest(max_distance_km=...)` missed stations across the ±180° meridian and some near
+  the poles (PR-TBD).
 
 ## [1.4.0] - 2026-12-17
 

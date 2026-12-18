@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from .gas import (
     TYPICAL_GAP_R_VALUES,
+    Gas,
+    GasMixture,
     GasProperties,
     GasType,
     gas_gap_resistance,
@@ -45,6 +47,8 @@ __all__ = [
     "NFRC_FILM_COEFFICIENTS",
     "TYPICAL_GAP_R_VALUES",
     "ConstructionThermalProperties",
+    "Gas",
+    "GasMixture",
     "GasProperties",
     "GasType",
     "LayerThermalProperties",

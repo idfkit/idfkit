@@ -6,10 +6,12 @@ import re
 import stat
 import sys
 from pathlib import Path
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from idfkit.document import IDFDocument
 from idfkit.weather.designday import (
     DesignDayManager,
     DesignDayType,
@@ -678,3 +680,79 @@ class TestSanitizeDdyFileEditsInPlace:
             sanitize_ddy_file(path)
 
         assert not any("Sanitized" in r.message for r in caplog.records)
+
+
+class TestApplyToModelSelectionErrors:
+    """A selection the DDY cannot satisfy raises and leaves the model untouched."""
+
+    @staticmethod
+    def _model_with_existing_days() -> tuple[IDFDocument[Literal[True]], list[str]]:
+        from idfkit import new_document
+
+        model = new_document()
+        DesignDayManager(_FIXTURES / "sample.ddy").apply_to_model(model, heating="both", cooling="all")
+        return model, [d.name for d in model["SizingPeriod:DesignDay"]]
+
+    @pytest.mark.parametrize(
+        ("kwargs", "param"),
+        [({"cooling": "5%"}, "cooling"), ({"heating": "98%"}, "heating"), ({"cooling": "1"}, "cooling")],
+    )
+    def test_unrecognised_percentile_raises_value_error(self, kwargs: dict[str, str], param: str) -> None:
+        model, before = self._model_with_existing_days()
+        ddm = DesignDayManager(_FIXTURES / "sample.ddy")
+        with pytest.raises(ValueError, match=param):
+            ddm.apply_to_model(model, **kwargs)  # pyright: ignore[reportArgumentType]
+        assert [d.name for d in model["SizingPeriod:DesignDay"]] == before
+
+    def test_missing_requested_percentile_raises_and_keeps_existing_days(self) -> None:
+        from idfkit.exceptions import MissingDesignDaysError, NoDesignDaysError
+
+        model, before = self._model_with_existing_days()
+        ddm = DesignDayManager(_FIXTURES / "sample.ddy")
+        with pytest.raises(MissingDesignDaysError) as exc_info:
+            ddm.apply_to_model(model, heating="99.6%", cooling="2%", include_wet_bulb=True)
+        err = exc_info.value
+        assert isinstance(err, NoDesignDaysError)
+        assert DesignDayType.COOLING_DB_2 in err.missing
+        assert DesignDayType.COOLING_WB_2 in err.missing
+        assert DesignDayType.HEATING_99_6 not in err.missing
+        assert "cooling_db_2" in str(err)
+        assert [d.name for d in model["SizingPeriod:DesignDay"]] == before
+
+    def test_missing_optional_category_raises(self) -> None:
+        """include_* asks for a category; none of it in the DDY is an error, not a silent skip."""
+        from idfkit import new_document
+        from idfkit.exceptions import MissingDesignDaysError
+
+        model = new_document()
+        ddm = DesignDayManager(_FIXTURES / "sample.ddy")
+        with pytest.raises(MissingDesignDaysError):
+            ddm.apply_to_model(model, cooling="0.4%", include_enthalpy=True)
+        assert "SizingPeriod:DesignDay" not in model or len(model["SizingPeriod:DesignDay"]) == 0
+
+    def test_all_adds_the_percentiles_present(self) -> None:
+        """``cooling="all"`` takes every cooling percentile the DDY has (sample lacks 2%)."""
+        from idfkit import new_document
+
+        model = new_document()
+        names = DesignDayManager(_FIXTURES / "sample.ddy").apply_to_model(model, cooling="all")
+        assert len(names) == 3  # heating 99.6% + cooling .4% + 1%
+
+    def test_apply_ashrae_sizing_90_1_raises_when_wet_bulb_day_missing(self, tmp_path: Path) -> None:
+        from idfkit import new_document
+        from idfkit.exceptions import MissingDesignDaysError
+
+        text = (_FIXTURES / "sample.ddy").read_text()
+        blocks = re.split(r"(?=\n\s*SizingPeriod:DesignDay,)", text)
+        ddy = tmp_path / "no_wb.ddy"
+        ddy.write_text("".join(b for b in blocks if "Condns WB=>MDB" not in b))
+        mock_downloader = MagicMock()
+        mock_downloader.get_ddy.return_value = ddy
+        model = new_document()
+        with (
+            patch("idfkit.weather.download.WeatherDownloader", return_value=mock_downloader),
+            pytest.raises(MissingDesignDaysError) as exc_info,
+        ):
+            apply_ashrae_sizing(model, _make_station(), standard="90.1")
+        assert exc_info.value.missing == [DesignDayType.COOLING_WB_1]
+        assert "SizingPeriod:DesignDay" not in model or len(model["SizingPeriod:DesignDay"]) == 0
