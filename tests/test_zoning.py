@@ -748,6 +748,53 @@ class TestCorePerimeterSplit:
         assert len(record) == 1
         assert zones == [ZoneFootprint("Whole", fp)]
 
+    @pytest.mark.parametrize("direction", ["Counterclockwise", "Clockwise"])
+    @pytest.mark.parametrize("corner", ["UpperLeftCorner", "LowerLeftCorner", "LowerRightCorner", "UpperRightCorner"])
+    def test_surfaces_follow_global_geometry_rules(self, corner: str, direction: str) -> None:
+        """Under every GlobalGeometryRules convention, every surface faces out and walls start at the right corner."""
+        doc = new_document()
+        rules = doc["GlobalGeometryRules"].first()
+        assert rules is not None
+        rules.starting_vertex_position = corner
+        rules.vertex_entry_direction = direction
+        fp = _SPLITTABLE_FOOTPRINTS["H"]
+        create_block(doc, "B", fp, 3, 2, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=3)
+        # EnergyPlus reads clockwise-entered vertices in reverse, so the outward normal flips with them.
+        sign = -1.0 if direction == "Clockwise" else 1.0
+
+        def outward(surface: IDFObject) -> tuple[float, float, float]:
+            poly = get_surface_coords(surface)
+            assert poly is not None
+            n = poly.normal
+            return (sign * n.x, sign * n.y, sign * n.z)
+
+        surfaces = list(doc["BuildingSurface:Detailed"])
+        assert len(surfaces) == 2 * (len(fp) + 1) * 2 + 2 * 4 * len(fp) + 2 * len(fp)  # floors+ceilings, walls
+        for s in surfaces:
+            nx, ny, nz = outward(s)
+            if s.surface_type == "Floor":
+                assert nz == pytest.approx(-1.0)
+            elif s.surface_type in ("Ceiling", "Roof"):
+                assert nz == pytest.approx(1.0)
+            else:
+                poly = get_surface_coords(s)
+                assert poly is not None
+                assert nz == pytest.approx(0.0, abs=1e-9)
+                if s.outside_boundary_condition == "Outdoors":
+                    cx = sum(v.x for v in poly.vertices) / poly.num_vertices
+                    cy = sum(v.y for v in poly.vertices) / poly.num_vertices
+                    assert not _point_in_polygon_2d((cx + 0.01 * nx, cy + 0.01 * ny), fp), s.name
+                # Seen from outside (looking along -n with z up), "right" is (-ny, nx).
+                along = [v.x * -ny + v.y * nx for v in poly.vertices]
+                heights = [v.z for v in poly.vertices]
+                first = poly.vertices[0]
+                assert first.z == pytest.approx(max(heights) if corner.startswith("Upper") else min(heights))
+                assert first.x * -ny + first.y * nx == pytest.approx(min(along) if "Left" in corner else max(along))
+            if s.outside_boundary_condition == "Surface":
+                partner = doc.getobject("BuildingSurface:Detailed", s.outside_boundary_condition_object)
+                assert partner is not None
+                assert outward(partner) == pytest.approx((-nx, -ny, -nz), abs=1e-9)
+
     @pytest.mark.parametrize("build", [_build_narrow_with_create_block, _build_narrow_with_zoned_block])
     def test_fallback_warning_points_at_the_caller(self, build: Callable[[IDFDocument], None]) -> None:
         doc = new_document()
