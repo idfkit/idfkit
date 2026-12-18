@@ -50,10 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   design days and add only those found ([#382](https://github.com/idfkit/idfkit/pull/382)).
 - **Breaking:** `IDFDocument.run()` raised `SimulationError` when EnergyPlus failed, as eppy's
   `run()` does, instead of returning a result with `success=False`; call `simulate()` to keep the
-  result (PR-TBD).
+  result ([#383](https://github.com/idfkit/idfkit/pull/383)).
 - **Breaking:** eppy's `get_referenced_object()` followed only the field's object-list, returning
   `None` instead of a same-named object of another type; `getrange()` raised `InvalidFieldError` for
-  a field the type lacks instead of returning `{}` (PR-TBD).
+  a field the type lacks instead of returning `{}` ([#383](https://github.com/idfkit/idfkit/pull/383)).
 
 ### Fixed
 
@@ -122,17 +122,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StationIndex.nearest(max_distance_km=...)` missed stations across the ±180° meridian and some near
   the poles ([#382](https://github.com/idfkit/idfkit/pull/382)).
 - `HTMLResult` read the `Report:` and `For:` labels of EnergyPlus's real `eplustbl.htm`, so
-  `for_string` was filled and `tablesbyreport()` grouped tables by their actual report (PR-TBD).
+  `for_string` was filled and `tablesbyreport()` grouped tables by their actual report ([#383](https://github.com/idfkit/idfkit/pull/383)).
 - `CSVResult` stored `0.0` for blank cells, filling the Daily and Monthly columns of an hourly CSV
-  with zeros; blanks are skipped and `CSVColumn.timestamps` dates each value (PR-TBD).
+  with zeros; blanks are skipped and `CSVColumn.timestamps` dates each value ([#383](https://github.com/idfkit/idfkit/pull/383)).
 - The simulation cache key ignored the EnergyPlus build and `output_prefix`, so a hit could return
   another build's results or files named for another prefix; the key also covers ExpandObjects, Slab
-  and Basement (PR-TBD).
+  and Basement ([#383](https://github.com/idfkit/idfkit/pull/383)).
 - `result.errors` for a run with no `.err` file read as a clean report; it now sets
   `err_file_missing`, and `warmup_converged` is false when EnergyPlus reports a Severe
-  `CheckWarmupConvergence` error (PR-TBD).
+  `CheckWarmupConvergence` error ([#383](https://github.com/idfkit/idfkit/pull/383)).
 - `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
-  and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy (PR-TBD).
+  and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy ([#383](https://github.com/idfkit/idfkit/pull/383)).
 
 ## [1.4.1] - 2026-12-18
 
