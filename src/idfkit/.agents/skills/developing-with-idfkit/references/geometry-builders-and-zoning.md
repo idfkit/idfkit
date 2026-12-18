@@ -76,7 +76,7 @@ Each piece is concave, so there is no `zoning=` argument: every piece is one zon
 `ZoningScheme` controls how each story is partitioned:
 
 - `BY_STOREY` (default) — one zone per floor.
-- `CORE_PERIMETER` — core + one perimeter zone per footprint edge, per floor: 4 for a rectangle, 6 for an L, 8 for a U or T, 12 for an H. Zones are named by orientation (`Perimeter_North`; `Perimeter_North_1`, `_2` when several edges face one way). Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m). If the depth leaves no single core inside the footprint (a wing narrower than twice the depth), the story stays one zone and a `UserWarning` says so: lower `perimeter_depth` or use `CUSTOM`.
+- `CORE_PERIMETER` — core + one perimeter zone per footprint edge, per floor: 4 for a rectangle, 6 for an L, 8 for a U or T, 12 for an H. Zones are named by orientation (`Perimeter_North`; `Perimeter_North_1`, `_2` when several edges face one way). Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m). The perimeter is the footprint's mitred inward offset, cut along its straight skeleton, so a narrow part never collapses the story into one zone: a wing narrower than twice the depth is perimeter zones only (no core reaches it), a connector narrower than that splits the core into `Core_1`, `Core_2`, … (numbered by the first footprint edge each faces), and a footprint too small for any core is perimeter zones only. Every footprint edge still gets exactly one perimeter zone, and neighbouring zones share whole edges, so interior walls always pair. Only a footprint that crosses or touches itself stays one zone per story, with a `UserWarning`. Code that looks up `"<name> Core"` must allow for no core or several.
 - `CUSTOM` — caller supplies `ZoneFootprint` polygons for each floor. The zones, not the footprint, are built, so they should tile it: gaps, overlaps or spill-over raise a `UserWarning`. A side shared with several neighbours (a T-junction) is cut at their corners and matched. Passing `custom_zones` with another scheme raises `ValueError`.
 
 A closed ring (last vertex repeating the first, as GeoJSON and shapely write it) and repeated consecutive vertices are dropped from any footprint, so they no longer make zero-area walls.
@@ -89,6 +89,19 @@ create_block(doc, "Office", rect, floor_to_floor=3.5, num_stories=3, zoning=Zoni
 create_block(
     doc, "Office", rect, floor_to_floor=3.5, num_stories=3, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=4.0
 )
+
+# An H whose 6 m connector is narrower than twice the depth: the connector is perimeter zones
+# only and the core splits in two, "Wings Core_1" and "Wings Core_2".
+from idfkit import footprint_h_shape
+
+create_block(
+    doc,
+    "Wings",
+    footprint_h_shape(width=40, depth=30, courtyard_width=14, courtyard_depth=12),
+    floor_to_floor=3.5,
+    zoning=ZoningScheme.CORE_PERIMETER,
+)
+cores = [z.name for z in doc["Zone"] if z.name.startswith("Wings Core")]  # 0, 1 or several
 
 create_block(
     doc,

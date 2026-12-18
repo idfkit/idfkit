@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `set_wwr(orientation=...)` selects walls by the direction they face in the world, applying
   `Building.north_axis`, zone relative north and clockwise vertex entry, so a rotated model may glaze
   other walls ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `CORE_PERIMETER` zoning split a wing narrower than twice the perimeter depth into perimeter zones
+  only, and a core cut in two into `Core_1`, `Core_2`, instead of one zone per story; footprints it
+  already split kept the same zones ([#PRNUM](https://github.com/idfkit/idfkit/pull/PRNUM)).
 
 ### Fixed
 
