@@ -452,7 +452,9 @@ class TestGetDaylightSavingDays:
         from idfkit.schedules.holidays import get_daylight_saving_days
 
         doc = new_document(version=(24, 1, 0))
-        doc.add("RunPeriodControl:DaylightSavingTime", start_date="Last Sunday in March", end_date="Last Sunday in October")
+        doc.add(
+            "RunPeriodControl:DaylightSavingTime", start_date="Last Sunday in March", end_date="Last Sunday in October"
+        )
         days = get_daylight_saving_days(doc, 2024)
         assert min(days) == date(2024, 3, 31)
         assert max(days) == date(2024, 10, 27)

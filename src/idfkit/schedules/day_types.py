@@ -199,6 +199,7 @@ def unclaimed_message(where: str, day_type: str, missing: Sequence[str]) -> str:
         "EnergyPlus warns and gives missing day types 0.0, as idfkit does"
     )
 
+
 #: Priority order for day-type matching (more specific first).
 DAY_TYPE_PRIORITY: list[str] = [
     DAY_TYPE_SUMMER_DESIGN,

@@ -331,10 +331,8 @@ def get_daylight_saving_days(doc: AnyIDFDocument, year: int) -> set[date]:
         )
         return set()
     days: set[date] = set()
-    if start <= end:
-        spans = [(start, end)]
-    else:
-        spans = [(date(year, 1, 1), end), (start, date(year, 12, 31))]
+    # A start after the end is a southern-hemisphere period, which wraps across the new year.
+    spans = [(start, end)] if start <= end else [(date(year, 1, 1), end), (start, date(year, 12, 31))]
     for first, last in spans:
         d = first
         while d <= last:

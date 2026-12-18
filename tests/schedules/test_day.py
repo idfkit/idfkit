@@ -16,8 +16,8 @@ from idfkit.schedules.day import (
     evaluate_day_list,
     get_day_values,
 )
-from idfkit.schedules.time_utils import time_to_minutes
 from idfkit.schedules.errors import MalformedScheduleError
+from idfkit.schedules.time_utils import time_to_minutes
 from idfkit.schedules.types import Interpolation
 
 
@@ -587,7 +587,9 @@ class TestIncompleteDaysRaise:
         from idfkit.schedules import MalformedScheduleError, evaluate
 
         doc = new_document(version=(24, 1, 0))
-        dl = doc.add("Schedule:Day:List", "DL", minutes_per_item=60, extensions=[{"value": float(i)} for i in range(12)])
+        dl = doc.add(
+            "Schedule:Day:List", "DL", minutes_per_item=60, extensions=[{"value": float(i)} for i in range(12)]
+        )
         with pytest.raises(MalformedScheduleError, match=r"12 items.*24"):
             evaluate(dl, datetime(2024, 1, 1, 20))
 
@@ -605,7 +607,9 @@ class TestIncompleteDaysRaise:
         from idfkit.schedules import MalformedScheduleError, evaluate
 
         doc = new_document(version=(24, 1, 0))
-        dl = doc.add("Schedule:Day:List", "DL7", minutes_per_item=7, extensions=[{"value": float(i)} for i in range(206)])
+        dl = doc.add(
+            "Schedule:Day:List", "DL7", minutes_per_item=7, extensions=[{"value": float(i)} for i in range(206)]
+        )
         with pytest.raises(MalformedScheduleError, match="divide 60"):
             evaluate(dl, datetime(2024, 1, 1, 23, 59))
 
@@ -614,5 +618,7 @@ class TestIncompleteDaysRaise:
         from idfkit.schedules import evaluate
 
         doc = new_document(version=(24, 1, 0))
-        dl = doc.add("Schedule:Day:List", "DL", minutes_per_item=30, extensions=[{"value": float(i)} for i in range(48)])
+        dl = doc.add(
+            "Schedule:Day:List", "DL", minutes_per_item=30, extensions=[{"value": float(i)} for i in range(48)]
+        )
         assert evaluate(dl, datetime(2024, 1, 1, 20, 30)) == 41.0

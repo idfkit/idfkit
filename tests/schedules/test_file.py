@@ -122,7 +122,7 @@ class TestReadScheduleFile:
 
         # The header is skipped, but column 1 of every data row is a date, not a number: EnergyPlus
         # stops on the file rather than dropping the rows.
-        with pytest.raises(MalformedScheduleError, match="row 2.*'2024-01-01'"):
+        with pytest.raises(MalformedScheduleError, match=r"row 2.*'2024-01-01'"):
             _read_schedule_file(obj, fs, Path("test.csv"))
 
     def test_second_column(self) -> None:
@@ -580,20 +580,26 @@ class TestMalformedScheduleFile:
     def test_too_few_rows_raises(self) -> None:
         """A file shorter than its hours of data has no value for the rest of the year."""
         obj = _file_obj(**{"Minutes per Item": 60})
-        with pytest.raises(MalformedScheduleError, match="48 rows.*8760"):
-            evaluate_schedule_file(obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 48)), Path("/b"), ScheduleFileCache())
+        with pytest.raises(MalformedScheduleError, match=r"48 rows.*8760"):
+            evaluate_schedule_file(
+                obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 48)), Path("/b"), ScheduleFileCache()
+            )
 
     def test_too_few_rows_for_sub_hourly_file_raises(self) -> None:
         """A 30-minute file needs two rows per hour of data."""
         obj = _file_obj(**{"Minutes per Item": 30})
         with pytest.raises(MalformedScheduleError, match="17520"):
-            evaluate_schedule_file(obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 8760)), Path("/b"), ScheduleFileCache())
+            evaluate_schedule_file(
+                obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 8760)), Path("/b"), ScheduleFileCache()
+            )
 
     def test_declared_8784_hours_needs_8784_rows(self) -> None:
         """``Number of Hours of Data`` sets how many rows the file must hold."""
         obj = _file_obj(**{"Number of Hours of Data": 8784})
         with pytest.raises(MalformedScheduleError, match="8784"):
-            evaluate_schedule_file(obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 8760)), Path("/b"), ScheduleFileCache())
+            evaluate_schedule_file(
+                obj, datetime(2023, 1, 1), _fs("\n".join(["1.0"] * 8760)), Path("/b"), ScheduleFileCache()
+            )
 
     def test_empty_file_raises(self) -> None:
         """An empty file has no values at all."""

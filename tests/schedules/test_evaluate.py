@@ -1228,7 +1228,9 @@ class TestDesignDaySpecialDays:
     @staticmethod
     def _doc() -> IDFDocument[Literal[True]]:
         doc = new_document(version=(24, 1, 0))
-        doc.add("RunPeriodControl:SpecialDays", "SDD", start_date="7/15", duration=1, special_day_type="SummerDesignDay")
+        doc.add(
+            "RunPeriodControl:SpecialDays", "SDD", start_date="7/15", duration=1, special_day_type="SummerDesignDay"
+        )
         _compact(
             doc,
             "C",

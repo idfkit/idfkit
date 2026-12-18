@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Schedule `values()` and `evaluate()` applied `RunPeriodControl:DaylightSavingTime`, reading a
+  schedule an hour ahead on DST days as EnergyPlus does; `daylight_saving=False` gives clock values
+  (PR-TBD).
+
+### Changed
+
+- **Breaking:** schedule evaluation raises `MalformedScheduleError` on input EnergyPlus refuses: a
+  Schedule:File that is short or has a non-numeric cell, an incomplete Day:Interval or Day:List, a
+  Week:Compact with unassigned or duplicate day types (PR-TBD).
+
+### Fixed
+
+- `Schedule:Compact` and `Schedule:Week:Compact` matched day types as EnergyPlus does (`Weekday`,
+  `For:Weekdays`, any case); duplicate or unknown `For:` fields and garbled `Until:` fields became
+  `compact_problems` (`E011`), and unassigned day types warn (PR-TBD).
+- Schedule evaluation warned when blank Schedule:File rows were skipped and when a design-day
+  `RunPeriodControl:SpecialDays` was not applied; the agent reference no longer claimed
+  `ScheduleTypeLimits` resolution (PR-TBD).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
