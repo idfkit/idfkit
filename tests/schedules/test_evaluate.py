@@ -1099,3 +1099,115 @@ class TestCompactValuesMatchPerTimestep:
         assert schedule is not None
         with pytest.raises(MalformedScheduleError, match="Error evaluating Schedule:Compact"):
             values(schedule, year=2024, document=doc)
+
+
+# ---------------------------------------------------------------------------
+# Daylight saving time
+# ---------------------------------------------------------------------------
+
+
+def _dst_doc(start: str = "2nd Sunday in March", end: str = "1st Sunday in November") -> IDFDocument[Literal[True]]:
+    doc = new_document(version=(24, 1, 0))
+    doc.add("RunPeriodControl:DaylightSavingTime", start_date=start, end_date=end)
+    _compact(doc, "Occ", ["Through: 12/31", "For: AllDays", "Until: 08:00", "0", "Until: 24:00", "1"])
+    return doc
+
+
+def _occ(doc: IDFDocument[Literal[True]]) -> IDFObject:
+    sched = doc.get_collection("Schedule:Compact").get("Occ")
+    assert sched is not None
+    return sched
+
+
+class TestDaylightSaving:
+    """During RunPeriodControl:DaylightSavingTime EnergyPlus reads a schedule one hour ahead (HourOfDay + DST)."""
+
+    def test_values_read_one_hour_ahead_during_dst(self) -> None:
+        july = values(_occ(_dst_doc()), year=2024, start_date=(7, 1), end_date=(7, 1))
+        assert july[7] == 1.0  # 07:00 standard time is 08:00 daylight time
+        assert july[6] == 0.0
+
+    def test_values_unchanged_outside_dst(self) -> None:
+        january = values(_occ(_dst_doc()), year=2024, start_date=(1, 15), end_date=(1, 15))
+        assert january[7] == 0.0
+        assert january[8] == 1.0
+
+    def test_dst_starts_and_ends_on_whole_days(self) -> None:
+        """EnergyPlus applies DST from the start date's first hour through the end date's last hour."""
+        doc = _dst_doc()
+        assert values(_occ(doc), year=2024, start_date=(3, 9), end_date=(3, 9))[7] == 0.0
+        assert values(_occ(doc), year=2024, start_date=(3, 10), end_date=(3, 10))[7] == 1.0  # 2nd Sunday
+        assert values(_occ(doc), year=2024, start_date=(11, 3), end_date=(11, 3))[7] == 1.0  # 1st Sunday
+        assert values(_occ(doc), year=2024, start_date=(11, 4), end_date=(11, 4))[7] == 0.0
+
+    def test_last_hour_reads_the_next_days_first_hour(self) -> None:
+        doc = _dst_doc()
+        _compact(
+            doc,
+            "Sat",
+            ["Through: 12/31", "For: Saturday", "Until: 24:00", "5", "For: AllOtherDays", "Until: 24:00", "1"],
+        )
+        sched = doc.get_collection("Schedule:Compact").get("Sat")
+        assert sched is not None
+        friday = values(sched, year=2024, start_date=(7, 5), end_date=(7, 5))
+        assert friday[22] == 1.0
+        assert friday[23] == 5.0  # Friday 23:00 standard is Saturday 00:00 daylight
+
+    def test_sub_hourly_timesteps_shift_by_an_hour(self) -> None:
+        july = values(_occ(_dst_doc()), year=2024, timestep=4, start_date=(7, 1), end_date=(7, 1))
+        assert july[4 * 7 - 1] == 0.0
+        assert july[4 * 7] == 1.0
+
+    def test_southern_hemisphere_wraps_the_year(self) -> None:
+        """A DST period from October to April covers New Year; Dec 31 23:00 reads Jan 1 (a holiday)."""
+        doc = _dst_doc(start="10/6", end="4/7")
+        doc.add("RunPeriodControl:SpecialDays", "NewYear", start_date="1/1", duration=1, special_day_type="Holiday")
+        _compact(
+            doc,
+            "Hol",
+            ["Through: 12/31", "For: Holiday", "Until: 24:00", "9", "For: AllOtherDays", "Until: 24:00", "1"],
+        )
+        sched = doc.get_collection("Schedule:Compact").get("Hol")
+        assert sched is not None
+        dec31 = values(sched, year=2024, start_date=(12, 31), end_date=(12, 31))
+        assert dec31[22] == 1.0
+        assert dec31[23] == 9.0
+        assert evaluate(sched, datetime(2024, 12, 31, 23, 30)) == 9.0
+        assert values(_occ(doc), year=2024, start_date=(1, 15), end_date=(1, 15))[7] == 1.0
+
+    def test_evaluate_reads_one_hour_ahead(self) -> None:
+        assert evaluate(_occ(_dst_doc()), datetime(2024, 7, 1, 7, 30)) == 1.0
+        assert evaluate(_occ(_dst_doc()), datetime(2024, 1, 15, 7, 30)) == 0.0
+
+    def test_design_days_are_not_shifted(self) -> None:
+        """A design day has its own DST indicator (off by default); the run-period DST does not apply."""
+        july = values(_occ(_dst_doc()), year=2024, start_date=(7, 21), end_date=(7, 21), day_type="summer")
+        assert july[7] == 0.0
+
+    def test_daylight_saving_false_gives_clock_values(self) -> None:
+        july = values(_occ(_dst_doc()), year=2024, start_date=(7, 1), end_date=(7, 1), daylight_saving=False)
+        assert july[7] == 0.0
+        assert evaluate(_occ(_dst_doc()), datetime(2024, 7, 1, 7, 30), daylight_saving=False) == 0.0
+
+    def test_no_dst_object_no_shift(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        _compact(doc, "Occ", ["Through: 12/31", "For: AllDays", "Until: 08:00", "0", "Until: 24:00", "1"])
+        assert values(_occ(doc), year=2024, start_date=(7, 1), end_date=(7, 1))[7] == 0.0
+
+    @pytest.mark.parametrize(("adjust", "expected"), [("Yes", 8.0), ("", 8.0), ("No", 7.0)])
+    def test_schedule_file_adjust_for_daylight_savings(self, adjust: str, expected: float) -> None:
+        """Schedule:File follows DST unless its 'Adjust Schedule for Daylight Savings' is No."""
+        doc = _dst_doc()
+        sched = doc.add(
+            "Schedule:File",
+            "F",
+            file_name="hours.csv",
+            column_number=1,
+            rows_to_skip_at_top=0,
+            adjust_schedule_for_daylight_savings=adjust,
+        )
+        fs = MagicMock()
+        fs.read_text.return_value = "\n".join(str(float(h % 24)) for h in range(8784))
+        july = values(sched, year=2024, start_date=(7, 1), end_date=(7, 1), fs=fs, base_path="/b")
+        assert july[7] == expected
+        assert evaluate(sched, datetime(2024, 7, 1, 7), fs=fs, base_path="/b") == expected

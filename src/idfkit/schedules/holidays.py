@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "extract_special_days",
+    "get_daylight_saving_days",
     "get_holidays",
     "get_special_days_by_type",
 ]
@@ -296,3 +297,47 @@ def get_special_days_by_type(doc: AnyIDFDocument, year: int, day_type: str) -> s
                 dates.add(sd.start_date + timedelta(days=i))
 
     return dates
+
+
+def get_daylight_saving_days(doc: AnyIDFDocument, year: int) -> set[date]:
+    """Get the dates a ``RunPeriodControl:DaylightSavingTime`` object puts in daylight saving time.
+
+    EnergyPlus applies daylight saving time to whole days, from the start date through the end date;
+    a start after the end (a southern-hemisphere period) wraps across the new year. During those days
+    it reads schedules one hour ahead of standard time.
+
+    Args:
+        doc: The IDF document.
+        year: Year to get the dates for.
+
+    Returns:
+        The dates in daylight saving time; empty when the document has no such object, or when its
+        dates cannot be parsed (with a warning).
+    """
+    collection = doc["RunPeriodControl:DaylightSavingTime"]
+    if len(collection) == 0:
+        return set()
+    obj = next(iter(collection))
+    start_spec, end_spec = obj.get("Start Date"), obj.get("End Date")
+    try:
+        start = _parse_date_spec(str(start_spec or ""), year)
+        end = _parse_date_spec(str(end_spec or ""), year)
+    except ValueError:
+        warnings.warn(
+            f"Ignoring RunPeriodControl:DaylightSavingTime: cannot parse its dates {start_spec!r} and {end_spec!r}; "
+            "schedule values are given in standard time without the daylight saving shift",
+            UserWarning,
+            stacklevel=2,
+        )
+        return set()
+    days: set[date] = set()
+    if start <= end:
+        spans = [(start, end)]
+    else:
+        spans = [(date(year, 1, 1), end), (start, date(year, 12, 31))]
+    for first, last in spans:
+        d = first
+        while d <= last:
+            days.add(d)
+            d += timedelta(days=1)
+    return days
