@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `expand_objects()` returned EnergyPlus 8.9–9.4 models unexpanded and `simulate()` skipped their
-  Slab and Basement preprocessors, because those releases' schemas record no IDD group (PR-TBD).
+  Slab and Basement preprocessors, because those releases' schemas record no IDD group ([#378](https://github.com/idfkit/idfkit/pull/378)).
 - `IDFDocument.get_zone_surfaces()` kept up to 32 schemas alive in a cache, so
-  `SchemaManager.clear_cache()` could not free them (PR-TBD).
+  `SchemaManager.clear_cache()` could not free them ([#378](https://github.com/idfkit/idfkit/pull/378)).
 
 ## [1.4.1] - 2026-12-18
 
