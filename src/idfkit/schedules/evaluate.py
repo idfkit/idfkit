@@ -6,7 +6,8 @@ type-specific evaluators.
 
 from __future__ import annotations
 
-import warnings
+import calendar
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,12 +26,7 @@ from idfkit.schedules.errors import (
     UnsupportedScheduleType,
 )
 from idfkit.schedules.file import ScheduleFileCache, evaluate_schedule_file
-from idfkit.schedules.holidays import (
-    extract_special_days,
-    get_daylight_saving_days,
-    get_holidays,
-    get_special_days_by_type,
-)
+from idfkit.schedules.holidays import get_daylight_saving_days, get_special_day_types
 from idfkit.schedules.types import (
     DayType,
     DayTypeInput,
@@ -57,14 +53,34 @@ __all__ = [
 ]
 
 
-def _get_special_days(document: AnyIDFDocument | None, year: int) -> tuple[set[date], set[date], set[date]]:
-    """Get holidays and custom days from document."""
-    if document is None:
-        return set(), set(), set()
-    holidays = get_holidays(document, year)
-    custom_day_1 = get_special_days_by_type(document, year, "CustomDay1")
-    custom_day_2 = get_special_days_by_type(document, year, "CustomDay2")
-    return holidays, custom_day_1, custom_day_2
+_SpecialDays = dict[date, str]
+"""``{date: special day type}``, as [get_special_day_types][idfkit.schedules.holidays.get_special_day_types] gives."""
+
+#: The ``day_type`` EnergyPlus evaluates a design-day ``RunPeriodControl:SpecialDays`` date as.
+_DESIGN_DAY_TYPES = {"SummerDesignDay": DayType.SUMMER_DESIGN, "WinterDesignDay": DayType.WINTER_DESIGN}
+
+#: Schedule types whose values depend on the day type, so that a design-day special day changes them.
+_DAY_TYPE_DEPENDENT = frozenset(["Schedule:Compact", "Schedule:Year", "Schedule:Week:Daily", "Schedule:Week:Compact"])
+
+
+def _special_days(document: AnyIDFDocument | None, year: int) -> _SpecialDays:
+    return {} if document is None else get_special_day_types(document, year)
+
+
+def _special_sets(special: _SpecialDays) -> tuple[set[date], set[date], set[date]]:
+    """The Holiday, CustomDay1 and CustomDay2 dates of *special*."""
+    sets: dict[str, set[date]] = {"Holiday": set(), "CustomDay1": set(), "CustomDay2": set()}
+    for d, kind in special.items():
+        if kind in sets:
+            sets[kind].add(d)
+    return sets["Holiday"], sets["CustomDay1"], sets["CustomDay2"]
+
+
+def _day_type_of(special: _SpecialDays, d: date, day_type: DayType) -> DayType:
+    """*day_type*, or for a normal day, the design day type of a design-day special day."""
+    if day_type is not DayType.NORMAL:
+        return day_type
+    return _DESIGN_DAY_TYPES.get(special.get(d, ""), DayType.NORMAL)
 
 
 #: Schedule types EnergyPlus never reads through a DST shift: day schedules are not looked up by date,
@@ -83,11 +99,12 @@ def _dst_days(
     """The dates on which EnergyPlus reads *schedule* one hour ahead, for daylight saving time.
 
     EnergyPlus looks a schedule up at ``HourOfDay + DSTIndicator`` on the days of the document's
-    ``RunPeriodControl:DaylightSavingTime``. Design days carry their own DST indicator (off by
-    default), so an overridden ``day_type`` is not shifted. A Schedule:File whose ``Adjust Schedule
+    ``RunPeriodControl:DaylightSavingTime``, whatever their day type: holidays, custom days and
+    design-day special days are shifted too. A design day (``day_type`` ``"summer"`` or ``"winter"``)
+    carries its own DST indicator (off by default) and is not. A Schedule:File whose ``Adjust Schedule
     for Daylight Savings`` is ``No`` is not shifted either.
     """
-    if not daylight_saving or document is None or day_type is not DayType.NORMAL:
+    if not daylight_saving or document is None or day_type in (DayType.SUMMER_DESIGN, DayType.WINTER_DESIGN):
         return set()
     if schedule.obj_type in _NO_DST_TYPES:
         return set()
@@ -98,32 +115,56 @@ def _dst_days(
     return get_daylight_saving_days(document, year)
 
 
-_DESIGN_SPECIAL_DAY_TYPES = ("summerdesignday", "winterdesignday")
+def _proxy_date(month: int, day: int, weekday: int) -> date:
+    """A date on *month*/*day* (Feb 29 included) that falls on *weekday*."""
+    for year in range(2000, 2028):
+        if (month, day) == (2, 29) and not calendar.isleap(year):
+            continue
+        candidate = date(year, month, day)
+        if candidate.weekday() == weekday:
+            return candidate
+    msg = f"no date {month}/{day} falls on weekday {weekday}"  # pragma: no cover - 28 years hold them all
+    raise ValueError(msg)  # pragma: no cover
 
 
-def _warn_design_special_days(
-    schedule: IDFObject, document: AnyIDFDocument | None, first: date, last: date, day_type: DayType
-) -> None:
-    """Warn that a design-day RunPeriodControl:SpecialDays in *first*..*last* is read as its weekday.
+def _reading_day(d: date, run_end: date, special: _SpecialDays) -> tuple[date, _SpecialDays]:
+    """The day EnergyPlus reads for the hour after *d*'s last one, during daylight saving time.
 
-    EnergyPlus gives such a date its SummerDesignDay or WinterDesignDay day schedule; idfkit does not
-    apply these special days yet.
+    EnergyPlus reads the next day of its leap-year calendar, on which Feb 28 of a common year is followed
+    by Feb 29 and Dec 31 by Jan 1 of the same year, with the day type of the next date: the last day of
+    the run (*run_end*) keeps its own day type. Measured with EnergyPlus 24.1.0, see
+    ``tests/schedules/test_energyplus_dst_parity.py``.
+
+    Returns:
+        The date to evaluate and its special days: *d*'s next date and *special* when that is what
+        EnergyPlus reads, else a stand-in date with the right month, day, weekday and special day.
     """
-    if document is None or day_type is not DayType.NORMAL or schedule.obj_type in _NO_DST_TYPES:
-        return
-    for year in range(first.year, last.year + 1):
-        for special in extract_special_days(document, year):
-            if special.day_type.strip().lower() not in _DESIGN_SPECIAL_DAY_TYPES:
-                continue
-            end = special.start_date + timedelta(days=max(special.duration, 1) - 1)
-            if special.start_date <= last and end >= first:
-                warnings.warn(
-                    f"RunPeriodControl:SpecialDays {special.name!r} ({special.day_type}, from "
-                    f"{special.start_date.month}/{special.start_date.day}) is not applied: idfkit evaluates its "
-                    f"dates as their weekday, while EnergyPlus gives them the {special.day_type} day schedule",
-                    UserWarning,
-                    stacklevel=3,
-                )
+    following = d + timedelta(days=1)
+    if (d.month, d.day) == (2, 28) and not calendar.isleap(d.year):
+        month, day = 2, 29
+    elif (d.month, d.day) == (12, 31):
+        month, day = 1, 1
+    else:
+        month, day = following.month, following.day
+    source = d if d >= run_end else following
+    if source == following and (month, day) == (following.month, following.day):
+        return following, special
+    proxy = _proxy_date(month, day, source.weekday())
+    kind = special.get(source)
+    return proxy, ({proxy: kind} if kind is not None else {})
+
+
+def _an_hour_later(dt: datetime, special: _SpecialDays) -> tuple[datetime, _SpecialDays]:
+    """*dt* an hour later, as EnergyPlus reads it during DST, and the special days to read it with.
+
+    The last hour of a day reads the day [_reading_day][idfkit.schedules.evaluate._reading_day] gives, as a
+    whole-year run reads it (Dec 31 is the run's last day).
+    """
+    later = dt + timedelta(hours=1)
+    if later.date() == dt.date():
+        return later, special
+    proxy, special = _reading_day(dt.date(), date(dt.year, 12, 31), special)
+    return datetime.combine(proxy, later.time()), special
 
 
 def _eval_simple_day(schedule: IDFObject, dt: datetime, schedule_type: str) -> float:
@@ -165,7 +206,8 @@ def evaluate(
 
     ``dt`` is in standard time, as EnergyPlus reports. On the days of the document's
     ``RunPeriodControl:DaylightSavingTime`` the value is the one an hour later, as EnergyPlus reads
-    it (the last hour of a day reads the next day's first hour).
+    it in a run of the whole of ``dt``'s year (see [values][idfkit.schedules.evaluate.values] for which
+    day the last hour of a day reads). Special days apply as in ``values``.
 
     Args:
         schedule: An IDF schedule object (any supported type).
@@ -196,17 +238,16 @@ def evaluate(
 
     day_type_enum = parse_day_type(day_type)
     schedule_type = schedule.obj_type
+    special = _special_days(document, dt.year)
     if dt.date() in _dst_days(schedule, document, dt.year, day_type_enum, daylight_saving):
-        dt += timedelta(hours=1)
-    _warn_design_special_days(schedule, document, dt.date(), dt.date(), day_type_enum)
+        dt, special = _an_hour_later(dt, special)
+    day_type_enum = _day_type_of(special, dt.date(), day_type_enum)
+    holidays, custom_day_1, custom_day_2 = _special_sets(special)
 
     try:
         # Simple day schedules
         if schedule_type in _SIMPLE_DAY_TYPES:
             return _eval_simple_day(schedule, dt, schedule_type)
-
-        # Get special days for complex types
-        holidays, custom_day_1, custom_day_2 = _get_special_days(document, dt.year)
 
         # Document-required types
         if schedule_type in _DOCUMENT_REQUIRED_TYPES:
@@ -270,10 +311,17 @@ def values(
     """Generate schedule values for a date range.
 
     Each value is the one EnergyPlus reports as ``Schedule Value`` for that timestep when it
-    simulates at ``timestep`` steps per hour, to the bit: see
-    [Interpolation][idfkit.schedules.types.Interpolation] for how a timestep's value is taken.
+    simulates a ``RunPeriod`` from ``start_date`` to ``end_date`` of ``year`` at ``timestep`` steps per
+    hour, to the bit: see [Interpolation][idfkit.schedules.types.Interpolation] for how a timestep's
+    value is taken. ``RunPeriodControl:SpecialDays`` apply as in EnergyPlus: a later one overwrites an
+    earlier one, and a ``SummerDesignDay`` or ``WinterDesignDay`` special day takes that day schedule.
+
     Timesteps are in standard time, as EnergyPlus reports them: on the days of the document's
-    ``RunPeriodControl:DaylightSavingTime`` each value is the schedule's value an hour later.
+    ``RunPeriodControl:DaylightSavingTime`` each value is the schedule's value an hour later. A day's last
+    hour then reads the next day of EnergyPlus's leap-year calendar (Feb 28 of a common year reads Feb
+    29, Dec 31 reads Jan 1 of the same year) with the next date's day type, except on ``end_date``, the
+    last day of the run, which keeps its own day type, as in EnergyPlus. So the values of a range can
+    differ in its last hour from the same days inside a longer range.
 
     Args:
         schedule: An IDF schedule object.
@@ -291,7 +339,8 @@ def values(
         fs: FileSystem for Schedule:File.
         base_path: Base directory for Schedule:File relative paths.
         daylight_saving: Apply the document's daylight saving time, as EnergyPlus does. ``False``
-            gives the schedule's clock values. Design-day ``day_type`` overrides are never shifted.
+            gives the schedule's clock values. Design-day ``day_type`` overrides (``"summer"``,
+            ``"winter"``) are never shifted, as a design day is not; the others are.
 
     Returns:
         List of values, one per timestep for the entire period.
@@ -322,25 +371,13 @@ def values(
     if last < first:
         return []
 
-    dst_days = _dst_days(schedule, document, year, day_type_enum, daylight_saving)
-    shift = any(first <= d <= last for d in dst_days)
-    # A shifted day's last hour reads the next day's first hour, so the series runs a day further.
-    series_end = last + timedelta(days=1) if shift else last
-
-    _warn_design_special_days(schedule, document, first, series_end, day_type_enum)
-    holidays: set[date] = set()
-    custom_day_1: set[date] = set()
-    custom_day_2: set[date] = set()
-    if document is not None:
-        for y in range(year, series_end.year + 1):
-            holidays |= get_holidays(document, y)
-            custom_day_1 |= get_special_days_by_type(document, y, "CustomDay1")
-            custom_day_2 |= get_special_days_by_type(document, y, "CustomDay2")
-
+    special = _special_days(document, year)
+    holidays, custom_day_1, custom_day_2 = _special_sets(special)
+    args = _SeriesArgs(schedule, minutes_per_step, document, day_type_enum, interpolation_enum, fs, base_path)
     series = _series(
         schedule,
         first,
-        series_end,
+        last,
         minutes_per_step,
         document,
         day_type_enum,
@@ -351,15 +388,73 @@ def values(
         fs,
         base_path,
     )
-    if not shift:
-        return series
+    # A design-day special day takes its SummerDesignDay or WinterDesignDay day schedule.
+    if day_type_enum is DayType.NORMAL and schedule.obj_type in _DAY_TYPE_DEPENDENT:
+        for d, kind in special.items():
+            if kind in _DESIGN_DAY_TYPES and first <= d <= last:
+                at = (d - first).days * 24 * timestep
+                series[at : at + 24 * timestep] = args.day(d, special)
 
+    dst_days = [d for d in _dst_days(schedule, document, year, day_type_enum, daylight_saving) if first <= d <= last]
+    return _shift_dst(series, first, last, timestep, sorted(dst_days), special, args) if dst_days else series
+
+
+@dataclass(frozen=True)
+class _SeriesArgs:
+    """What [_series][idfkit.schedules.evaluate._series] needs besides the dates and special days."""
+
+    schedule: IDFObject
+    minutes_per_step: int
+    document: AnyIDFDocument | None
+    day_type: DayType
+    interpolation: Interpolation
+    fs: FileSystem | None
+    base_path: Path | str | None
+
+    def day(self, d: date, special: _SpecialDays) -> list[float]:
+        """The clock-time values of the one day *d*, with *special* as its year's special days."""
+        holidays, custom_day_1, custom_day_2 = _special_sets(special)
+        return _series(
+            self.schedule,
+            d,
+            d,
+            self.minutes_per_step,
+            self.document,
+            _day_type_of(special, d, self.day_type),
+            holidays,
+            custom_day_1,
+            custom_day_2,
+            self.interpolation,
+            self.fs,
+            self.base_path,
+        )
+
+
+def _shift_dst(
+    series: list[float],
+    first: date,
+    last: date,
+    timestep: int,
+    dst_days: list[date],
+    special: _SpecialDays,
+    args: _SeriesArgs,
+) -> list[float]:
+    """*series* with each of *dst_days* read an hour later, as EnergyPlus reads it.
+
+    A day's last hour reads the first hour of the day [_reading_day][idfkit.schedules.evaluate._reading_day]
+    gives, taken from the unshifted *series* when it is in it.
+    """
     per_day = 24 * timestep
-    count = ((last - first).days + 1) * per_day
-    result: list[float] = []
-    for index in range(count):
-        day = first + timedelta(days=index // per_day)
-        result.append(series[index + timestep] if day in dst_days else series[index])
+    result = list(series)
+    for d in dst_days:
+        at = (d - first).days * per_day
+        following, following_special = _reading_day(d, last, special)
+        if following_special is special:
+            next_at = (following - first).days * per_day
+            head = series[next_at : next_at + timestep]
+        else:
+            head = args.day(following, following_special)[:timestep]
+        result[at : at + per_day] = series[at + timestep : at + per_day] + head
     return result
 
 

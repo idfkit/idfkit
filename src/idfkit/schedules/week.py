@@ -5,10 +5,12 @@ Handles Schedule:Week:Daily and Schedule:Week:Compact objects.
 
 from __future__ import annotations
 
+import weakref
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from idfkit.schedules.day_types import (
+    DayTypeAssignment,
     assign_day_types,
     get_applicable_day_types,
     parse_for_day_types,
@@ -29,6 +31,11 @@ __all__ = [
     "evaluate_week_daily",
     "week_compact_problems",
 ]
+
+# Per Schedule:Week:Compact: (pairs, their day-type assignment, problems, mutation_version). Evaluation
+# reads them at every timestep, so they are worked out once per object and again when it is mutated.
+_Assigned = tuple[list[tuple[str, str]], DayTypeAssignment, tuple[str, ...]]
+_assignment_cache: weakref.WeakKeyDictionary[IDFObject, tuple[_Assigned, object]] = weakref.WeakKeyDictionary()
 
 # Schedule:Week:Daily field order (EnergyPlus uses Sunday as first day)
 _WEEK_DAILY_FIELDS = [
@@ -264,7 +271,7 @@ def evaluate_week_compact(
         evaluate_day_list,
     )
 
-    problems = week_compact_problems(obj)
+    problems = _assigned(obj)[2]
     if problems:
         msg = f"Schedule:Week:Compact {obj.name!r} would stop EnergyPlus: " + "; ".join(problems)
         raise MalformedScheduleError(msg)
@@ -321,6 +328,27 @@ def _week_compact_pairs(obj: IDFObject) -> list[tuple[str, str]]:
     return pairs
 
 
+def _assigned(obj: IDFObject) -> _Assigned:
+    """The pairs of a Schedule:Week:Compact, their day-type assignment and its problems, cached per version."""
+    version = obj.mutation_version
+    cached = _assignment_cache.get(obj)
+    if cached is not None and cached[1] == version:
+        return cached[0]
+    pairs = _week_compact_pairs(obj)
+    assignment = assign_day_types(parse_for_day_types(text) for text, _ in pairs)
+    problems = [f"DayType List {pairs[i][0]!r} names no day type EnergyPlus knows" for i in assignment.empty]
+    problems.extend(
+        f"DayType List {pairs[i][0]!r} assigns {', '.join(days)}, which an earlier DayType List already has "
+        "(a duplicate assignment)"
+        for i, days in assignment.duplicates
+    )
+    if assignment.missing:
+        problems.append(f"Missing some day assignments: {', '.join(assignment.missing)}")
+    result: _Assigned = (pairs, assignment, tuple(problems))
+    _assignment_cache[obj] = (result, version)
+    return result
+
+
 def week_compact_problems(obj: IDFObject) -> list[str]:
     """List the ``DayType List`` assignments of a Schedule:Week:Compact that EnergyPlus refuses as severe.
 
@@ -334,17 +362,7 @@ def week_compact_problems(obj: IDFObject) -> list[str]:
     Returns:
         One message per problem; empty when every day type is assigned exactly once.
     """
-    pairs = _week_compact_pairs(obj)
-    assignment = assign_day_types(parse_for_day_types(text) for text, _ in pairs)
-    problems = [f"DayType List {pairs[i][0]!r} names no day type EnergyPlus knows" for i in assignment.empty]
-    problems.extend(
-        f"DayType List {pairs[i][0]!r} assigns {', '.join(days)}, which an earlier DayType List already has "
-        "(a duplicate assignment)"
-        for i, days in assignment.duplicates
-    )
-    if assignment.missing:
-        problems.append(f"Missing some day assignments: {', '.join(assignment.missing)}")
-    return problems
+    return list(_assigned(obj)[2])
 
 
 def _find_matching_day_in_week_compact(obj: IDFObject, applicable_types: set[str]) -> str | None:
@@ -362,7 +380,6 @@ def _find_matching_day_in_week_compact(obj: IDFObject, applicable_types: set[str
     Returns:
         The matching day schedule name, or None if no field assigns the date's day type.
     """
-    pairs = _week_compact_pairs(obj)
-    assignment = assign_day_types(parse_for_day_types(text) for text, _ in pairs)
+    pairs, assignment, _ = _assigned(obj)
     index = assignment.field_for_day_type(specific_day_type(applicable_types))
     return None if index is None else pairs[index][1]

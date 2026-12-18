@@ -212,8 +212,9 @@ def _read_schedule_file(
     separator_name = obj.get("Column Separator")
     separator = "," if separator_name is None else _SEPARATORS.get(str(separator_name), ",")
 
-    # Read and parse the file. Blank lines at the end are not rows.
-    text = fs.read_text(file_path)
+    # Read and parse the file. Blank lines at the end are not rows, and a UTF-8 byte order mark is not
+    # part of the first row: EnergyPlus reads "\ufeff1.0" as 1.0.
+    text = fs.read_text(file_path).removeprefix("\ufeff")
     lines = text.rstrip().splitlines()
 
     values: list[float] = []
@@ -317,9 +318,14 @@ def evaluate_schedule_file(
     Returns:
         The schedule value at the given time.
 
+    Warns:
+        UserWarning: If the file has fewer rows than ``Number of Hours of Data`` (8760 by default) needs.
+            EnergyPlus warns about such a file too, and reads the rows it has.
+
     Raises:
         MalformedScheduleError: If a data row is not a number, ``Minutes per Item`` does not divide 60,
-            or the file has fewer rows than ``Number of Hours of Data`` (8760 by default) needs.
+            or the file has no row for the day evaluated: past its last row EnergyPlus reads memory the
+            file never filled.
     """
     fs = fs or LocalFileSystem()
     cache = cache or _default_cache
@@ -331,15 +337,23 @@ def evaluate_schedule_file(
     required = _required_rows(obj, minutes_per_item)
     values = cache.get_values(obj, fs, base_path)
     if len(values) < required:
-        msg = (
-            f"Schedule:File {obj.name!r} has {len(values)} rows of data, but {required} are needed "
-            f"for its 'Number of Hours of Data' at {minutes_per_item} minutes per item; EnergyPlus stops on it"
+        warnings.warn(
+            f"Schedule:File {obj.name!r} has {len(values)} rows of data, fewer than the {required} its "
+            f"'Number of Hours of Data' needs at {minutes_per_item} minutes per item; EnergyPlus warns and "
+            "reads the rows it has",
+            UserWarning,
+            stacklevel=2,
         )
-        raise MalformedScheduleError(msg)
 
     rows_per_day = MINUTES_PER_DAY // minutes_per_item
     first = _file_day(dt.date(), len(values), rows_per_day) * rows_per_day
     day = tuple(values[first : first + rows_per_day])
+    if len(day) < rows_per_day:
+        msg = (
+            f"Schedule:File {obj.name!r} has no data for {dt.month}/{dt.day}: its {len(values)} rows end before "
+            "that day, and EnergyPlus reads memory the file never filled in their place"
+        )
+        raise MalformedScheduleError(msg)
     minute = min(int(time_to_minutes(dt.time())), MINUTES_PER_DAY - 1)
 
     if minutes_per_item >= 60:
