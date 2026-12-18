@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Sequence
+import warnings
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
 
 from ._surface_types import VERTEX_SURFACE_TYPES as _VERTEX_SURFACE_TYPES
-from ._zones import resolve_zone_name
+from ._zones import resolve_zone_name, warn_if_zones_placed
 
 __all__ = [
     "Polygon2D",
@@ -38,6 +39,7 @@ __all__ = [
     "polygon_difference_2d",
     "polygon_difference_parts_2d",
     "polygon_intersection_2d",
+    "polygon_intersection_parts_2d",
     "rotate_building",
     "set_surface_coords",
     "set_wwr",
@@ -366,6 +368,11 @@ class Polygon3D:
         Uses the same convention as EnergyPlus / eppy: the angle of the
         outward normal projected onto the horizontal plane, measured
         clockwise from north (+Y axis).
+
+        The normal is taken from a counter-clockwise ring in the polygon's
+        own axes; no north axis, zone rotation or clockwise vertex entry is
+        applied. See [get_scene][idfkit.scene.get_scene] for world-frame
+        polygons.
 
         Returns 0.0 for perfectly horizontal surfaces (tilt 0 or 180).
 
@@ -833,6 +840,10 @@ def calculate_surface_tilt(surface: IDFObject) -> float:
 
     0 = facing up (roof), 90 = vertical (wall), 180 = facing down (floor).
 
+    The tilt assumes a counter-clockwise ring: under a ``Clockwise``
+    ``GlobalGeometryRules`` vertex entry direction a roof reads 180 and a
+    floor 0. [get_scene][idfkit.scene.get_scene] resolves the winding.
+
     Examples:
         Verify that an exterior wall is vertical:
 
@@ -863,6 +874,16 @@ def calculate_surface_azimuth(surface: IDFObject) -> float:
     0 = north, 90 = east, 180 = south, 270 = west.  Useful for
     identifying solar exposure for glazing and shading studies.
 
+    !!! warning "Model frame, not true orientation"
+        The azimuth is read from the vertices as entered, assuming a
+        counter-clockwise ring in the model's own axes (+Y = north). It does
+        not apply ``Building.north_axis``, a zone's ``Direction of Relative
+        North`` or a ``Clockwise`` ``GlobalGeometryRules`` vertex entry
+        direction (which reverses it by 180°). For the direction a surface
+        faces in the world, read ``polygon.azimuth`` of its
+        [ResolvedSurface][idfkit.scene.ResolvedSurface] in
+        [get_scene][idfkit.scene.get_scene]``(doc)``.
+
     Examples:
         Confirm a wall faces south (azimuth 180):
 
@@ -887,17 +908,77 @@ def calculate_surface_azimuth(surface: IDFObject) -> float:
     return coords.azimuth if coords else 0.0
 
 
-def _zone_surfaces(doc: AnyIDFDocument, zone: str | IDFObject) -> list[IDFObject]:
-    """Return the ``BuildingSurface:Detailed`` objects of *zone*, refusing an unknown zone."""
+#: Detailed (vertex) surface types that bound a zone, with the surface type each implies; ``None``
+#: means the object states its own ``surface_type``.
+_ZONE_SURFACE_TYPES: dict[str, str | None] = {
+    "BuildingSurface:Detailed": None,
+    "Wall:Detailed": "wall",
+    "Floor:Detailed": "floor",
+    "RoofCeiling:Detailed": "roof",
+}
+
+#: Simplified surface types, which state a length and width instead of vertices and so cannot be
+#: measured here.
+_SIMPLE_ZONE_SURFACE_TYPES = (
+    "Wall:Exterior",
+    "Wall:Adiabatic",
+    "Wall:Interzone",
+    "Wall:Underground",
+    "Roof",
+    "Ceiling:Adiabatic",
+    "Ceiling:Interzone",
+    "Floor:Adiabatic",
+    "Floor:Interzone",
+    "Floor:GroundContact",
+)
+
+
+def _zone_surfaces(doc: AnyIDFDocument, zone: str | IDFObject, *, caller: str = "") -> list[IDFObject]:
+    """Return the detailed surfaces of *zone*, refusing an unknown zone.
+
+    Reads ``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed`` and
+    ``RoofCeiling:Detailed``. Simplified surfaces of the zone carry no vertices; they are skipped
+    with a ``UserWarning`` naming *caller*.
+    """
     key = resolve_zone_name(doc, zone).upper()
-    return [s for s in doc["BuildingSurface:Detailed"] if (getattr(s, "zone_name", None) or "").upper() == key]
+    found: list[IDFObject] = []
+    for object_type in _ZONE_SURFACE_TYPES:
+        if object_type not in doc:
+            continue
+        found.extend(s for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key)
+    skipped: dict[str, int] = {}
+    for object_type in _SIMPLE_ZONE_SURFACE_TYPES:
+        if object_type not in doc:
+            continue
+        count = sum(1 for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key)
+        if count:
+            skipped[object_type] = count
+    if skipped:
+        listed = ", ".join(f"{n} {t}" for t, n in skipped.items())
+        warnings.warn(
+            f"{caller or 'zone geometry'}: zone {resolve_zone_name(doc, zone)!r} has simplified surfaces without "
+            f"vertices ({listed}); they were not counted",
+            UserWarning,
+            stacklevel=3,
+        )
+    return found
+
+
+def _surface_kind(surface: IDFObject) -> str:
+    """The surface's type, lower case: its ``surface_type`` field, or the one its object type implies."""
+    implied = _ZONE_SURFACE_TYPES.get(surface.obj_type)
+    if implied is not None:
+        return implied
+    return (getattr(surface, "surface_type", None) or "").lower()
 
 
 def calculate_zone_floor_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the total floor area of a zone.
 
-    Sums the area of all ``BuildingSurface:Detailed`` objects whose
-    ``surface_type`` is ``"Floor"`` and whose ``zone_name`` matches.
+    Sums the area of the zone's floors: ``BuildingSurface:Detailed``
+    objects whose ``surface_type`` is ``"Floor"``, and ``Floor:Detailed``
+    objects.  Simplified surfaces (``Floor:Adiabatic`` and the like) have
+    no vertices and are skipped with a ``UserWarning``.
 
     Args:
         doc: The document holding the zone.
@@ -930,21 +1011,18 @@ def calculate_zone_floor_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -
         >>> calculate_zone_floor_area(model, "Office")
         20.0
     """
-    total_area = 0.0
+    return _floor_area(_zone_surfaces(doc, zone_name, caller="calculate_zone_floor_area"))
 
-    for surface in _zone_surfaces(doc, zone_name):
-        surface_type = getattr(surface, "surface_type", None) or ""
-        if surface_type and surface_type.lower() == "floor":
-            total_area += calculate_surface_area(surface)
 
-    return total_area
+def _floor_area(surfaces: Sequence[IDFObject]) -> float:
+    return sum(calculate_surface_area(s) for s in surfaces if _surface_kind(s) == "floor")
 
 
 def calculate_zone_ceiling_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the total ceiling/roof area of a zone (eppy compatibility).
 
     Sums the area of all surfaces whose ``surface_type`` is ``"Ceiling"``
-    or ``"Roof"`` in the given zone.
+    or ``"Roof"`` in the given zone, ``RoofCeiling:Detailed`` included.
 
     Args:
         doc: The document holding the zone.
@@ -977,14 +1055,11 @@ def calculate_zone_ceiling_area(doc: AnyIDFDocument, zone_name: str | IDFObject)
         >>> calculate_zone_ceiling_area(model, "Office")
         20.0
     """
-    total_area = 0.0
-
-    for surface in _zone_surfaces(doc, zone_name):
-        surface_type = getattr(surface, "surface_type", None) or ""
-        if surface_type and surface_type.lower() in ("ceiling", "roof"):
-            total_area += calculate_surface_area(surface)
-
-    return total_area
+    return sum(
+        calculate_surface_area(s)
+        for s in _zone_surfaces(doc, zone_name, caller="calculate_zone_ceiling_area")
+        if _surface_kind(s) in ("ceiling", "roof")
+    )
 
 
 def calculate_zone_height(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
@@ -1025,21 +1100,12 @@ def calculate_zone_height(doc: AnyIDFDocument, zone_name: str | IDFObject) -> fl
         >>> calculate_zone_height(model, "Office")
         3.0
     """
-    z_min = float("inf")
-    z_max = float("-inf")
+    return _height(_zone_surfaces(doc, zone_name, caller="calculate_zone_height"))
 
-    for surface in _zone_surfaces(doc, zone_name):
-        coords = get_surface_coords(surface)
-        if coords is None:
-            continue
 
-        for v in coords.vertices:
-            z_min = min(z_min, v.z)
-            z_max = max(z_max, v.z)
-
-    if z_min == float("inf"):
-        return 0.0
-    return z_max - z_min
+def _height(surfaces: Sequence[IDFObject]) -> float:
+    zs = [v.z for s in surfaces if (coords := get_surface_coords(s)) is not None for v in coords.vertices]
+    return max(zs) - min(zs) if zs else 0.0
 
 
 def translate_building(doc: AnyIDFDocument, offset: Vector3D) -> None:
@@ -1087,7 +1153,11 @@ def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | No
     """Rotate all building surfaces around the Z axis.
 
     Only vertex coordinates are modified; ``Building.north_axis`` and
-    ``Zone`` rotation fields are **not** updated.
+    ``Zone`` origin and rotation fields are **not** updated.  In a
+    ``Relative`` model whose zones have a non-zero origin or relative north,
+    each zone then turns in its own frame rather than with the building, so a
+    ``UserWarning`` is raised: call
+    [translate_to_world][idfkit.geometry.translate_to_world] first.
 
     Args:
         doc: The document to modify in-place.
@@ -1096,6 +1166,7 @@ def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | No
         anchor: Point to rotate around.  If ``None``, the origin ``(0, 0, 0)``
             is used.
     """
+    warn_if_zones_placed(doc, "rotate_building")
     if anchor is None:
         anchor = Vector3D.origin()
 
@@ -1107,10 +1178,26 @@ def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | No
 
 
 def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
-    """Calculate the volume of a zone from its surfaces.
+    """Calculate the volume of a zone from its surfaces, as EnergyPlus does.
 
-    Uses the divergence theorem to compute volume from surface polygons.
-    Returns 0.0 if the zone has no surfaces.
+    Reads ``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed`` and
+    ``RoofCeiling:Detailed``. When every edge of every surface is shared with another
+    surface (an enclosed zone) the volume is the divergence-theorem volume of that
+    shell, with upside-down floors and roofs turned over as EnergyPlus turns them.
+    Otherwise a ``UserWarning`` is raised and the volume comes from the first of
+    EnergyPlus's fallbacks that applies:
+
+    1. one floor and one ceiling or roof over the same plan: floor area times the
+       height from the floor to the middle of the ceiling's height range;
+    2. a horizontal floor and vertical walls of a single height: floor area (simplified
+       floors included, by length times width) times that height;
+    3. two walls of equal area facing opposite ways: their area times the distance
+       between their centroids.
+
+    When none applies, EnergyPlus cannot calculate the volume either (it reports a
+    severe error and needs the ``Zone`` volume field); the warning says so and floor
+    area times zone height is returned as an estimate. Returns 0.0 if the zone has no
+    surfaces.
 
     Args:
         doc: The document holding the zone.
@@ -1121,28 +1208,241 @@ def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> fl
             suggests the closest zone names), rather than a silent ``0.0``.
         TypeError: If *zone_name* is an object of another type than ``Zone``.
     """
+    surfaces = _zone_surfaces(doc, zone_name, caller="calculate_zone_volume")
+    # EnergyPlus reverses every ring of a ``Clockwise`` model on input, before it turns over a
+    # floor or roof entered upside down; doing only the second would leave the walls facing in.
+    clockwise = _OrientationFrame.of(doc).clockwise
+    faces = [
+        (Polygon3D(list(reversed(c.vertices))) if clockwise else c, _surface_kind(s))
+        for s in surfaces
+        if (c := get_surface_coords(s)) is not None and c.num_vertices >= 3
+    ]
+    if not faces:
+        return 0.0
+    polygons = [_upright(c, kind) for c, kind in faces]
+    if _edges_closed(polygons) and _vector_area_vanishes(polygons):
+        return _enclosed_volume(polygons)
+
+    name = resolve_zone_name(doc, zone_name)
+    for method, volume in _open_zone_volumes(doc, name, faces):
+        if volume is not None:
+            warnings.warn(
+                f"calculate_zone_volume: the surfaces of zone {name!r} are not a closed shell; returning "
+                f"{method} ({volume:.6g} m3), as EnergyPlus does",
+                UserWarning,
+                stacklevel=2,
+            )
+            return volume
+    estimate = _floor_area(surfaces) * _height(surfaces)
+    warnings.warn(
+        f"calculate_zone_volume: the surfaces of zone {name!r} are not a closed shell and EnergyPlus cannot "
+        f"calculate its volume either (it reports a severe error): enter the Zone's volume; returning floor "
+        f"area x height ({estimate:.6g} m3) as an estimate",
+        UserWarning,
+        stacklevel=2,
+    )
+    return estimate
+
+
+#: How close two vertices are, in metres, to count as one when checking that a zone is enclosed.
+_VERTEX_TOLERANCE = 1e-4
+
+
+def _upright(poly: Polygon3D, kind: str) -> Polygon3D:
+    """*poly* turned over when it is a floor facing up or a roof or ceiling facing down, as EnergyPlus fixes them."""
+    n = poly.normal
+    if (kind == "floor" and n.z > 0.5) or (kind in ("roof", "ceiling") and n.z < -0.5):
+        return Polygon3D(list(reversed(poly.vertices)))
+    return poly
+
+
+def _vector_area_vanishes(polygons: Sequence[Polygon3D]) -> bool:
+    """Whether the outward normals, weighted by area, sum to zero, as they do on a consistently oriented shell."""
+    vector_area = Vector3D(0.0, 0.0, 0.0)
+    for poly in polygons:
+        vector_area = vector_area + poly.normal * poly.area
+    return vector_area.length() <= 1e-5 * sum(p.area for p in polygons)
+
+
+def _edges_closed(polygons: Sequence[Polygon3D]) -> bool:
+    """Whether every edge of every polygon is an edge of exactly one other polygon.
+
+    Edges are first split at any vertex lying on them, so a wall split in two under a whole roof
+    edge still closes, as it does in EnergyPlus.
+    """
+
+    def key(v: Vector3D) -> tuple[int, int, int]:
+        return (round(v.x / _VERTEX_TOLERANCE), round(v.y / _VERTEX_TOLERANCE), round(v.z / _VERTEX_TOLERANCE))
+
+    points = {key(v): v for poly in polygons for v in poly.vertices}
+    counts: dict[frozenset[tuple[int, int, int]], int] = {}
+    for poly in polygons:
+        for a, b in zip(poly.vertices, poly.vertices[1:] + poly.vertices[:1], strict=True):
+            ab = b - a
+            length_sq = ab.dot(ab)
+            if length_sq <= _VERTEX_TOLERANCE**2:
+                continue
+            cuts = [0.0, 1.0]
+            for p in points.values():
+                t = (p - a).dot(ab) / length_sq
+                if 0.0 < t < 1.0 and (a + ab * t - p).length() <= _VERTEX_TOLERANCE:
+                    cuts.append(t)
+            cuts.sort()
+            for t0, t1 in pairwise(cuts):
+                segment = frozenset((key(a + ab * t0), key(a + ab * t1)))
+                if len(segment) == 2:
+                    counts[segment] = counts.get(segment, 0) + 1
+    return all(n == 2 for n in counts.values())
+
+
+def _enclosed_volume(polygons: Sequence[Polygon3D]) -> float:
+    """The divergence-theorem volume of a closed, consistently oriented shell."""
     volume = 0.0
-
-    for surface in _zone_surfaces(doc, zone_name):
-        coords = get_surface_coords(surface)
-        if coords is None or coords.num_vertices < 3:
-            continue
-
-        # Contribution to volume using signed volume of tetrahedra
+    for coords in polygons:
         centroid = coords.centroid
         for i in range(coords.num_vertices):
             v1 = coords.vertices[i]
             v2 = coords.vertices[(i + 1) % coords.num_vertices]
-
-            # Volume of tetrahedron with origin
             volume += v1.dot(v2.cross(centroid)) / 6.0
-
     return abs(volume)
+
+
+def _open_zone_volumes(
+    doc: AnyIDFDocument, zone: str, faces: Sequence[tuple[Polygon3D, str]]
+) -> Iterator[tuple[str, float | None]]:
+    """EnergyPlus's volume fallbacks for a zone that is not enclosed, in the order it tries them.
+
+    Each yields its description and its volume, or ``None`` when it does not apply.
+    """
+    floors = [c for c, kind in faces if kind == "floor"]
+    ceilings = [c for c, kind in faces if kind in ("roof", "ceiling")]
+    walls = [c for c, kind in faces if kind == "wall"]
+
+    def plan(poly: Polygon3D) -> set[tuple[int, int]]:
+        return {(round(v.x / _VERTEX_TOLERANCE), round(v.y / _VERTEX_TOLERANCE)) for v in poly.vertices}
+
+    same_plan = None
+    if len(floors) == 1 and len(ceilings) == 1 and plan(floors[0]) == plan(ceilings[0]):
+        floor_z = sum(v.z for v in floors[0].vertices) / floors[0].num_vertices
+        top = [v.z for v in ceilings[0].vertices]
+        same_plan = floors[0].area * ((max(top) + min(top)) / 2 - floor_z)
+    yield "floor area x height to a ceiling over the same plan", same_plan
+
+    simplified_floor_area = _simplified_floor_area(doc, zone)
+    heights = {round(max(v.z for v in w.vertices) - min(v.z for v in w.vertices), 4) for w in walls}
+    prism = None
+    if (
+        (floors or simplified_floor_area > 0)
+        and all(f.is_horizontal for f in floors)
+        and walls
+        and all(w.is_vertical for w in walls)
+        and len(heights) == 1
+    ):
+        prism = (sum(f.area for f in floors) + simplified_floor_area) * heights.pop()
+    yield "floor area x wall height", prism
+
+    opposite = None
+    for i, a in enumerate(walls):
+        b = next(
+            (
+                b
+                for b in walls[i + 1 :]
+                if a.normal.dot(b.normal) < -0.999 and math.isclose(a.area, b.area, rel_tol=1e-4, abs_tol=1e-6)
+            ),
+            None,
+        )
+        if b is not None:
+            opposite = a.area * (a.centroid - b.centroid).length()
+            break
+    yield "opposite wall area x the distance between them", opposite
+
+
+#: Simplified floor types, whose area is their ``length`` times their ``width``.
+_SIMPLE_FLOOR_TYPES = ("Floor:Adiabatic", "Floor:Interzone", "Floor:GroundContact")
+
+
+def _simplified_floor_area(doc: AnyIDFDocument, zone: str) -> float:
+    """The area of *zone*'s horizontal simplified floors."""
+    total = 0.0
+    for object_type in _SIMPLE_FLOOR_TYPES:
+        if object_type not in doc:
+            continue
+        for s in doc.get_collection(object_type):
+            if (getattr(s, "zone_name", None) or "").upper() != zone.upper():
+                continue
+            tilt = _float_field(s, "tilt_angle") if s.data.get("tilt_angle") not in (None, "") else 180.0
+            if math.isclose(math.sin(math.radians(tilt)), 0.0, abs_tol=0.02):
+                total += _float_field(s, "length") * _float_field(s, "width")
+    return total
 
 
 # ---------------------------------------------------------------------------
 # Window-Wall Ratio (WWR)
 # ---------------------------------------------------------------------------
+
+
+#: ``FenestrationSurface:Detailed`` sub-surface types that [set_wwr][idfkit.geometry.set_wwr] keeps on
+#: the walls it glazes. Everything else on such a wall is glazing it replaces.
+_KEPT_SUBSURFACE_TYPES = frozenset({"DOOR", "GLASSDOOR"})
+
+#: Simplified sub-surface types that sit on a wall. ``Window`` is glazing set_wwr replaces; the doors stay.
+_SIMPLE_WINDOW_TYPE = "Window"
+
+#: Extra horizontal cuts tried, on top of the wall's own vertex heights, when looking for the
+#: largest upright rectangle inside a wall that is not a convex triangle or quadrilateral.
+_RECT_SEARCH_LEVELS = 24
+
+
+@dataclass(frozen=True)
+class _OrientationFrame:
+    """What turns a wall's azimuth in the model's own axes into the direction it faces in the world.
+
+    EnergyPlus reverses rings entered ``Clockwise``, turns each zone by its
+    ``Direction of Relative North`` when the coordinate system is ``Relative``, then turns the whole
+    building clockwise by ``Building.north_axis``. A clockwise turn of the building by θ adds θ to a
+    wall's azimuth, so the world azimuth is a sum. This follows [get_scene][idfkit.scene.get_scene].
+    """
+
+    north_axis: float
+    clockwise: bool
+    relative: bool
+    zone_north: dict[str, float]
+
+    @classmethod
+    def of(cls, doc: AnyIDFDocument) -> _OrientationFrame:
+        rules = doc["GlobalGeometryRules"].first() if "GlobalGeometryRules" in doc else None
+        building = doc["Building"].first() if "Building" in doc else None
+        entry = str((rules.data.get("vertex_entry_direction") if rules else None) or "Counterclockwise")
+        system = str((rules.data.get("coordinate_system") if rules else None) or "Relative")
+        zone_north: dict[str, float] = {}
+        if "Zone" in doc:
+            for zone in doc["Zone"]:
+                zone_north[zone.name.upper()] = _float_field(zone, "direction_of_relative_north")
+        return cls(
+            north_axis=_float_field(building, "north_axis"),
+            clockwise=entry.strip().casefold().startswith("clockwise"),
+            relative=system.strip().casefold() == "relative",
+            zone_north=zone_north,
+        )
+
+    def world_azimuth(self, surface: IDFObject, poly: Polygon3D) -> float:
+        """The azimuth *surface* faces in the world, clockwise from true north."""
+        azimuth = poly.azimuth
+        if self.clockwise:
+            azimuth += 180.0
+        if self.relative:
+            azimuth += self.zone_north.get(str(surface.data.get("zone_name") or "").upper(), 0.0)
+        return (azimuth + self.north_axis) % 360.0
+
+
+def _float_field(obj: IDFObject | None, name: str) -> float:
+    """One numeric field, treating absent, blank and unreadable alike as zero."""
+    if obj is None:
+        return 0.0
+    try:
+        return float(obj.data.get(name) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def set_wwr(  # noqa: C901
@@ -1156,11 +1456,25 @@ def set_wwr(  # noqa: C901
 ) -> list[IDFObject]:
     """Add or replace windows to achieve a target window-wall ratio.
 
-    For each exterior wall matching the filter criteria, a single
-    rectangular sub-surface (``FenestrationSurface:Detailed``) is
-    created whose area equals ``wwr * wall_area``.  Any existing
-    ``FenestrationSurface:Detailed`` sub-surfaces on matching walls are
-    removed first.
+    For each ``BuildingSurface:Detailed`` wall with an ``Outdoors`` boundary
+    condition that matches the filter criteria, a single sub-surface
+    (``FenestrationSurface:Detailed``) is created whose area equals
+    ``wwr * wall_area`` and which lies inside the wall:
+
+    * a convex triangular or quadrilateral wall gets a copy of itself scaled
+      toward its centre (a rectangular wall gets a centred rectangle);
+    * any other wall (a gable, a stepped wall) gets an upright rectangle,
+      the largest one found inside the wall scaled down to the target area.
+      When even that rectangle is smaller than the target area, the wall is
+      skipped with a ``UserWarning`` and its existing glazing is kept.
+
+    On every wall that gets a new window, the existing glazing is removed
+    first: ``FenestrationSurface:Detailed`` windows and simplified ``Window``
+    objects. Doors (``Door``, ``GlassDoor``, simplified ``Door`` and
+    ``GlazedDoor``) are kept, with a ``UserWarning`` when a detailed door
+    overlaps the new window. Walls that are not ``Outdoors`` (interzone,
+    adiabatic, ground) are not touched at all. Objects that referenced a
+    removed window are re-pointed to the wall's new window.
 
     This is the idfkit equivalent of geomeppy's ``idf.set_wwr()``.
 
@@ -1176,7 +1490,11 @@ def set_wwr(  # noqa: C901
             insensitive) are considered.  Defaults to ``"Wall"``.
         orientation: Optional cardinal direction filter — one of
             ``"north"``, ``"south"``, ``"east"``, ``"west"``.  Only
-            walls within *tolerance* degrees of that azimuth are modified.
+            walls facing within *tolerance* degrees of that direction in
+            the world are modified: the wall's azimuth accounts for
+            ``Building.north_axis``, the zone's ``Direction of Relative
+            North`` (in ``Relative`` models) and a ``Clockwise`` vertex
+            entry direction, as EnergyPlus does.
         tolerance: Azimuth tolerance in degrees when *orientation* is
             given.  Defaults to 10°.
 
@@ -1191,39 +1509,13 @@ def set_wwr(  # noqa: C901
         raise ValueError(msg)
 
     azimuth_target = _orientation_to_azimuth(orientation) if orientation else None
+    frame = _OrientationFrame.of(doc)
 
-    # Remove existing fenestration on matching walls
-    existing_fen: list[IDFObject] = []
-    wall_names: set[str] = set()
+    # Plan a window for every matching exterior wall before touching the model, so a wall that
+    # cannot take one keeps the glazing it has.
+    planned: dict[str, tuple[IDFObject, Polygon3D]] = {}
     for wall in doc["BuildingSurface:Detailed"]:
-        if not _wall_matches(wall, surface_type, azimuth_target, tolerance):
-            continue
-        wall_names.add(wall.name.upper())
-
-    # Capture construction names and cross-references before removal
-    wall_constructions: dict[str, str] = {}
-    fen_referrers: dict[str, tuple[str, set[tuple[IDFObject, str]]]] = {}
-    for fen in list(doc["FenestrationSurface:Detailed"]):
-        bsn = getattr(fen, "building_surface_name", None) or ""
-        bsn_upper = bsn.upper()
-        if bsn_upper not in wall_names:
-            continue
-        existing_fen.append(fen)
-        # Preserve construction from the first fenestration per wall
-        fen_construction = getattr(fen, "construction_name", None) or ""
-        if fen_construction and bsn_upper not in wall_constructions:
-            wall_constructions[bsn_upper] = fen_construction
-        # Snapshot objects that reference this fenestration
-        referrers = doc.references.get_referencing_with_fields(fen.name)
-        if referrers:
-            fen_referrers[fen.name.upper()] = (bsn_upper, referrers)
-    for fen in existing_fen:
-        doc.remove(fen)
-
-    # Create new windows
-    new_windows: list[IDFObject] = []
-    for wall in doc["BuildingSurface:Detailed"]:
-        if not _wall_matches(wall, surface_type, azimuth_target, tolerance):
+        if not _wall_matches(wall, surface_type, azimuth_target, tolerance, frame=frame):
             continue
         obc = getattr(wall, "outside_boundary_condition", None) or ""
         if obc.upper() != "OUTDOORS":
@@ -1235,9 +1527,48 @@ def set_wwr(  # noqa: C901
 
         window_poly = _inset_polygon(coords, wwr)
         if window_poly is None:
+            warnings.warn(
+                f"set_wwr: no window of {wwr:.0%} of its area fits inside wall {wall.name!r}; "
+                "the wall was left as it is",
+                UserWarning,
+                stacklevel=2,
+            )
             continue
+        planned[wall.name.upper()] = (wall, window_poly)
 
-        wall_upper = wall.name.upper()
+    # Capture construction names and cross-references of the glazing being replaced
+    replaced: list[IDFObject] = []
+    kept_doors: dict[str, list[IDFObject]] = {}
+    wall_constructions: dict[str, str] = {}
+    fen_referrers: dict[str, tuple[str, set[tuple[IDFObject, str]]]] = {}
+    sub_surfaces: list[IDFObject] = list(doc.get_collection("FenestrationSurface:Detailed"))
+    if _SIMPLE_WINDOW_TYPE in doc:
+        sub_surfaces.extend(doc.get_collection(_SIMPLE_WINDOW_TYPE))
+    for fen in sub_surfaces:
+        bsn_upper = (getattr(fen, "building_surface_name", None) or "").upper()
+        if bsn_upper not in planned:
+            continue
+        fen_type = (str(fen.data.get("surface_type") or "")).upper()
+        if fen.obj_type == "FenestrationSurface:Detailed" and fen_type in _KEPT_SUBSURFACE_TYPES:
+            kept_doors.setdefault(bsn_upper, []).append(fen)
+            continue
+        replaced.append(fen)
+        # Preserve construction from the first fenestration per wall
+        fen_construction = getattr(fen, "construction_name", None) or ""
+        if fen_construction and bsn_upper not in wall_constructions:
+            wall_constructions[bsn_upper] = fen_construction
+        # Snapshot objects that reference this fenestration
+        referrers = doc.references.get_referencing_with_fields(fen.name)
+        if referrers:
+            fen_referrers[fen.name.upper()] = (bsn_upper, referrers)
+    for fen in replaced:
+        doc.remove(fen)
+
+    # Create new windows
+    new_windows: list[IDFObject] = []
+    wall_to_new_win: dict[str, str] = {}
+    for wall_upper, (wall, window_poly) in planned.items():
+        _warn_on_door_overlap(wall, window_poly, kept_doors.get(wall_upper, []))
         win_name = f"{wall.name}_Window"
         win_data: dict[str, Any] = {
             "surface_type": "Window",
@@ -1258,19 +1589,15 @@ def set_wwr(  # noqa: C901
 
         win_obj = doc.add("FenestrationSurface:Detailed", win_name, win_data, validate=False)
         new_windows.append(win_obj)
+        wall_to_new_win[wall_upper] = win_obj.name
 
     # Re-point cross-references from old fenestration names to new windows
-    if fen_referrers:
-        wall_to_new_win: dict[str, str] = {}
-        for win in new_windows:
-            win_bsn = getattr(win, "building_surface_name", None) or ""
-            wall_to_new_win[win_bsn.upper()] = win.name
-        for _old_upper, (wall_upper, referrers) in fen_referrers.items():
-            new_win_name = wall_to_new_win.get(wall_upper)
-            if new_win_name is None:
-                continue
-            for ref_obj, field_name in referrers:
-                setattr(ref_obj, field_name, new_win_name)
+    for _old_upper, (wall_upper, referrers) in fen_referrers.items():
+        new_win_name = wall_to_new_win.get(wall_upper)
+        if new_win_name is None:
+            continue
+        for ref_obj, field_name in referrers:
+            setattr(ref_obj, field_name, new_win_name)
 
     logger.debug("set_wwr: created %d windows at target ratio %.2f", len(new_windows), wwr)
     return new_windows
@@ -1291,8 +1618,14 @@ def _wall_matches(
     surface_type: str,
     azimuth_target: float | None,
     tolerance: float,
+    *,
+    frame: _OrientationFrame | None = None,
 ) -> bool:
-    """Check if a wall matches the surface type and orientation filter."""
+    """Check if a wall matches the surface type and orientation filter.
+
+    With *frame*, the wall's orientation is its world orientation; without it, the model-frame
+    azimuth of its vertices as entered.
+    """
     st = getattr(wall, "surface_type", None) or ""
     if st.upper() != surface_type.upper():
         return False
@@ -1300,7 +1633,7 @@ def _wall_matches(
         coords = get_surface_coords(wall)
         if coords is None:
             return False
-        az = coords.azimuth
+        az = frame.world_azimuth(wall, coords) if frame is not None else coords.azimuth
         diff = abs(az - azimuth_target)
         if diff > 180:
             diff = 360 - diff
@@ -1309,66 +1642,161 @@ def _wall_matches(
     return True
 
 
-def _inset_polygon(wall_poly: Polygon3D, wwr: float) -> Polygon3D | None:
-    """Create a rectangular window polygon inset into a wall polygon.
+def _plane_frame(poly: Polygon3D) -> tuple[Vector3D, Vector3D, Vector3D]:
+    """An origin and two in-plane axes (horizontal, then up-slope) for *poly*.
 
-    The window is centred on the wall and sized so that its area equals
-    ``wwr * wall_area``.  The inset preserves the wall's plane — it
-    simply scales the bounding rectangle toward the centroid.
+    The axes are right-handed with the polygon's normal, so a ring counter-clockwise in them has the
+    polygon's own winding.
     """
-    if wall_poly.num_vertices < 3:
-        return None
-
-    # Build a 2D coordinate system on the wall plane
-    normal = wall_poly.normal
-    # Pick a "horizontal" axis on the wall plane
+    normal = poly.normal
     up = Vector3D(0, 0, 1)
     if abs(normal.dot(up)) > 0.99:
-        # Wall is nearly horizontal — unusual, but handle it
+        # Nearly horizontal — unusual for a wall, but handle it
         up = Vector3D(0, 1, 0)
     right = up.cross(normal).normalize()
     local_up = normal.cross(right).normalize()
+    return poly.centroid, right, local_up
 
-    origin = wall_poly.centroid
 
-    # Project vertices to 2D
-    coords_2d: list[tuple[float, float]] = []
-    for v in wall_poly.vertices:
-        d = v - origin
-        coords_2d.append((right.dot(d), local_up.dot(d)))
+def _project_2d(points: Sequence[Vector3D], frame: tuple[Vector3D, Vector3D, Vector3D]) -> list[tuple[float, float]]:
+    origin, right, local_up = frame
+    return [(right.dot(v - origin), local_up.dot(v - origin)) for v in points]
 
-    # Bounding rectangle in 2D
-    xs = [c[0] for c in coords_2d]
-    ys = [c[1] for c in coords_2d]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
 
-    wall_w = max_x - min_x
-    wall_h = max_y - min_y
-    if wall_w < 1e-6 or wall_h < 1e-6:
+def _inset_polygon(wall_poly: Polygon3D, wwr: float) -> Polygon3D | None:
+    """Create a window polygon of area ``wwr * wall_area`` lying inside a wall polygon.
+
+    A convex triangle or quadrilateral is scaled toward its centre by ``sqrt(wwr)``, which keeps it
+    inside, keeps its winding and, for a rectangle, gives the centred rectangle. Anything else gets
+    an upright rectangle: the largest one found inside the wall, scaled toward its centre to the
+    target area. Returns ``None`` for a degenerate wall, or when that rectangle is smaller than the
+    target area.
+    """
+    if wall_poly.num_vertices < 3:
+        return None
+    wall_area = wall_poly.area
+    if wall_area < 1e-9:
         return None
 
-    # Scale factor: window area = wwr * wall polygon area
-    # We size the window proportional to the bounding rect
-    scale = math.sqrt(wwr)
-    win_w = wall_w * scale
-    win_h = wall_h * scale
+    frame = _plane_frame(wall_poly)
+    coords_2d = _project_2d(wall_poly.vertices, frame)
+    if wall_poly.num_vertices <= 4 and is_convex_2d(coords_2d):
+        centre = wall_poly.centroid
+        k = math.sqrt(wwr)
+        return Polygon3D([centre + (v - centre) * k for v in wall_poly.vertices])
 
+    rect = _largest_upright_rectangle(coords_2d)
+    if rect is None:
+        return None
+    min_x, min_y, max_x, max_y = rect
+    rect_area = (max_x - min_x) * (max_y - min_y)
+    target = wwr * wall_area
+    if rect_area < target * (1.0 + 1e-9):
+        return None
+    k = math.sqrt(target / rect_area)
     cx = (min_x + max_x) / 2.0
     cy = (min_y + max_y) / 2.0
+    hw, hh = (max_x - min_x) * k / 2.0, (max_y - min_y) * k / 2.0
+    # Counter-clockwise in the frame, which is the wall's own winding.
+    win_2d = [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)]
+    origin, right, local_up = frame
+    return Polygon3D([origin + right * u + local_up * v for u, v in win_2d])
 
-    # 2D corners of window (counter-clockwise from bottom-left)
-    hw, hh = win_w / 2.0, win_h / 2.0
-    win_2d = [
-        (cx - hw, cy - hh),
-        (cx + hw, cy - hh),
-        (cx + hw, cy + hh),
-        (cx - hw, cy + hh),
+
+def _cross_section(poly: Sequence[tuple[float, float]], y: float) -> list[tuple[float, float]]:
+    """The x-intervals where the horizontal line at *y* lies inside *poly* (even-odd rule)."""
+    xs: list[float] = []
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y):
+            xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+    xs.sort()
+    return [(xs[k], xs[k + 1]) for k in range(0, len(xs) - 1, 2)]
+
+
+def _intersect_intervals(
+    a: Sequence[tuple[float, float]], b: Sequence[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Intersect two sorted, disjoint interval lists."""
+    out: list[tuple[float, float]] = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if hi > lo:
+            out.append((lo, hi))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _largest_upright_rectangle(poly: Sequence[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    """The largest axis-aligned rectangle found inside a simple 2-D polygon, as ``(x0, y0, x1, y1)``.
+
+    The polygon is cut horizontally at every vertex height plus evenly spaced levels. Between two
+    neighbouring cuts no vertex intervenes, so the inside x-intervals vary linearly and the
+    x-range inside for the whole slab is their intersection at its two ends. Any run of slabs is the
+    intersection of its slabs. The search is exact over rectangles whose top and bottom lie on cuts.
+    """
+    ys = [p[1] for p in poly]
+    lo, hi = min(ys), max(ys)
+    height = hi - lo
+    if height < 1e-9:
+        return None
+    eps = height * 1e-9
+    raw = sorted({*ys, *(lo + height * k / _RECT_SEARCH_LEVELS for k in range(1, _RECT_SEARCH_LEVELS))})
+    levels = [raw[0]]
+    for y in raw[1:]:
+        if y - levels[-1] > eps * 10:
+            levels.append(y)
+    slabs = [
+        _intersect_intervals(_cross_section(poly, y0 + eps), _cross_section(poly, y1 - eps))
+        for y0, y1 in pairwise(levels)
     ]
+    best: tuple[float, float, float, float] | None = None
+    best_area = 0.0
+    for i in range(len(slabs)):
+        feasible = slabs[i]
+        for j in range(i, len(slabs)):
+            if j > i:
+                feasible = _intersect_intervals(feasible, slabs[j])
+            if not feasible:
+                break
+            slab_height = levels[j + 1] - levels[i]
+            for x0, x1 in feasible:
+                area = (x1 - x0) * slab_height
+                if area > best_area:
+                    best_area = area
+                    best = (x0, levels[i], x1, levels[j + 1])
+    return best
 
-    # Project back to 3D
-    window_verts = [origin + right * u + local_up * v for u, v in win_2d]
-    return Polygon3D(window_verts)
+
+def _warn_on_door_overlap(wall: IDFObject, window: Polygon3D, doors: Sequence[IDFObject]) -> None:
+    """Warn when a door kept on *wall* overlaps its new *window* (compared by in-plane bounding boxes)."""
+    if not doors:
+        return
+    frame = _plane_frame(window)
+    win_2d = _project_2d(window.vertices, frame)
+    wx0, wx1 = min(p[0] for p in win_2d), max(p[0] for p in win_2d)
+    wy0, wy1 = min(p[1] for p in win_2d), max(p[1] for p in win_2d)
+    tol = 1e-6
+    for door in doors:
+        door_poly = get_surface_coords(door)
+        if door_poly is None:
+            continue
+        d_2d = _project_2d(door_poly.vertices, frame)
+        dx0, dx1 = min(p[0] for p in d_2d), max(p[0] for p in d_2d)
+        dy0, dy1 = min(p[1] for p in d_2d), max(p[1] for p in d_2d)
+        if dx0 < wx1 - tol and wx0 < dx1 - tol and dy0 < wy1 - tol and wy0 < dy1 - tol:
+            warnings.warn(
+                f"set_wwr: the new window on wall {wall.name!r} overlaps the door {door.name!r}, which was kept",
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1635,32 +2063,122 @@ def polygon_intersection_2d(
     poly_a: Sequence[tuple[float, float]],
     poly_b: Sequence[tuple[float, float]],
 ) -> Polygon2D | None:
-    """Compute the intersection of two 2-D polygons.
+    """Compute the intersection of two simple 2-D polygons as one polygon.
 
-    Uses the Sutherland-Hodgman algorithm.  At least one polygon must be
-    convex (the convex one is used as the clip polygon).  If both are
-    concave the function returns ``None``.
+    Either winding is accepted for both inputs, and the result is
+    counter-clockwise.  Two convex polygons are clipped with
+    Sutherland-Hodgman.  When either polygon is concave the intersection is
+    traced from the planar overlay of both outlines (see
+    [polygon_intersection_parts_2d][idfkit.geometry.polygon_intersection_parts_2d]),
+    so concave-concave pairs such as two L-shaped footprints are supported.
+
+    The intersection of two concave polygons can fall apart into several
+    separate pieces (a rectangle laid across the notch of a U, say).  One ring
+    cannot describe that without a degenerate "bridge" edge, so this function
+    raises instead; use ``polygon_intersection_parts_2d`` to get the pieces.
 
     Returns:
-        The intersection polygon vertices, or ``None`` if disjoint or
-        both polygons are concave.
+        The intersection polygon vertices, or ``None`` if the polygons are
+        disjoint or only touch along edges or at points.
+
+    Raises:
+        ValueError: If the intersection consists of more than one piece.
+
+    Examples:
+        >>> ell = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+        >>> polygon_area_2d(polygon_intersection_2d(ell, ell))
+        64.0
     """
-    a_convex = is_convex_2d(poly_a)
-    b_convex = is_convex_2d(poly_b)
+    if is_convex_2d(poly_a) and is_convex_2d(poly_b):
+        # The clipper reads "inside" as left of each edge, so both rings go counter-clockwise first.
+        result = _sutherland_hodgman(_counter_clockwise(poly_a), _counter_clockwise(poly_b))
+        if len(result) < 3:
+            return None
+        if abs(polygon_area_2d(result)) < 1e-6:
+            return None
+        return result
 
-    if (a_convex and b_convex) or b_convex:
-        result = _sutherland_hodgman(poly_a, poly_b)
-    elif a_convex:
-        result = _sutherland_hodgman(poly_b, poly_a)
-    else:
-        logger.warning("polygon_intersection_2d: both polygons are concave — not supported")
+    parts = polygon_intersection_parts_2d(poly_a, poly_b)
+    if not parts:
         return None
+    if len(parts) == 1:
+        return parts[0]
+    msg = (
+        f"polygon_intersection_2d: the intersection splits into {len(parts)} separate polygons, "
+        "which one simple polygon cannot represent. Use polygon_intersection_parts_2d() to get the pieces."
+    )
+    raise ValueError(msg)
 
-    if len(result) < 3:
-        return None
-    if abs(polygon_area_2d(result)) < 1e-6:
-        return None
-    return result
+
+def _counter_clockwise(poly: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """*poly* as a counter-clockwise ring."""
+    return list(poly) if polygon_area_2d(poly) >= 0 else list(reversed(poly))
+
+
+def polygon_intersection_parts_2d(
+    poly_a: Sequence[tuple[float, float]],
+    poly_b: Sequence[tuple[float, float]],
+) -> list[Polygon2D]:
+    """Intersect two simple 2-D polygons, convex or concave, returning every piece.
+
+    The pieces are simple, counter-clockwise, free of duplicate or
+    coincident vertices, and do not overlap; together they cover exactly
+    ``poly_a & poly_b``.  The intersection of two simple polygons never has a
+    hole, so no piece needs cutting.  Either winding is accepted for both
+    inputs.
+
+    Args:
+        poly_a: First polygon.
+        poly_b: Second polygon.
+
+    Returns:
+        The pieces, largest first.  Empty when the polygons are disjoint or
+        only touch along edges or at points.
+
+    Examples:
+        A rectangle laid across the notch of a U overlaps both of its arms:
+
+        >>> u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        >>> parts = polygon_intersection_parts_2d(u_shape, [(0, 5), (10, 5), (10, 8), (0, 8)])
+        >>> [polygon_area_2d(p) for p in parts]
+        [9.0, 9.0]
+    """
+    a = list(poly_a)
+    b = list(poly_b)
+    if len(a) < 3 or len(b) < 3:
+        return []
+    if max(p[0] for p in a) < min(p[0] for p in b) or max(p[0] for p in b) < min(p[0] for p in a):
+        return []
+    if max(p[1] for p in a) < min(p[1] for p in b) or max(p[1] for p in b) < min(p[1] for p in a):
+        return []
+    xs = [p[0] for p in (*a, *b)]
+    ys = [p[1] for p in (*a, *b)]
+    scale = max(max(xs) - min(xs), max(ys) - min(ys))
+    if scale <= 0:
+        return []
+    tol = 1e-9 * scale
+    probe = 1e-7 * scale
+
+    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for r in (a, b):
+        segments.extend((r[i], r[(i + 1) % len(r)]) for i in range(len(r)))
+    snapper = _PointSnapper(tol)
+    keep = {snapper.snap(p) for r in (a, b) for p in r}
+    fragments = sorted(_split_segments(segments, snapper))
+    points = snapper.points
+    offsets = _probe_offsets(fragments, points, probe)
+
+    def in_both(p: tuple[float, float]) -> bool:
+        return _point_in_polygon_2d(p, a) and _point_in_polygon_2d(p, b)
+
+    order = {p: k for k, p in reversed(list(enumerate(a)))}
+    pieces: list[Polygon2D] = []
+    for ring in _trace_rings(_boundary_edges(fragments, offsets, points, in_both), points):
+        ring = _drop_collinear(ring, points, keep, tol)
+        poly = [points[v] for v in ring]
+        if len(poly) >= 3 and polygon_area_2d(poly) > max(tol * scale, 1e-6):
+            pieces.append(_rotate_to_first_input_vertex(poly, order))
+    return sorted(pieces, key=polygon_area_2d, reverse=True)
 
 
 class _PointSnapper:

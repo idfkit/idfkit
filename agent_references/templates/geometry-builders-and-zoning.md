@@ -43,7 +43,9 @@ Each piece is concave, so there is no `zoning=` argument: every piece is one zon
 
 - `BY_STOREY` (default) — one zone per floor.
 - `CORE_PERIMETER` — core + one perimeter zone per footprint edge, per floor: 4 for a rectangle, 6 for an L, 8 for a U or T, 12 for an H. Zones are named by orientation (`Perimeter_North`; `Perimeter_North_1`, `_2` when several edges face one way). Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m). If the depth leaves no single core inside the footprint (a wing narrower than twice the depth), the story stays one zone and a `UserWarning` says so: lower `perimeter_depth` or use `CUSTOM`.
-- `CUSTOM` — caller supplies `ZoneFootprint` polygons for each floor.
+- `CUSTOM` — caller supplies `ZoneFootprint` polygons for each floor. The zones, not the footprint, are built, so they should tile it: gaps, overlaps or spill-over raise a `UserWarning`. A side shared with several neighbours (a T-junction) is cut at their corners and matched. Passing `custom_zones` with another scheme raises `ValueError`.
+
+A closed ring (last vertex repeating the first, as GeoJSON and shapely write it) and repeated consecutive vertices are dropped from any footprint, so they no longer make zero-area walls.
 
 ```python
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:zoning-schemes"
@@ -51,7 +53,7 @@ Each piece is concave, so there is no `zoning=` argument: every piece is one zon
 
 `create_block` also accepts:
 
-- `air_boundary=True` — apply `Construction:AirBoundary` to all inter-zone walls. Use for open-plan spaces that share air but are still thermally distinct. Needs EnergyPlus 9.2+; on an older document it raises `ValueError` before adding anything.
+- `air_boundary=True` — apply a `Construction:AirBoundary` named `"Air Boundary"` (created when the model has none of that name) to all inter-zone walls. Use for open-plan spaces that share air but are still thermally distinct. Needs EnergyPlus 9.2+; on an older document it raises `ValueError` before adding anything.
 - `base_elevation` — ground floor Z (default 0). When > 0, the ground-floor boundary becomes `Outdoors` instead of `Ground`.
 
 ## Multi-block buildings (setbacks)
@@ -62,7 +64,7 @@ For setback geometries (e.g. a base + tower), call `create_block` twice and link
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:multi-block"
 ```
 
-`link_blocks` finds matching ceiling/floor pairs between blocks and sets their boundary conditions to `Surface` pointing at each other.
+`link_blocks` finds matching ceiling/floor pairs between blocks and sets their boundary conditions to `Surface` pointing at each other. Both sides are split: a roof under several floors becomes one ceiling per floor, and a floor spanning several roofs (a tower on a core-and-perimeter podium) becomes one floor piece per roof, so every link is reciprocal and of equal area. The part of a floor over no roof (a cantilever) stays `Outdoors`, as does the exposed part of a roof. Two concave footprints that overlap in several separate pieces (a bar across the notch of a U) are linked once per piece. `link_blocks(doc, lower, upper)` raises a `UserWarning` when it links nothing.
 
 ## Shading blocks
 
@@ -98,7 +100,7 @@ When a footprint changes and you want to keep one surface but redraw it:
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:split-surface"
 ```
 
-The remainder is always EnergyPlus-safe: no holes and no zero-width slits. When the region sits strictly inside the surface, the remainder would be a frame with a hole, so it is cut into hole-free pieces. The original surface keeps the largest piece, and each other piece becomes a new `"<name> Remainder"` surface that copies its construction, zone and boundary conditions. To get those surfaces back, or to split under several adjacent regions at once (as `link_blocks` does for every floor resting on one roof), use `split_horizontal_surface_by_regions`:
+The remainder is always EnergyPlus-safe: no holes and no zero-width slits. When the region sits strictly inside the surface, the remainder would be a frame with a hole, so it is cut into hole-free pieces. The original surface keeps the largest piece, and each other piece becomes a new `"<name> Remainder"` surface that copies its construction, zone and boundary conditions. To get those surfaces back, or to split under several adjacent regions at once (as `link_blocks` does for every floor resting on one roof), use `split_horizontal_surface_by_regions`. A region that overlaps the surface in several separate pieces raises `ValueError` and changes nothing; pass each piece of `polygon_intersection_parts_2d(footprint, region)` as its own region:
 
 ```python
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:split-surface-regions"

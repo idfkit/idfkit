@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `polygon_intersection_parts_2d()` returned every separate piece of the overlap of two polygons,
+  convex or concave ([#380](https://github.com/idfkit/idfkit/pull/380)).
+
 ### Changed
 
 - **Breaking:** `load_idf` raised `IDFParseError` on text between objects that is not one (`Zone Z0;`,
@@ -18,6 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `UnknownObjectTypeError` for an unknown one instead of checking nothing ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - **Breaking:** `add()` refused a bad type, choice or range inside an extensible group, as it refuses
   one in a field; pass `validate=False` to store it ([#379](https://github.com/idfkit/idfkit/pull/379)).
+- **Breaking:** `polygon_intersection_2d()` raised `ValueError` when the overlap falls apart into
+  several pieces, instead of one ring glued by a bridge edge; use `polygon_intersection_parts_2d()`
+  for those ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `intersect_and_match()` left an overlap unmatched, and listed its surface in
+  `MatchReport.fenestration_conflicts`, when a window or door would have landed on the interior
+  fragment with no partner subsurface ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `view_floor_plan(z_cut=...)` drew a section of only the zones that height cuts, instead of every
+  storey's floor ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- **Breaking:** `create_block` and `ZonedBlock` raise `ValueError` for `custom_zones` without
+  `zoning=ZoningScheme.CUSTOM`, where they were ignored; pass the CUSTOM scheme ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- **Breaking:** `set_wwr(orientation=...)` selects walls by the direction they face in the world, applying
+  `Building.north_axis`, zone relative north and clockwise vertex entry, so a rotated model may glaze
+  other walls ([#380](https://github.com/idfkit/idfkit/pull/380)).
 
 ### Fixed
 
@@ -36,6 +54,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   idfkit's (`idfkit_mcp`), pointing past their code ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - A file whose version is newer than every bundled schema warned that the newest schema was used
   ([#379](https://github.com/idfkit/idfkit/pull/379)).
+- `intersect_and_match()` compared surfaces in world coordinates, so zone origins and rotations
+  under `Relative` geometry no longer paired the wrong walls; it also matched `Wall:Detailed`,
+  `Floor:Detailed`, `RoofCeiling:Detailed` and concave (L- or U-shaped) surfaces ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- Fragments split by `intersect_and_match()` kept `space_name`, `view_factor_to_ground` and every
+  other non-geometry field, and `MatchReport.unmatched_exteriors` counted surfaces with no coplanar
+  neighbour ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `polygon_intersection_2d()` intersected two concave polygons instead of returning `None`, and two
+  clockwise convex ones ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `view_model`, `view_exploded`, `view_normals` and `view_floor_plan` warned, naming them, about
+  objects they could not draw instead of omitting them silently ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `set_wwr` made each window `wwr` times its wall's area and inside it on gable and triangular walls,
+  warning where none fits; it left non-exterior walls and doors alone and replaced simplified `Window`
+  objects instead of adding beside them ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `link_blocks` split the upper floor too, so a floor over several roofs links reciprocally and an
+  overhang stays `Outdoors`; a fully covered roof is no longer left exposed, and overlaps it cannot link
+  warn ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- Footprints given with a closing vertex (a GeoJSON ring) or a repeated vertex built a zero-area wall;
+  those vertices are now dropped ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `CUSTOM` zoning matched walls at T-junctions and warned when the zones do not tile the footprint;
+  `air_boundary=True` created its `"Air Boundary"` construction when another one existed ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `get_scene` reported a `Shading:Zone:Detailed` whose base surface is missing as unresolved
+  (`base-surface-not-found`) instead of placing it in the world frame, and placed windows and zone
+  shading on any base surface type, not only `BuildingSurface:Detailed` ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- Zone floor area, ceiling area, height and volume read `Wall:Detailed`, `Floor:Detailed`,
+  `RoofCeiling:Detailed` and simplified floors, and `calculate_zone_volume` computed an open zone's
+  volume as EnergyPlus 24.1 does, warning where EnergyPlus cannot ([#380](https://github.com/idfkit/idfkit/pull/380)).
+- `rotate_building`, `scale_building` and `bounding_box` warned in `Relative` models whose zones have an
+  origin or relative north, which they do not transform ([#380](https://github.com/idfkit/idfkit/pull/380)).
 
 ## [1.4.1] - 2026-12-18
 

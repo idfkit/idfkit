@@ -115,11 +115,32 @@ _SHADING: Final = (
 )
 _READ: Final = (_HEAT_TRANSFER, _FENESTRATION, *_SHADING)
 
-#: The types a ``building_surface_name`` or a ``base_surface_name`` may name. The schema declares the
-#: ``SurfaceNames`` reference list on the heat transfer surfaces and on nothing else, so a shading
-#: surface is never anyone's parent. Keeping it out of the lookup is what stops a name shared across
-#: the two families from answering a parent lookup with a shading object.
-_PARENTS: Final = (_HEAT_TRANSFER,)
+#: The types a ``building_surface_name`` or a ``base_surface_name`` may name: every type the schema
+#: puts in the ``SurfaceNames`` reference list, which is the heat transfer surfaces and nothing else,
+#: so a shading surface is never anyone's parent. Keeping it out of the lookup is what stops a name
+#: shared across the two families from answering a parent lookup with a shading object.
+#:
+#: A parent only lends its zone, so one whose own geometry this slice does not read (a
+#: ``Wall:Detailed``, a ``Wall:Exterior``) still places its windows and zone shading. MEASURED:
+#: EnergyPlus 24.1.0 put a ``Shading:Zone:Detailed`` and a window on a ``Wall:Detailed`` and on a
+#: ``Wall:Exterior``, in a ``Relative`` zone with an origin and a relative north, at the same world
+#: vertices as the zone frame gives (``tests/fixtures/geometry/zone_shading_on_typed_base_energyplus.eio``).
+_PARENTS: Final = (
+    _HEAT_TRANSFER,
+    "Wall:Detailed",
+    "Floor:Detailed",
+    "RoofCeiling:Detailed",
+    "Wall:Exterior",
+    "Wall:Adiabatic",
+    "Wall:Underground",
+    "Wall:Interzone",
+    "Roof",
+    "Ceiling:Adiabatic",
+    "Ceiling:Interzone",
+    "Floor:GroundContact",
+    "Floor:Adiabatic",
+    "Floor:Interzone",
+)
 
 #: Geometry types this slice does not read, reported rather than skipped. Two families, deferred for
 #: different reasons and reported the same way, because FR-018 is unconditional: every geometry type
@@ -169,7 +190,9 @@ _DEFAULT_RULES: Final = {
     "coordinate_system": "Relative",
 }
 
-Reason = Literal["too-few-vertices", "zone-not-found", "parent-surface-not-found", "no-vertices"]
+Reason = Literal[
+    "too-few-vertices", "zone-not-found", "parent-surface-not-found", "base-surface-not-found", "no-vertices"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,8 +271,9 @@ class UnresolvedObject:
     The reason is an enumeration rather than a message, so that a consumer can group on it and a
     reworded string does not change behaviour.
 
-    ``missing_reference`` names what the object pointed at and the model does not hold, for the two
-    reasons that are a dangling reference. The reason says how to group the failure; it does not say
+    ``missing_reference`` names what the object pointed at and the model does not hold, for the
+    reasons that are a dangling reference (a zone, a fenestration's parent surface, or a
+    ``Shading:Zone:Detailed`` base surface). The reason says how to group the failure; it does not say
     which wall to go and find, and a reader fixing the model needs the name rather than a second
     search through the document. Absent when nothing was referenced, as for an object whose vertex
     list is too short.
@@ -518,9 +542,14 @@ def _resolve_one(
         # Fenestration is stated in its parent's frame, so it resolves against the parent's zone.
         zone_name = _zone_of(parent)
     elif object_type == "Shading:Zone:Detailed":
-        # Attached to a base surface rather than to a zone, so it inherits that surface's zone.
-        base = surfaces_by_name.get(str(surface.data.get("base_surface_name") or "").upper())
-        zone_name = _zone_of(base) if base is not None else ""
+        # Attached to a base surface rather than to a zone, so it inherits that surface's zone. Without
+        # the base surface there is no zone frame to place it in, and placing it in the world frame
+        # would put it somewhere else in a relative model without saying so.
+        base_name = str(surface.data.get("base_surface_name") or "")
+        base = surfaces_by_name.get(base_name.upper())
+        if base is None:
+            return UnresolvedObject(object_type, name, "base-surface-not-found", base_name or None)
+        zone_name = _zone_of(base)
     elif is_shading:
         # Site and building shading are stated in world coordinates and belong to no zone.
         zone_name = ""
@@ -631,7 +660,7 @@ def get_scene(doc: AnyIDFDocument) -> Scene:
     surfaces_by_name: dict[str, IDFObject] = {}
     for object_type in _PARENTS:
         for obj in _objects(doc, object_type):
-            surfaces_by_name[obj.name.upper()] = obj
+            surfaces_by_name.setdefault(obj.name.upper(), obj)
 
     resolved: list[ResolvedSurface] = []
     unresolved: list[UnresolvedObject] = []

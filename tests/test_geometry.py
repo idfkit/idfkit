@@ -36,6 +36,7 @@ from idfkit.geometry import (
     polygon_difference_2d,
     polygon_difference_parts_2d,
     polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     rotate_building,
     set_surface_coords,
     set_wwr,
@@ -490,6 +491,15 @@ class TestPolygonIntersection2D:
         result = polygon_intersection_2d(a, b)
         assert result is None
 
+    @pytest.mark.parametrize(("flip_a", "flip_b"), [(True, False), (False, True), (True, True)])
+    def test_convex_inputs_of_either_winding(self, flip_a: bool, flip_b: bool) -> None:
+        """Clockwise convex rings intersect as their counter-clockwise twins do, as concave ones already did."""
+        a = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+        b = [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)]
+        result = polygon_intersection_2d(a[::-1] if flip_a else a, b[::-1] if flip_b else b)
+        assert result is not None
+        assert polygon_area_2d(result) == pytest.approx(25.0)
+
     def test_concave_subject_convex_clip(self) -> None:
         # L-shape clipped by rectangle
         from idfkit.zoning import footprint_l_shape
@@ -501,10 +511,29 @@ class TestPolygonIntersection2D:
         assert abs(polygon_area_2d(result)) > 0
 
 
-def _assert_clean_ring(poly: list[tuple[float, float]]) -> None:
-    """A ring EnergyPlus accepts: CCW, no repeated vertices, no zero-length or self-crossing edges."""
+def _orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+    return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+
+def _on_segment(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
+    """Whether ``c`` lies on the closed segment ``a``-``b``."""
+    eps = 1e-12
+    return (
+        abs(_orient(a, b, c)) <= eps
+        and min(a[0], b[0]) - eps <= c[0] <= max(a[0], b[0]) + eps
+        and min(a[1], b[1]) - eps <= c[1] <= max(a[1], b[1]) + eps
+    )
+
+
+def _assert_clean_ring(poly: list[tuple[float, float]], *, ccw: bool = True, no_touching: bool = False) -> None:
+    """A ring EnergyPlus accepts: no repeated vertices, no zero-length or self-crossing edges.
+
+    ``ccw`` also requires counter-clockwise winding. ``no_touching`` also rejects two non-adjacent
+    edges that merely touch, so a ring glued along a bridge or slit fails too.
+    """
     assert len(poly) >= 3
-    assert polygon_area_2d(poly) > 0
+    if ccw:
+        assert polygon_area_2d(poly) > 0
     n = len(poly)
     for i in range(n):
         for j in range(i + 1, n):
@@ -515,12 +544,14 @@ def _assert_clean_ring(poly: list[tuple[float, float]]) -> None:
             if i == 0 and j == n - 1:
                 continue
             b1, b2 = poly[j], poly[(j + 1) % n]
-
-            def orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
-                return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-
-            crosses = orient(a1, a2, b1) * orient(a1, a2, b2) < 0 and orient(b1, b2, a1) * orient(b1, b2, a2) < 0
+            crosses = _orient(a1, a2, b1) * _orient(a1, a2, b2) < 0 and _orient(b1, b2, a1) * _orient(b1, b2, a2) < 0
             assert not crosses, f"edges {i} and {j} cross"
+            if no_touching:
+                touches = any(
+                    _on_segment(*seg, pt)
+                    for seg, pt in (((b1, b2), a1), ((b1, b2), a2), ((a1, a2), b1), ((a1, a2), b2))
+                )
+                assert not touches, f"edges {i} and {j} touch"
 
 
 class TestPolygonDifference2D:
@@ -1152,11 +1183,12 @@ class TestCalculateZoneVolume:
         doc.add("Zone", "Box", {})
         # Define 6 faces of a 5x4x3 box
         faces = {
+            # Outward normals throughout, as EnergyPlus requires: the floor faces down.
             "Floor": [
-                (0, 0, 0),
-                (5, 0, 0),
-                (5, 4, 0),
                 (0, 4, 0),
+                (5, 4, 0),
+                (5, 0, 0),
+                (0, 0, 0),
             ],
             "Ceiling": [
                 (0, 0, 3),
@@ -1532,6 +1564,9 @@ _U_2D: _Poly2D = [(0, 0), (9, 0), (9, 9), (6, 9), (6, 3), (3, 3), (3, 9), (0, 9)
 #: A 10 x 10 square around a 2 x 2 courtyard, joined by a doubled bridge edge (area 96).
 _KEYHOLE_2D: _Poly2D = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0), (4, 4), (4, 6), (6, 6), (6, 4), (4, 4)]
 #: Two triangles touching at a single doubled vertex (area 8).
+# A 10 x 10 U with a 4 m wide, 7 m deep notch, and a bar crossing the notch so it overlaps the U in two pieces.
+_U_NOTCHED_2D: _Poly2D = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+_NOTCH_BAR_2D: _Poly2D = [(0, 5), (10, 5), (10, 8), (0, 8)]
 _PINCHED_2D: _Poly2D = [(0, 0), (4, 0), (2, 2), (4, 4), (0, 4), (2, 2)]
 #: Two triangles pinched at the origin on the same side of it, so the ring turns convexly across their gap (area 12.5).
 _PINCHED_SAME_SIDE_2D: _Poly2D = [(0, 0), (-4, 1), (-3, -3), (0, 0), (-1, -2), (4, -2)]
@@ -1617,12 +1652,51 @@ class TestTriangulate2D:
 
 
 class TestPolygonIntersection2DEdgeCases:
-    def test_both_concave_returns_none(self) -> None:
-        """Both polygons concave: returns None (lines 1350-1354)."""
+    def test_both_concave_intersected(self) -> None:
+        """Two overlapping L-shapes intersect to the L-shaped overlap."""
         l1 = [(0, 0), (5, 0), (5, 3), (3, 3), (3, 5), (0, 5)]
         l2 = [(1, 1), (6, 1), (6, 4), (4, 4), (4, 6), (1, 6)]
         result = polygon_intersection_2d(l1, l2)
-        assert result is None
+        assert result is not None
+        assert polygon_area_2d(result) == pytest.approx(12.0)
+        _assert_clean_ring(result, no_touching=True)
+
+    def test_identical_concave_polygons(self) -> None:
+        ell = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+        result = polygon_intersection_2d(ell, list(reversed(ell)))
+        assert result is not None
+        assert abs(polygon_area_2d(result)) == pytest.approx(64.0)
+        _assert_clean_ring(result, ccw=False, no_touching=True)
+
+    def test_disconnected_overlap_raises(self) -> None:
+        """A rectangle across a U's notch overlaps it in two pieces: never glued into one ring."""
+        with pytest.raises(ValueError, match="polygon_intersection_parts_2d"):
+            polygon_intersection_2d(_U_NOTCHED_2D, _NOTCH_BAR_2D)
+        with pytest.raises(ValueError, match="polygon_intersection_parts_2d"):
+            polygon_intersection_2d(_NOTCH_BAR_2D, _U_NOTCHED_2D)
+
+    def test_parts_of_disconnected_overlap(self) -> None:
+        parts = polygon_intersection_parts_2d(_U_NOTCHED_2D, _NOTCH_BAR_2D)
+        assert len(parts) == 2
+        assert [polygon_area_2d(p) for p in parts] == [pytest.approx(9.0), pytest.approx(9.0)]
+        for p in parts:
+            _assert_clean_ring(p, no_touching=True)
+
+    def test_parts_both_concave_disconnected(self) -> None:
+        u_down = [(0, 0), (3, 0), (3, 7), (7, 7), (7, 0), (10, 0), (10, 10), (0, 10)]
+        parts = polygon_intersection_parts_2d(_U_NOTCHED_2D, u_down)
+        # The two 3 m wide outer columns, each 10 m tall.
+        assert len(parts) == 2
+        assert sum(polygon_area_2d(p) for p in parts) == pytest.approx(60.0)
+        for p in parts:
+            _assert_clean_ring(p, no_touching=True)
+
+    def test_parts_disjoint_and_convex(self) -> None:
+        a = [(0, 0), (5, 0), (5, 5), (0, 5)]
+        assert polygon_intersection_parts_2d(a, [(10, 10), (15, 10), (15, 15), (10, 15)]) == []
+        parts = polygon_intersection_parts_2d(a, [(2, 2), (8, 2), (8, 8), (2, 8)])
+        assert len(parts) == 1
+        assert polygon_area_2d(parts[0]) == pytest.approx(9.0)
 
     def test_a_convex_b_concave(self) -> None:
         """When polygon A is convex and B is concave, arguments are swapped for intersection."""

@@ -110,7 +110,7 @@ calculate_zone_volume(doc, zone_name)
 calculate_zone_volume(doc, doc["Zone"]["Office"])  # the Zone object works too
 ```
 
-Zone volume is computed from the bounding surfaces — it works for any prismatic and most non-prismatic geometries.
+Zone volume is computed from the bounding surfaces (`BuildingSurface:Detailed`, `Wall:Detailed`, `Floor:Detailed`, `RoofCeiling:Detailed`) as EnergyPlus computes it: the enclosed volume when every surface edge is shared with another surface. When the shell is open (no roof, an omitted interzone wall) it warns and uses EnergyPlus's fallbacks in its order: floor area × height to a ceiling over the same plan, floor area × wall height (simplified floors counted by length × width), then opposite wall area × the distance between them. When none applies, EnergyPlus itself stops with a severe error unless the `Zone` volume is entered; idfkit warns and returns floor area × height as an estimate. Simplified surfaces (`Wall:Exterior`, `Floor:Adiabatic`, …) have no vertices and are skipped with a warning.
 
 Each helper takes the zone's name (any case) or the `Zone` object. A name no `Zone` has raises `ObjectNotFoundError` (a `KeyError`) with the closest zone names, as `doc["Zone"][name]` does, rather than returning `0.0`.
 
@@ -124,7 +124,7 @@ rotate_building(doc, angle_deg=15.0)  # rotate about Z, anchor=origin
 rotate_building(doc, angle_deg=15.0, anchor=Vector3D(50, 50, 0))
 ```
 
-These walk every `BuildingSurface:Detailed`, `Shading:*`, and `FenestrationSurface:Detailed` and transform vertices in place. Zone origins update too.
+These walk every `BuildingSurface:Detailed`, `Shading:*`, and `FenestrationSurface:Detailed` and transform vertices in place. Zone origins, zone relative north and `Building.north_axis` are **not** updated. In a `Relative` model whose zones have a non-zero origin or relative north, `rotate_building`, `scale_building` and `bounding_box` therefore warn (`UserWarning`): call `translate_to_world(doc)` first to work in world coordinates.
 
 ## Window-to-wall ratio (WWR)
 
@@ -140,11 +140,11 @@ for orientation, ratio in [("North", 0.3), ("South", 0.5), ("East", 0.4), ("West
     set_wwr(doc, wwr=ratio, orientation=orientation)
 ```
 
-`wwr` is a single float in the open interval `(0, 1)`. The existing windows on matched walls are removed; new `FenestrationSurface:Detailed` objects are inserted with the target ratio, centred on each wall.
+`wwr` is a single float in the open interval `(0, 1)`. Only `Outdoors` walls are touched. On each, the existing windows (detailed and simplified `Window`) are removed and one new `FenestrationSurface:Detailed` of area `wwr × wall area` is inserted inside the wall: a convex triangle or quadrilateral wall gets a scaled copy of itself, any other shape (a gable) an upright rectangle; a wall where no such rectangle fits is skipped with a `UserWarning`. Doors are kept (a warning flags one the new window overlaps). `orientation=` selects by true orientation: it applies `Building.north_axis`, zone relative north (in `Relative` models) and a `Clockwise` vertex entry direction. `calculate_surface_azimuth` does not; it reads the model frame. For world-frame azimuths use `get_scene(doc)`.
 
 ## Surface matching
 
-`intersect_and_match()` finds coplanar, oppositely-facing surfaces from adjacent zones that overlap and **splits** them as needed into congruent matched fragments (interior `Surface` boundary, cross-referenced) plus exterior remainders. A single long wall shared with several smaller neighbouring zones is split into one matched fragment per neighbour. It works for walls and horizontal floor/ceiling pairs alike, returns a typed `MatchReport`, and accepts a `MatchOptions` for tuning tolerances and scope. Detailed windows are re-homed onto the fragment that contains them; a window straddling a cut leaves that surface unsplit and is recorded in `report.fenestration_conflicts` (never silently clipped). `intersect_match()` is a void-returning shorthand that runs it with default options.
+`intersect_and_match()` finds coplanar, oppositely-facing surfaces from adjacent zones that overlap and **splits** them as needed into congruent matched fragments (interior `Surface` boundary, cross-referenced) plus exterior remainders. A single long wall shared with several smaller neighbouring zones is split into one matched fragment per neighbour. It works for walls and horizontal floor/ceiling pairs alike, returns a typed `MatchReport`, and accepts a `MatchOptions` for tuning tolerances and scope. It reads `BuildingSurface:Detailed`, `Wall:Detailed`, `Floor:Detailed` and `RoofCeiling:Detailed` (not the simplified vertex-less types), compares them in world coordinates (zone origins and `direction_of_relative_north` apply under `Relative` `GlobalGeometryRules`) and writes each fragment back in its own zone's frame, as the source's object type with every non-geometry field copied. Concave outlines (two L-shaped floor plates) match too; an overlap that falls apart into several pieces gives one matched pair per piece. Detailed windows are re-homed onto the fragment that contains them; a window straddling a cut leaves that surface unsplit, and a window or door that would land on a matched interior fragment (which would need a partner subsurface) leaves that overlap unmatched. Both are recorded in `report.fenestration_conflicts` (never silently clipped). `report.unmatched_exteriors` counts every eligible surface left without a match. `intersect_match()` is a void-returning shorthand that runs it with default options.
 
 ```python
 from idfkit import MatchOptions, intersect_and_match, intersect_match
@@ -176,6 +176,7 @@ from idfkit import (
     polygon_intersection_2d,
     polygon_difference_2d,
 )
+from idfkit.geometry import polygon_intersection_parts_2d
 
 a = [(0, 0), (10, 0), (10, 5), (0, 5)]
 b = [(5, 0), (15, 0), (15, 5), (5, 5)]
@@ -185,9 +186,14 @@ polygon_area_2d(a)  # 50.0
 polygon_contains_2d(a, inner)  # True (every vertex of inner is inside a)
 polygon_intersection_2d(a, b)  # overlapping rectangle
 polygon_difference_2d(a, b)  # a minus b: [(0, 0), (5, 0), (5, 5), (0, 5)]
+
+# A bar across a U's notch overlaps both arms: two pieces, so use the parts form.
+u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+bar = [(0, 5), (10, 5), (10, 8), (0, 8)]
+polygon_intersection_parts_2d(u_shape, bar)  # two 3 x 3 squares, largest first
 ```
 
-These take 2D `(x, y)` tuples (not `Vector3D`) because the typical use is on building footprints in plan view.
+These take 2D `(x, y)` tuples (not `Vector3D`) because the typical use is on building footprints in plan view. `polygon_intersection_2d` accepts convex and concave outlines alike; when the overlap of two concave outlines falls apart into several pieces it raises `ValueError` (one ring cannot hold them) and `polygon_intersection_parts_2d` returns the pieces instead.
 
 `polygon_difference_2d` returns one clean, counter-clockwise, simple polygon with no duplicate or coincident vertices, ready for `create_block`. The subtracted polygon may cross the outer boundary, sit flush with a corner, or extend outside it. A single ring cannot describe a result with a hole (the subtracted polygon strictly inside) or a result in several pieces, so `polygon_difference_2d` raises `ValueError` for those. Use `polygon_difference_parts_2d` from `idfkit.geometry` there. It subtracts any number of polygons and returns hole-free pieces, largest first, each one a valid EnergyPlus surface outline or `create_block` footprint. Building each piece with its own `create_block` call leaves the walls along the cuts as exterior walls; `create_courtyard_block` (in `idfkit.zoning`) builds the pieces as zones of one block so those walls are paired interior walls:
 

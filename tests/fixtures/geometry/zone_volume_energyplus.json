@@ -1,0 +1,2913 @@
+{
+  "_source": "EnergyPlus 24.1.0 runs (design-day only) of single-zone models built with idfkit; eio_volume is the Volume column of the eio 'Zone Information' line (Zone volume autocalculated), err_volume_method / err_severe are the CalculateZoneVolume lines of eplusout.err.",
+  "cases": {
+    "a_closed": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": null,
+      "err_severe": null
+    },
+    "b_noroof": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor is horizontal, the walls are vertical, and the wall heights are all the same.",
+      "err_severe": null
+    },
+    "c2_no_roof_floor": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the opposite wall area times the distance between them method",
+      "err_severe": null
+    },
+    "c_no_NS": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor and ceiling are the same except for the z-coordinates.",
+      "err_severe": null
+    },
+    "d_adiabatic_floor": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [
+        {
+          "type": "Floor:Adiabatic",
+          "name": "Z_Floor",
+          "tilt_angle": 180.0,
+          "length": 10.0,
+          "width": 8.0
+        }
+      ],
+      "eio_volume": 240.0,
+      "err_volume_method": null,
+      "err_severe": null
+    },
+    "e_relative_origin": {
+      "zone_origin": [
+        50.0,
+        20.0,
+        6.0
+      ],
+      "zone_relative_north": 30.0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": null,
+      "err_severe": null
+    },
+    "d2_adiabatic_floor_noroof": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [
+        {
+          "type": "Floor:Adiabatic",
+          "name": "Z_Floor",
+          "tilt_angle": 180.0,
+          "length": 10.0,
+          "width": 8.0
+        }
+      ],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor is horizontal, the walls are vertical, and the wall heights are all the same.",
+      "err_severe": null
+    },
+    "g1_shed_noE_noN": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ],
+            [
+              10.0,
+              8.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 320.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor and ceiling are the same except for the z-coordinates.",
+      "err_severe": null
+    },
+    "g2_shed_noE_noN_noRoof": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 10.0,
+      "err_volume_method": "not calculated and an error exists.",
+      "err_severe": "For zone: Z it is not possible to calculate the volume from the surrounding surfaces so either provide the volume value or define all the surfaces to fully enclose the zone."
+    },
+    "g3_shed_noRoof": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              5.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              5.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 320.0,
+      "err_volume_method": "calculated using the opposite wall area times the distance between them method",
+      "err_severe": null
+    },
+    "g4_shed_noE": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ],
+            [
+              10.0,
+              8.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              5.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 320.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor and ceiling are the same except for the z-coordinates.",
+      "err_severe": null
+    },
+    "g_shed_closed": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ],
+            [
+              10.0,
+              8.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              5.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              5.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 320.0,
+      "err_volume_method": null,
+      "err_severe": null
+    },
+    "i2_tjunction_noroof": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S1",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              5.0,
+              0.0,
+              0.0
+            ],
+            [
+              5.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S2",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              5.0,
+              0.0,
+              3.0
+            ],
+            [
+              5.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor is horizontal, the walls are vertical, and the wall heights are all the same.",
+      "err_severe": null
+    },
+    "i_tjunction_closed": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S1",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              5.0,
+              0.0,
+              0.0
+            ],
+            [
+              5.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S2",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              5.0,
+              0.0,
+              3.0
+            ],
+            [
+              5.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": null,
+      "err_severe": null
+    },
+    "k2_only_floor_roof": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor and ceiling are the same except for the z-coordinates.",
+      "err_severe": null
+    },
+    "k3_roof_smaller_noN": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              6.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              6.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor is horizontal, the walls are vertical, and the wall heights are all the same.",
+      "err_severe": null
+    },
+    "k_noroof_nofloor_noW": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": "calculated using the opposite wall area times the distance between them method",
+      "err_severe": null
+    },
+    "g2big": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "F",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              20.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              20.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              20.0,
+              0.0,
+              0.0
+            ],
+            [
+              20.0,
+              0.0,
+              5.0
+            ]
+          ]
+        },
+        {
+          "name": "W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 10.0,
+      "err_volume_method": "not calculated and an error exists.",
+      "err_severe": "For zone: Z it is not possible to calculate the volume from the surrounding surfaces so either provide the volume value or define all the surfaces to fully enclose the zone."
+    },
+    "opp_offset": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              14.0,
+              8.0,
+              3.0
+            ],
+            [
+              14.0,
+              8.0,
+              0.0
+            ],
+            [
+              4.0,
+              8.0,
+              0.0
+            ],
+            [
+              4.0,
+              8.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 268.33,
+      "err_volume_method": "calculated using the opposite wall area times the distance between them method",
+      "err_severe": null
+    },
+    "opp_unequal": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              4.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              4.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 10.0,
+      "err_volume_method": "not calculated and an error exists.",
+      "err_severe": "For zone: Z it is not possible to calculate the volume from the surrounding surfaces so either provide the volume value or define all the surfaces to fully enclose the zone."
+    },
+    "pent_noW": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "F",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              5.0,
+              12.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "R",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              4.6
+            ],
+            [
+              5.0,
+              12.0,
+              5.4
+            ],
+            [
+              0.0,
+              8.0,
+              4.6
+            ]
+          ]
+        },
+        {
+          "name": "W0",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "W1",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              4.6
+            ]
+          ]
+        },
+        {
+          "name": "W2",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              4.6
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              5.0,
+              12.0,
+              0.0
+            ],
+            [
+              5.0,
+              12.0,
+              5.4
+            ]
+          ]
+        },
+        {
+          "name": "W3",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              5.0,
+              12.0,
+              5.4
+            ],
+            [
+              5.0,
+              12.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              4.6
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 420.0,
+      "err_volume_method": "calculated using the floor area times ceiling height method where the floor and ceiling are the same except for the z-coordinates.",
+      "err_severe": null
+    },
+    "flipped_roof": {
+      "zone_origin": [
+        0,
+        0,
+        0
+      ],
+      "zone_relative_north": 0,
+      "surfaces": [
+        {
+          "name": "Z_Floor",
+          "surface_type": "Floor",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_Roof",
+          "surface_type": "Roof",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_S",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              0.0,
+              3.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_E",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              0.0,
+              3.0
+            ],
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              10.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_N",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              10.0,
+              8.0,
+              3.0
+            ],
+            [
+              10.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              8.0,
+              3.0
+            ]
+          ]
+        },
+        {
+          "name": "Z_W",
+          "surface_type": "Wall",
+          "vertices": [
+            [
+              0.0,
+              8.0,
+              3.0
+            ],
+            [
+              0.0,
+              8.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              3.0
+            ]
+          ]
+        }
+      ],
+      "simplified": [],
+      "eio_volume": 240.0,
+      "err_volume_method": null,
+      "err_severe": null
+    }
+  }
+}
