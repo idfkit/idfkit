@@ -23,8 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `expand_objects()` returned EnergyPlus 8.9–9.4 models unexpanded and `simulate()` skipped their
   Slab and Basement preprocessors, because those releases' schemas record no IDD group ([#378](https://github.com/idfkit/idfkit/pull/378)).
-- `IDFDocument.get_zone_surfaces()` kept up to 32 schemas alive in a cache, so
-  `SchemaManager.clear_cache()` could not free them ([#378](https://github.com/idfkit/idfkit/pull/378)).
+- `IDFDocument.get_zone_surfaces()`, the simulation cache's file-field lookup and stub verification
+  kept schemas alive in caches, so `SchemaManager.clear_cache()` could not free them ([#378](https://github.com/idfkit/idfkit/pull/378)).
 - `migrate()` and `async_migrate()` raised `MigrationError` when a step's output was not at its target
   version (e.g. returned unchanged), instead of reporting success ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - `write_epjson` raised `DuplicateObjectError` for two objects of one type sharing a blank name instead
