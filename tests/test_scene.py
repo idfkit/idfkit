@@ -874,3 +874,39 @@ class TestAgainstTheEngine:
         second: Scene = get_scene(load_idf(source))
         assert [s.name for s in first.surfaces] == [s.name for s in second.surfaces]
         assert first.bounds == second.bounds
+
+
+class TestZoneShadingWithMissingBaseSurface:
+    def test_zone_shading_naming_a_missing_base_surface_is_unresolved(self) -> None:
+        from idfkit import create_block, footprint_rectangle
+
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
+        create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
+        doc.getobject("Zone", "A").x_origin = 100.0
+        v = [
+            {"vertex_x_coordinate": x, "vertex_y_coordinate": y, "vertex_z_coordinate": 3}
+            for x, y in [(0, 0), (10, 0), (10, -2), (0, -2)]
+        ]
+        doc.add(
+            "Shading:Zone:Detailed",
+            "Good",
+            base_surface_name="A Wall 1",
+            number_of_vertices=4,
+            vertices=v,
+            validate=False,
+        )
+        doc.add(
+            "Shading:Zone:Detailed",
+            "Typo",
+            base_surface_name="A Wal 1",
+            number_of_vertices=4,
+            vertices=v,
+            validate=False,
+        )
+        scene = get_scene(doc)
+        assert [s.name for s in scene.surfaces if s.is_shading] == ["Good"]
+        (unresolved,) = scene.unresolved
+        assert unresolved.name == "Typo"
+        assert unresolved.reason == "base-surface-not-found"
+        assert unresolved.missing_reference == "A Wal 1"
