@@ -363,28 +363,41 @@ class TestParserEdgeCases:
         assert len(doc) == 1  # Only a Version object, no other objects
         assert "Version" in doc
 
-    def test_epjson_with_non_dict_value(self, tmp_path: Path) -> None:
-        """Test that non-dict values in the object type are skipped."""
-        data = {
-            "Version": {"Version 1": {"version_identifier": "24.1"}},
-            "Zone": "not a dict",
-        }
+    @pytest.mark.parametrize(
+        ("zone_value", "obj_name"),
+        [
+            pytest.param("not a dict", None, id="string-type-value"),
+            pytest.param([{"name": "Z1"}], None, id="list-type-value"),
+            pytest.param({"Z1": {}, "Z2": "not a dict"}, "Z2", id="string-object"),
+            pytest.param({"Z1": {}, "Z3": None}, "Z3", id="null-object"),
+        ],
+    )
+    def test_epjson_with_non_dict_value_raises_in_strict_parsing(
+        self, tmp_path: Path, zone_value: object, obj_name: str | None
+    ) -> None:
+        """A type or object whose value is not a JSON object is not a model EnergyPlus reads."""
+        data = {"Version": {"Version 1": {"version_identifier": "24.1"}}, "Zone": zone_value}
         filepath = tmp_path / "bad.epJSON"
         filepath.write_text(json.dumps(data))
-        doc = parse_epjson(filepath)
-        # Zone should be skipped because its value is not a dict
-        assert len(doc["Zone"]) == 0
+        with pytest.raises(IDFParseError, match="Zone") as exc_info:
+            parse_epjson(filepath)
+        assert exc_info.value.diagnostics[0].obj_type == "Zone"
+        assert exc_info.value.diagnostics[0].obj_name == obj_name
 
-    def test_epjson_with_non_dict_object(self, tmp_path: Path) -> None:
-        """Test that non-dict individual objects are skipped."""
+    def test_epjson_with_non_dict_value_warns_without_strict_parsing(self, tmp_path: Path) -> None:
+        """Without strict parsing a non-object value is skipped, loudly."""
         data = {
             "Version": {"Version 1": {"version_identifier": "24.1"}},
-            "Zone": {"Z1": "not a dict"},
+            "Zone": {"Z1": {}, "Z2": "not a dict"},
+            "Material": ["not a dict"],
         }
         filepath = tmp_path / "bad_obj.epJSON"
         filepath.write_text(json.dumps(data))
-        doc = parse_epjson(filepath)
-        assert len(doc["Zone"]) == 0
+        with pytest.warns(UserWarning, match="Z2") as record:
+            doc = parse_epjson(filepath, strict_parsing=False)
+        assert any("Material" in str(w.message) for w in record)
+        assert [z.name for z in doc["Zone"]] == ["Z1"]
+        assert len(doc["Material"]) == 0
 
     def test_iter_idf_objects_strips_comments(self, tmp_path: Path) -> None:
         """iter_idf_objects should not produce phantom objects from comments."""
