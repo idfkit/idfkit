@@ -97,6 +97,13 @@ def _splitlines_no_ff(source: str) -> list[str]:
     return _LINE_RE.findall(source)
 
 
+def _eppy_field(keyword: str) -> str:
+    """The idfkit spelling of an eppy field keyword (``Specific_Heat`` is ``specific_heat``)."""
+    from ..objects import to_python_name
+
+    return to_python_name(keyword)
+
+
 def _end_col(node: ast.expr) -> int:
     """Best-effort end column offset for a node."""
     if node.end_col_offset is not None:
@@ -255,6 +262,10 @@ def _passes_validate_false(node: ast.Call) -> bool:
 
 # Keywords of IDFDocument.add() that are its own parameters, not fields, and of IDFCollection.add().
 _DOCUMENT_ADD_PARAMS = frozenset({"name", "fields", "validate"})
+#: Keywords of eppy's ``newidfobject()`` that are not fields, case-folded (``Name`` is the name).
+_NEWIDFOBJECT_PARAMS = frozenset({"name", "validate"})
+#: eppy's methods that read a collection by the object type they take first.
+_EPPY_TYPE_READERS = frozenset({"getobject", "popidfobject", "removeallidfobjects"})
 _COLLECTION_ADD_PARAMS = frozenset({"name", "validate"})
 
 
@@ -494,7 +505,104 @@ class _LiteralVisitor(ast.NodeVisitor):
             self._handle_add_call(node, node.func)
         elif self._has_idfkit_import and isinstance(node.func, ast.Attribute) and node.func.attr == "get_collection":
             self._handle_get_collection_call(node, node.func)
+        elif self._has_idfkit_import and isinstance(node.func, ast.Attribute) and node.func.attr == "newidfobject":
+            self._handle_newidfobject_call(node, node.func)
+        elif self._has_idfkit_import and isinstance(node.func, ast.Attribute) and node.func.attr in _EPPY_TYPE_READERS:
+            self._handle_eppy_type_reader(node, node.func)
         self.generic_visit(node)
+
+    # ------------------------------------------------------------------
+    # Pattern: eppy's doc.getobject("Zone", ...), popidfobject, removeallidfobjects
+    # ------------------------------------------------------------------
+    def _handle_eppy_type_reader(self, node: ast.Call, func: ast.Attribute) -> None:
+        """An eppy method that reads a collection by type, as ``doc["Zone"]`` does."""
+        arg: ast.expr | None = node.args[0] if node.args else None
+        if arg is None:
+            arg = next((kw.value for kw in node.keywords if kw.arg == "obj_type"), None)
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return
+        self.literals.append(
+            ExtractedLiteral(
+                value=arg.value,
+                kind=LiteralKind.OBJECT_TYPE,
+                line=arg.lineno,
+                col=arg.col_offset,
+                end_col=_end_col(arg),
+                call=func.attr,
+                receiver=self._receiver_text(func.value),
+                releases=self._releases(func.value),
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Pattern: eppy's doc.newidfobject("ZONE", Name="Office", X_Origin=0)
+    # ------------------------------------------------------------------
+    def _handle_newidfobject_call(self, node: ast.Call, func: ast.Attribute) -> None:
+        """eppy's ``newidfobject()``: an object type, then fields by keyword, as ``add()`` takes them.
+
+        Its keywords take eppy's spelling (``Specific_Heat``) as well as idfkit's; only those
+        already in idfkit's spelling are checked as field names (``C006``), since eppy's
+        punctuation-free aliases are resolved at run time. It does not validate by default, so
+        its choice values are reported only as ``C002``.
+        """
+        if not node.args:
+            return
+        first_arg = node.args[0]
+        if not (isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str)):
+            return
+        receiver = func.value
+        obj_type = first_arg.value
+        receiver_text = self._receiver_text(receiver)
+        releases = self._releases(receiver)
+        # Like the document's add(), it raises UnknownObjectTypeError for a type no release has.
+        on_document = self._receiver(receiver, self._scope)[0] == "document"
+        self.literals.append(
+            ExtractedLiteral(
+                value=obj_type,
+                kind=LiteralKind.OBJECT_TYPE,
+                line=first_arg.lineno,
+                col=first_arg.col_offset,
+                end_col=_end_col(first_arg),
+                call="newidfobject",
+                receiver=receiver_text,
+                releases=releases,
+                in_idfkit_add=on_document,
+            )
+        )
+        for kw in node.keywords:
+            if kw.arg is None or kw.arg.casefold() in _NEWIDFOBJECT_PARAMS:
+                continue
+            python_spelling = kw.arg.islower()
+            field = kw.arg if python_spelling else _eppy_field(kw.arg)
+            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                self.literals.append(
+                    ExtractedLiteral(
+                        value=kw.value.value,
+                        kind=LiteralKind.CHOICE_VALUE,
+                        line=kw.value.lineno,
+                        col=kw.value.col_offset,
+                        end_col=_end_col(kw.value),
+                        obj_type=obj_type,
+                        field_name=field,
+                        receiver=receiver_text,
+                        releases=releases,
+                    )
+                )
+            if python_spelling:
+                self.literals.append(
+                    ExtractedLiteral(
+                        value=kw.arg,
+                        kind=LiteralKind.FIELD_NAME,
+                        line=kw.lineno,
+                        col=kw.col_offset,
+                        end_col=kw.col_offset + len(kw.arg.encode()),
+                        obj_type=obj_type,
+                        receiver=receiver_text,
+                        releases=releases,
+                        in_idfkit_add=True,
+                        keyword=True,
+                    )
+                )
 
     # ------------------------------------------------------------------
     # Pattern: something.get_collection("ObjectType")

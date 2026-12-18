@@ -528,3 +528,44 @@ class TestNumericFieldValue:
     def test_a_choice_field_keeps_its_wording(self) -> None:
         (found,) = _check('doc = new_document()\ndoc.add("Zone", "D", zone_inside_convection_algorithm="Bogus")\n')
         assert found.startswith("C006:Choice value 'Bogus'")
+
+
+class TestEppyMethods:
+    """eppy's methods take the object type first, as add() and get_collection() do, and are checked."""
+
+    _V23 = (23, 1, 0)
+    _V24 = (24, 1, 0)
+
+    def _codes(self, body: str) -> list[tuple[int, str]]:
+        source = _IMP + "doc = load_idf('m.idf')\n" + textwrap.dedent(body)
+        return [(d.line, d.code) for d in check_compatibility(source, "t.py", [self._V23, self._V24])]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            'doc.newidfobject("DISTRICTHEATING", Name="x")',
+            'doc.getobject("DistrictHeating", "x")',
+            'doc.popidfobject("DistrictHeating", 0)',
+            'doc.removeallidfobjects("DistrictHeating")',
+        ],
+    )
+    def test_type_missing_in_a_target_is_c001(self, call: str) -> None:
+        assert self._codes(call + "\n") == [(3, "C001")]
+
+    def test_newidfobject_misspelt_type_is_c006(self) -> None:
+        (found,) = _check('doc = new_document()\ndoc.newidfobject("Zoen", Name="Office")\n')
+        assert found.startswith("C006:")
+        assert "did you mean 'Zone'?" in found
+
+    def test_newidfobject_unknown_field_is_c006(self) -> None:
+        (found,) = _check('doc = new_document()\ndoc.newidfobject("Zone", Name="A", ceiling_hieght=3.0)\n')
+        assert found.startswith("C006:")
+        assert "'ceiling_hieght'" in found
+
+    def test_newidfobject_eppy_field_spelling_is_not_reported(self) -> None:
+        body = 'doc = new_document()\ndoc.newidfobject("Material", Name="M", Specific_Heat=1400, Thickness=0.1)\n'
+        assert _check(body) == []
+
+    def test_unrelated_getobject_without_idfkit_is_not_read(self) -> None:
+        source = 'registry.getobject("DistrictHeating", "x")\n'
+        assert check_compatibility(source, "t.py", [self._V23, self._V24]) == []
