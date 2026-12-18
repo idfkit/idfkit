@@ -36,6 +36,7 @@ from idfkit.geometry import (
     polygon_difference_2d,
     polygon_difference_parts_2d,
     polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     rotate_building,
     set_surface_coords,
     set_wwr,
@@ -1611,18 +1612,97 @@ class TestTriangulate2D:
         assert polygon_area_2d([clockwise[a], clockwise[b], clockwise[c]]) < 0
 
 
+def _assert_simple(poly: list[tuple[float, float]]) -> None:
+    """No repeated vertex and no two non-adjacent edges touching (so no bridge/slit)."""
+    n = len(poly)
+    assert len(set(poly)) == n
+
+    def cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    def touch(
+        p1: tuple[float, float], p2: tuple[float, float], q1: tuple[float, float], q2: tuple[float, float]
+    ) -> bool:
+        d1, d2 = cross(q1, q2, p1), cross(q1, q2, p2)
+        d3, d4 = cross(p1, p2, q1), cross(p1, p2, q2)
+        if ((d1 > 1e-12 and d2 < -1e-12) or (d1 < -1e-12 and d2 > 1e-12)) and (
+            (d3 > 1e-12 and d4 < -1e-12) or (d3 < -1e-12 and d4 > 1e-12)
+        ):
+            return True
+
+        def on(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
+            return (
+                abs(cross(a, b, c)) <= 1e-12
+                and min(a[0], b[0]) - 1e-12 <= c[0] <= max(a[0], b[0]) + 1e-12
+                and (min(a[1], b[1]) - 1e-12 <= c[1] <= max(a[1], b[1]) + 1e-12)
+            )
+
+        return on(q1, q2, p1) or on(q1, q2, p2) or on(p1, p2, q1) or on(p1, p2, q2)
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if j == i + 1 or (i == 0 and j == n - 1):
+                continue
+            assert not touch(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]), f"edges {i} and {j} touch"
+
+
 # ---------------------------------------------------------------------------
 # polygon_intersection_2d edge cases
 # ---------------------------------------------------------------------------
 
 
 class TestPolygonIntersection2DEdgeCases:
-    def test_both_concave_returns_none(self) -> None:
-        """Both polygons concave: returns None (lines 1350-1354)."""
+    def test_both_concave_intersected(self) -> None:
+        """Two overlapping L-shapes intersect to the L-shaped overlap."""
         l1 = [(0, 0), (5, 0), (5, 3), (3, 3), (3, 5), (0, 5)]
         l2 = [(1, 1), (6, 1), (6, 4), (4, 4), (4, 6), (1, 6)]
         result = polygon_intersection_2d(l1, l2)
-        assert result is None
+        assert result is not None
+        assert polygon_area_2d(result) == pytest.approx(12.0)
+        _assert_simple(result)
+
+    def test_identical_concave_polygons(self) -> None:
+        ell = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+        result = polygon_intersection_2d(ell, list(reversed(ell)))
+        assert result is not None
+        assert abs(polygon_area_2d(result)) == pytest.approx(64.0)
+        _assert_simple(result)
+
+    def test_disconnected_overlap_raises(self) -> None:
+        """A rectangle across a U's notch overlaps it in two pieces: never glued into one ring."""
+        u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        rect = [(0, 5), (10, 5), (10, 8), (0, 8)]
+        with pytest.raises(ValueError, match="polygon_intersection_parts_2d"):
+            polygon_intersection_2d(u_shape, rect)
+        with pytest.raises(ValueError, match="polygon_intersection_parts_2d"):
+            polygon_intersection_2d(rect, u_shape)
+
+    def test_parts_of_disconnected_overlap(self) -> None:
+        u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        rect = [(0, 5), (10, 5), (10, 8), (0, 8)]
+        parts = polygon_intersection_parts_2d(u_shape, rect)
+        assert len(parts) == 2
+        assert [polygon_area_2d(p) for p in parts] == [pytest.approx(9.0), pytest.approx(9.0)]
+        for p in parts:
+            _assert_simple(p)
+
+    def test_parts_both_concave_disconnected(self) -> None:
+        u_up = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        u_down = [(0, 0), (3, 0), (3, 7), (7, 7), (7, 0), (10, 0), (10, 10), (0, 10)]
+        parts = polygon_intersection_parts_2d(u_up, u_down)
+        # The two 3 m wide outer columns, each 10 m tall.
+        assert len(parts) == 2
+        assert sum(polygon_area_2d(p) for p in parts) == pytest.approx(60.0)
+        for p in parts:
+            assert polygon_area_2d(p) > 0
+            _assert_simple(p)
+
+    def test_parts_disjoint_and_convex(self) -> None:
+        a = [(0, 0), (5, 0), (5, 5), (0, 5)]
+        assert polygon_intersection_parts_2d(a, [(10, 10), (15, 10), (15, 15), (10, 15)]) == []
+        parts = polygon_intersection_parts_2d(a, [(2, 2), (8, 2), (8, 8), (2, 8)])
+        assert len(parts) == 1
+        assert polygon_area_2d(parts[0]) == pytest.approx(9.0)
 
     def test_a_convex_b_concave(self) -> None:
         """When polygon A is convex and B is concave, arguments are swapped for intersection."""

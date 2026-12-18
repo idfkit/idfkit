@@ -1624,3 +1624,82 @@ class TestViewNormalsFullCoverage:
         assert isinstance(fig, go.Figure)
         cones = [t for t in fig.data if isinstance(t, go.Cone)]
         assert len(cones) == 1
+
+
+# ---------------------------------------------------------------------------
+# What the views could not draw is reported, not dropped silently
+# ---------------------------------------------------------------------------
+
+_VIEWS = ["view_model", "view_exploded", "view_normals", "view_floor_plan"]
+
+
+def _view(name: str) -> object:
+    import idfkit.visualization.model as model
+
+    return getattr(model, name)
+
+
+class TestUndrawnGeometryWarns:
+    @pytest.mark.parametrize("view", _VIEWS)
+    def test_unattempted_types_warn(self, multi_zone_doc, view: str) -> None:  # type: ignore[no-untyped-def]
+        pytest.importorskip("plotly.graph_objects")
+        multi_zone_doc.add(
+            "Wall:Exterior",
+            "Simple",
+            {"zone_name": "ZoneA", "azimuth_angle": 0, "tilt_angle": 90, "length": 5, "height": 3},
+            validate=False,
+        )
+        with pytest.warns(UserWarning, match=r"Wall:Exterior \(1\)"):
+            _view(view)(multi_zone_doc)  # type: ignore[operator]
+
+    @pytest.mark.parametrize("view", _VIEWS)
+    def test_unresolved_surfaces_warn(self, multi_zone_doc, view: str) -> None:  # type: ignore[no-untyped-def]
+        pytest.importorskip("plotly.graph_objects")
+        multi_zone_doc.add(
+            "BuildingSurface:Detailed",
+            "Orphan",
+            {
+                "surface_type": "Wall",
+                "zone_name": "NoSuchZone",
+                "outside_boundary_condition": "Outdoors",
+                "vertices": [
+                    {"vertex_x_coordinate": 0.0, "vertex_y_coordinate": 9.0, "vertex_z_coordinate": 3.0},
+                    {"vertex_x_coordinate": 0.0, "vertex_y_coordinate": 9.0, "vertex_z_coordinate": 0.0},
+                    {"vertex_x_coordinate": 5.0, "vertex_y_coordinate": 9.0, "vertex_z_coordinate": 0.0},
+                ],
+            },
+            validate=False,
+        )
+        with pytest.warns(UserWarning, match=r"Orphan.*zone-not-found"):
+            _view(view)(multi_zone_doc)  # type: ignore[operator]
+
+    @pytest.mark.parametrize("view", _VIEWS)
+    def test_fully_drawn_model_does_not_warn(self, multi_zone_doc, view: str) -> None:  # type: ignore[no-untyped-def]
+        import warnings
+
+        pytest.importorskip("plotly.graph_objects")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _view(view)(multi_zone_doc)  # type: ignore[operator]
+
+
+class TestFloorPlanCut:
+    def test_z_cut_shows_only_the_storey_it_cuts(self) -> None:
+        pytest.importorskip("plotly.graph_objects")
+        from idfkit.visualization.model import view_floor_plan
+        from idfkit.zoning import create_block, footprint_rectangle
+
+        doc = new_document(version=(24, 1, 0))
+        create_block(doc, "B", footprint_rectangle(10, 10), floor_to_floor=3.0, num_stories=2)
+        floor_z = {s.name: s.polygon.vertices[0].z for s in get_scene(doc).surfaces if s.surface_type == "Floor"}
+
+        def drawn(z_cut: float) -> set[str]:
+            fig = view_floor_plan(doc, z_cut=z_cut)
+            return {t.text.split("</b>")[0].removeprefix("<b>") for t in fig.data}
+
+        low = drawn(1.5)
+        assert {n for n in low if n in floor_z} == {n for n, z in floor_z.items() if z == 0.0}
+        assert all("Story 1" in n for n in low)
+        high = drawn(4.5)
+        assert {n for n in high if n in floor_z} == {n for n, z in floor_z.items() if z == 3.0}
+        assert all("Story 2" in n for n in high)

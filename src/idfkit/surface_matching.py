@@ -29,12 +29,18 @@ The algorithm is dependency-free and convex-preserving:
 
 The remainder is computed with a convex-cutter *onion difference* built entirely
 on half-plane clipping, so every output piece stays convex (EnergyPlus-friendly
-and window-safe). A concave cutter or subject (rare) is ear-clipped into
-triangles first.
+and window-safe). A concave cutter or subject is ear-clipped into triangles
+first, so the remainder of a concave surface comes back as several convex
+pieces. Overlaps are traced exactly instead (see
+[polygon_intersection_parts_2d][idfkit.geometry.polygon_intersection_parts_2d]):
+two concave outlines (two L-shaped floor plates, say) match as one, possibly
+concave, fragment, and an overlap that falls apart into several pieces gives
+one matched pair per piece.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 from dataclasses import dataclass, field
@@ -52,6 +58,7 @@ from .geometry import (
     polygon_area_2d,
     polygon_contains_2d,
     polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     set_surface_coords,
     triangulate_2d,
 )
@@ -118,10 +125,14 @@ class MatchReport:
         fragments_created: Number of *new* surfaces added (kept originals are
             not counted).
         slivers_dropped: Number of below-tolerance fragments discarded.
-        fenestration_conflicts: Names of surfaces left unsplit because a
-            window/door straddled a cut line (never silently clipped).
+        fenestration_conflicts: Names of surfaces whose windows or doors
+            stopped a match or a split: a subsurface that straddled a cut line
+            (never silently clipped), or one that would have ended up on an
+            interior ``Surface``-boundary fragment with no partner subsurface
+            on the other side. Those overlaps are left unmatched.
         unmatched_exteriors: Number of eligible surfaces that ended up with no
-            matched fragment (remained fully exterior).
+            matched fragment, including those with no coplanar neighbour at
+            all. Surfaces named in ``fenestration_conflicts`` are not counted.
     """
 
     pairs_matched: int = 0
@@ -359,6 +370,46 @@ def _canonical_normal(n: Vector3D) -> Vector3D:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _ZoneFrame:
+    """Map between a zone's stated (local) coordinates and world coordinates.
+
+    Under ``GlobalGeometryRules`` ``Relative`` coordinates EnergyPlus rotates a
+    surface by its zone's ``direction_of_relative_north`` and then translates
+    it by the zone origin (the same rule [get_scene][idfkit.scene.get_scene]
+    applies). Under ``World`` coordinates this is the identity. The building's
+    north axis turns every surface alike, so it does not affect matching and
+    is not applied.
+    """
+
+    angle_deg: float = 0.0
+    origin: Vector3D = field(default_factory=Vector3D.origin)
+
+    @property
+    def is_identity(self) -> bool:
+        return self.angle_deg == 0.0 and self.origin == Vector3D.origin()
+
+    def to_world(self, p: Vector3D) -> Vector3D:
+        if self.is_identity:
+            return p
+        return p.rotate_z(-self.angle_deg) + self.origin
+
+    def to_local(self, p: Vector3D) -> Vector3D:
+        if self.is_identity:
+            return p
+        q = (p - self.origin).rotate_z(self.angle_deg)
+        return Vector3D(round(q.x, 10), round(q.y, 10), round(q.z, 10))
+
+    def poly_to_world(self, poly: Polygon3D) -> Polygon3D:
+        return poly if self.is_identity else Polygon3D([self.to_world(v) for v in poly.vertices])
+
+    def poly_to_local(self, poly: Polygon3D) -> Polygon3D:
+        return poly if self.is_identity else Polygon3D([self.to_local(v) for v in poly.vertices])
+
+
+_IDENTITY = _ZoneFrame()
+
+
 @dataclass
 class _Surf:
     obj: IDFObject
@@ -367,6 +418,7 @@ class _Surf:
     centroid: Vector3D
     zone: str
     surface_type: str
+    zone_frame: _ZoneFrame = _IDENTITY
 
 
 @dataclass
@@ -405,6 +457,18 @@ def intersect_and_match(doc: AnyIDFDocument, options: MatchOptions | None = None
     A single surface abutting several neighbours is split into one matched
     fragment per neighbour. The document is modified in place.
 
+    ``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed`` and
+    ``RoofCeiling:Detailed`` surfaces are matched (the simplified, vertex-less
+    surface types are not). Surfaces are compared in world coordinates: under
+    ``Relative`` ``GlobalGeometryRules`` each zone's origin and
+    ``direction_of_relative_north`` are applied first, and every fragment is
+    written back in its own zone's frame. A new fragment has its source
+    surface's object type and copies all of its non-geometry fields.
+
+    An overlap is left unmatched, and its surface named in
+    ``MatchReport.fenestration_conflicts``, when a window or door would end up
+    on the interior fragment: no partner subsurface is created for it.
+
     Args:
         doc: The document to modify.
         options: Tolerances and scope; defaults to [MatchOptions][idfkit.surface_matching.MatchOptions].
@@ -425,8 +489,12 @@ def intersect_and_match(doc: AnyIDFDocument, options: MatchOptions | None = None
     surfs = _collect_surfaces(doc, opts)
     clusters = _cluster_by_plane(surfs, opts)
 
+    matched: set[int] = set()
     for cluster in clusters:
-        _process_cluster(doc, cluster, opts, report)
+        matched |= _process_cluster(doc, cluster, opts, report)
+
+    conflicts = set(report.fenestration_conflicts)
+    report.unmatched_exteriors = sum(1 for s in surfs if id(s.obj) not in matched and s.obj.name not in conflicts)
 
     logger.debug(
         "intersect_and_match: %d pairs, %d split, %d new fragments, %d slivers, %d conflicts",
@@ -439,25 +507,87 @@ def intersect_and_match(doc: AnyIDFDocument, options: MatchOptions | None = None
     return report
 
 
-def _collect_surfaces(doc: AnyIDFDocument, opts: MatchOptions) -> list[_Surf]:
-    result: list[_Surf] = []
-    for obj in doc["BuildingSurface:Detailed"]:
-        st = (getattr(obj, "surface_type", None) or "").upper()
-        if st not in opts.surface_classes:
-            continue
-        poly = get_surface_coords(obj)
-        if poly is None:
-            continue
-        result.append(
-            _Surf(
-                obj=obj,
-                normal=poly.normal,
-                verts=list(poly.vertices),
-                centroid=poly.centroid,
-                zone=(getattr(obj, "zone_name", None) or ""),
-                surface_type=st,
-            )
+def _zone_frames(doc: AnyIDFDocument) -> dict[str, _ZoneFrame]:
+    """Each zone's local-to-world mapping, keyed by upper-cased zone name.
+
+    Empty under ``World`` coordinates, where zone origins and rotations do not
+    apply. ``Relative`` is EnergyPlus's default when ``GlobalGeometryRules``
+    does not say.
+    """
+    rules = next(iter(doc["GlobalGeometryRules"]), None)
+    system = str((rules.data.get("coordinate_system") if rules is not None else None) or "Relative")
+    if system.casefold() != "relative":
+        return {}
+    frames: dict[str, _ZoneFrame] = {}
+    for zone in doc["Zone"]:
+        frame = _ZoneFrame(
+            angle_deg=_number(zone, "direction_of_relative_north"),
+            origin=Vector3D(_number(zone, "x_origin"), _number(zone, "y_origin"), _number(zone, "z_origin")),
         )
+        if not frame.is_identity:
+            frames[zone.name.upper()] = frame
+    return frames
+
+
+def _number(obj: IDFObject, name: str) -> float:
+    value = obj.data.get(name)
+    try:
+        return float(value) if value not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+#: Heat-transfer surface types stated by vertices. The three typed forms carry the
+#: same fields as ``BuildingSurface:Detailed`` minus ``surface_type``, which their
+#: object type implies.
+_SURFACE_OBJECT_TYPES: tuple[str, ...] = (
+    "BuildingSurface:Detailed",
+    "Wall:Detailed",
+    "Floor:Detailed",
+    "RoofCeiling:Detailed",
+)
+_IMPLIED_CLASS = {"Wall:Detailed": "WALL", "Floor:Detailed": "FLOOR"}
+
+
+def _surface_class(obj: IDFObject) -> str:
+    """The uppercase surface class used by ``MatchOptions.surface_classes``.
+
+    ``RoofCeiling:Detailed`` counts as ``ROOF`` when it faces the outdoors and
+    as ``CEILING`` otherwise.
+    """
+    if obj.obj_type == "BuildingSurface:Detailed":
+        return (getattr(obj, "surface_type", None) or "").upper()
+    if obj.obj_type == "RoofCeiling:Detailed":
+        bc = (getattr(obj, "outside_boundary_condition", None) or "").upper()
+        return "ROOF" if bc == "OUTDOORS" else "CEILING"
+    return _IMPLIED_CLASS.get(obj.obj_type, "")
+
+
+def _collect_surfaces(doc: AnyIDFDocument, opts: MatchOptions) -> list[_Surf]:
+    frames = _zone_frames(doc)
+    result: list[_Surf] = []
+    for obj_type in _SURFACE_OBJECT_TYPES:
+        for obj in doc.get_collection(obj_type):
+            st = _surface_class(obj)
+            if st not in opts.surface_classes:
+                continue
+            local = get_surface_coords(obj)
+            if local is None:
+                continue
+            zone = getattr(obj, "zone_name", None) or ""
+            zone_frame = frames.get(zone.upper(), _IDENTITY)
+            poly = zone_frame.poly_to_world(local)
+            result.append(
+                _Surf(
+                    obj=obj,
+                    normal=poly.normal,
+                    verts=list(poly.vertices),
+                    centroid=poly.centroid,
+                    zone=zone,
+                    surface_type=st,
+                    zone_frame=zone_frame,
+                )
+            )
     return result
 
 
@@ -478,10 +608,10 @@ def _cluster_by_plane(surfs: list[_Surf], opts: MatchOptions) -> list[list[_Surf
         if not placed:
             clusters.append([s])
             reps.append((cn, offset))
-    return [c for c in clusters if len(c) >= 2]
+    return clusters
 
 
-def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptions, report: MatchReport) -> None:
+def _project_cluster(cluster: list[_Surf], opts: MatchOptions) -> tuple[_PlaneFrame, list[_ProjSurf]]:
     normal = _canonical_normal(cluster[0].normal)
     all_verts = [v for s in cluster for v in s.verts]
     frame = _build_frame(normal, all_verts)
@@ -495,28 +625,55 @@ def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptio
         side = 1 if s.normal.dot(normal) >= 0 else -1
         plane_offset = s.centroid.dot(normal)
         projected.append(_ProjSurf(s, _ensure_ccw(poly2d), side, plane_offset))
+    return frame, projected
 
+
+def _note_conflict(report: MatchReport, name: str) -> None:
+    if name and name not in report.fenestration_conflicts:
+        report.fenestration_conflicts.append(name)
+
+
+def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptions, report: MatchReport) -> set[int]:
+    """Match one plane cluster; return the ids of the surfaces that received a matched fragment."""
+    frame, projected = _project_cluster(cluster, opts)
     plus = [p for p in projected if p.side > 0]
     minus = [p for p in projected if p.side < 0]
     if not plus or not minus:
-        return
+        return set()
 
     regions, region_drops = _build_regions(plus, minus, opts)
     report.slivers_dropped += region_drops
+    regions, blocked_hosts = _drop_fenestrated_regions(doc, regions, frame, opts)
+    for name in blocked_hosts:
+        _note_conflict(report, name)
     if not regions:
-        return
+        return set()
 
-    # Resolve window-straddle conflicts by cancelling all regions touching a
-    # conflicted surface, then recomputing, until stable.
+    surviving, frags_by_surf, conflicted, remainder_drops = _resolve_straddles(doc, projected, regions, frame, opts)
+    report.slivers_dropped += remainder_drops
+    for name in sorted(p.surf.obj.name for p in projected if id(p.surf.obj) in conflicted):
+        _note_conflict(report, name)
+
+    _emit(doc, projected, surviving, frags_by_surf, frame, opts, report, conflicted)
+    return {
+        sid for sid, frags in frags_by_surf.items() if sid not in conflicted and any(f.kind == "matched" for f in frags)
+    }
+
+
+def _resolve_straddles(
+    doc: AnyIDFDocument,
+    projected: list[_ProjSurf],
+    regions: list[_Region],
+    frame: _PlaneFrame,
+    opts: MatchOptions,
+) -> tuple[list[_Region], dict[int, list[_Frag]], set[int], int]:
+    """Cancel every region touching a surface whose window straddles a cut, recomputing until stable."""
     conflicted: set[int] = set()
-    surviving: list[_Region] = []
-    frags_by_surf: dict[int, list[_Frag]] = {}
-    remainder_drops = 0
     while True:
         surviving = [
             r for r in regions if id(r.plus.surf.obj) not in conflicted and id(r.minus.surf.obj) not in conflicted
         ]
-        frags_by_surf = {}
+        frags_by_surf: dict[int, list[_Frag]] = {}
         remainder_drops = 0
         for p in projected:
             frags, dropped = _fragments_for(p, surviving, opts)
@@ -524,19 +681,8 @@ def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptio
             remainder_drops += dropped
         new_conflicts = _detect_conflicts(doc, projected, frags_by_surf, frame, opts, conflicted)
         if not new_conflicts:
-            break
+            return surviving, frags_by_surf, conflicted, remainder_drops
         conflicted |= new_conflicts
-    report.slivers_dropped += remainder_drops
-
-    for name in sorted({_name_of(p, conflicted) for p in projected if id(p.surf.obj) in conflicted}):
-        if name:
-            report.fenestration_conflicts.append(name)
-
-    _emit(doc, projected, surviving, frags_by_surf, frame, opts, report, conflicted)
-
-
-def _name_of(p: _ProjSurf, conflicted: set[int]) -> str:
-    return p.surf.obj.name if id(p.surf.obj) in conflicted else ""
 
 
 def _build_regions(plus: list[_ProjSurf], minus: list[_ProjSurf], opts: MatchOptions) -> tuple[list[_Region], int]:
@@ -549,18 +695,94 @@ def _build_regions(plus: list[_ProjSurf], minus: list[_ProjSurf], opts: MatchOpt
                 continue
             if _bbox_disjoint(p.poly2d, m.poly2d):
                 continue
-            inter = polygon_intersection_2d(p.poly2d, m.poly2d)
-            if inter is None:
-                continue
-            inter = _clean_poly(list(inter))
-            if len(inter) < 3:
-                continue
-            if abs(_signed_area(inter)) < opts.min_area or _min_edge_len(inter) < opts.min_edge:
-                dropped += 1
-                continue
-            regions.append(_Region(rid, p, m, _ensure_ccw(inter)))
-            rid += 1
+            # One region per connected piece: two concave outlines can overlap in several.
+            for piece in _intersection_parts(p.poly2d, m.poly2d):
+                inter = _clean_poly(piece)
+                if len(inter) < 3:
+                    continue
+                if abs(_signed_area(inter)) < opts.min_area or _min_edge_len(inter) < opts.min_edge:
+                    dropped += 1
+                    continue
+                regions.append(_Region(rid, p, m, _ensure_ccw(inter)))
+                rid += 1
     return regions, dropped
+
+
+_SIMPLE_FENESTRATION = frozenset({"WINDOW", "DOOR", "GLAZEDDOOR"})
+
+
+def _drop_fenestrated_regions(
+    doc: AnyIDFDocument, regions: list[_Region], frame: _PlaneFrame, opts: MatchOptions
+) -> tuple[list[_Region], list[str]]:
+    """Drop overlap regions that would put a window or door on an interior surface.
+
+    Matching turns the overlap into a ``Surface``-boundary pair, and EnergyPlus
+    then needs every subsurface on it to have a partner subsurface on the other
+    side. None is created, so a region is skipped when a
+    ``FenestrationSurface:Detailed`` on either side overlaps it (one that
+    already names an ``outside_boundary_condition_object`` is left alone), or
+    when either side carries a simple ``Window``/``Door``/``GlazedDoor``, whose
+    position cannot be located against the region.
+
+    Returns the surviving regions and the names of the surfaces whose
+    subsurfaces blocked a region, in order of first appearance.
+    """
+    cache: dict[int, _Openings] = {}
+    kept: list[_Region] = []
+    blocked: list[str] = []
+    for r in regions:
+        hit = False
+        for side in (r.plus, r.minus):
+            key = id(side.surf.obj)
+            if key not in cache:
+                cache[key] = _openings(doc, side, frame, opts)
+            has_simple, polys = cache[key]
+            if has_simple or any(_overlap_area(r.overlap, w) > opts.min_area for w in polys):
+                hit = True
+                if side.surf.obj.name not in blocked:
+                    blocked.append(side.surf.obj.name)
+        if not hit:
+            kept.append(r)
+    return kept, blocked
+
+
+_Openings = tuple[bool, list[Poly2D]]
+
+
+def _openings(doc: AnyIDFDocument, p: _ProjSurf, frame: _PlaneFrame, opts: MatchOptions) -> _Openings:
+    """Whether *p* hosts a simple window/door, and the projected outlines of its detailed fenestration."""
+    has_simple = False
+    polys: list[Poly2D] = []
+    for ref, field_name in doc.references.get_referencing_with_fields(p.surf.obj.name):
+        if field_name != "building_surface_name":
+            continue
+        if ref.obj_type.upper() in _SIMPLE_FENESTRATION:
+            has_simple = True
+            continue
+        if ref.obj_type != "FenestrationSurface:Detailed" or getattr(ref, "outside_boundary_condition_object", None):
+            continue
+        wpoly = get_surface_coords(ref)
+        if wpoly is None:
+            continue
+        wpoly = p.surf.zone_frame.poly_to_world(wpoly)
+        w2d = _clean_poly([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
+        if len(w2d) >= 3:
+            polys.append(_ensure_ccw(w2d))
+    return has_simple, polys
+
+
+def _intersection_parts(a: Poly2D, b: Poly2D) -> list[Poly2D]:
+    """``a & b`` as separate simple pieces (convex pairs take the fast clipping path)."""
+    if _bbox_disjoint(a, b):
+        return []
+    if _is_convex(a) and _is_convex(b):
+        inter = polygon_intersection_2d(a, b)
+        return [list(inter)] if inter else []
+    return polygon_intersection_parts_2d(a, b)
+
+
+def _overlap_area(a: Poly2D, b: Poly2D) -> float:
+    return sum(abs(_signed_area(piece)) for piece in _intersection_parts(a, b))
 
 
 def _fragments_for(p: _ProjSurf, regions: list[_Region], opts: MatchOptions) -> tuple[list[_Frag], int]:
@@ -604,6 +826,7 @@ def _detect_conflicts(
             wpoly = get_surface_coords(win)
             if wpoly is None:
                 continue
+            wpoly = p.surf.zone_frame.poly_to_world(wpoly)
             w2d = _ensure_ccw([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
             if not any(polygon_contains_2d(f.poly2d, w2d) for f in frags):
                 new_conflicts.add(sid)
@@ -646,7 +869,7 @@ def _emit(
     # Pass 1: assign a name to every fragment and record it per region+side.
     names: dict[int, list[str]] = {}  # surf id -> fragment names (parallel to frags)
     region_names: dict[int, dict[int, str]] = {}  # region id -> {side: name}
-    used = {o.name for o in doc["BuildingSurface:Detailed"]}
+    used = {o.name for t in _SURFACE_OBJECT_TYPES for o in doc.get_collection(t)}
     for p in projected:
         sid = id(p.surf.obj)
         if sid in conflicted:
@@ -667,8 +890,6 @@ def _emit(
     for p in projected:
         sid = id(p.surf.obj)
         if sid not in names:
-            if sid not in conflicted and not any(f.kind == "matched" for f in frags_by_surf.get(sid, [])):
-                report.unmatched_exteriors += 1
             continue
         _emit_surface(doc, p, frags_by_surf[sid], names[sid], region_names, frame, opts, report)
 
@@ -698,7 +919,6 @@ def _emit_surface(
 ) -> None:
     surf = p.surf.obj
     orig_bc = _capture_bc(surf)
-    construction = getattr(surf, "construction_name", None) or ""
     detailed, _ = _collect_children(doc, surf.name)
 
     if len(frags) > 1:
@@ -706,12 +926,12 @@ def _emit_surface(
 
     for i, (frag, fname) in enumerate(zip(frags, frag_names, strict=True)):
         poly3d = _lift_fragment(frag.poly2d, p, frame)
-        target = surf if i == 0 else _add_surface(doc, fname, p.surf, construction)
+        target = surf if i == 0 else _add_surface(doc, fname, p.surf)
         if i != 0:
             report.fragments_created += 1
-        set_surface_coords(target, poly3d)
+        set_surface_coords(target, p.surf.zone_frame.poly_to_local(poly3d))
         _apply_bc(target, frag, region_names, p.side, orig_bc)
-        _rehome_windows(detailed, frag, fname, surf.name, frame, opts)
+        _rehome_windows(detailed, frag, fname, surf.name, frame, opts, p.surf.zone_frame)
 
 
 def _lift_fragment(poly2d: Poly2D, p: _ProjSurf, frame: _PlaneFrame) -> Polygon3D:
@@ -756,17 +976,13 @@ def _apply_bc(
         target.wind_exposure = orig_bc.wind
 
 
-def _add_surface(doc: AnyIDFDocument, name: str, template: _Surf, construction: str) -> IDFObject:
-    return doc.add(
-        "BuildingSurface:Detailed",
-        name,
-        {
-            "surface_type": template.surface_type.title(),
-            "construction_name": construction,
-            "zone_name": template.zone,
-        },
-        validate=False,
-    )
+_GEOMETRY_FIELDS = frozenset({"vertices", "number_of_vertices"})
+
+
+def _add_surface(doc: AnyIDFDocument, name: str, template: _Surf) -> IDFObject:
+    """Add a new fragment of *template*: same object type, every non-geometry field copied."""
+    fields = {k: copy.deepcopy(v) for k, v in template.obj.data.items() if k not in _GEOMETRY_FIELDS}
+    return doc.add(template.obj.obj_type, name, fields, validate=False)
 
 
 def _rehome_windows(
@@ -776,6 +992,7 @@ def _rehome_windows(
     orig_name: str,
     frame: _PlaneFrame,
     opts: MatchOptions,
+    zone_frame: _ZoneFrame,
 ) -> None:
     if frag_name == orig_name:
         return  # windows already reference this name
@@ -785,6 +1002,7 @@ def _rehome_windows(
         wpoly = get_surface_coords(win)
         if wpoly is None:
             continue
+        wpoly = zone_frame.poly_to_world(wpoly)
         w2d = _ensure_ccw([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
         if polygon_contains_2d(frag.poly2d, w2d):
             win.building_surface_name = frag_name

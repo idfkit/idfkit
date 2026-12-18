@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `polygon_intersection_parts_2d()` returned every separate piece of the overlap of two polygons,
+  convex or concave (PR-TBD).
+
 ### Changed
 
 - **Breaking:** `IDFDocument.run()` raised `SimulationError` when EnergyPlus failed, as eppy's
@@ -15,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** eppy's `get_referenced_object()` followed only the field's object-list, returning
   `None` instead of a same-named object of another type; `getrange()` raised `InvalidFieldError` for
   a field the type lacks instead of returning `{}` (PR-TBD).
+- **Breaking:** `polygon_intersection_2d()` raised `ValueError` when the overlap falls apart into
+  several pieces, instead of one ring glued by a bridge edge; use `polygon_intersection_parts_2d()`
+  for those (PR-TBD).
+- `intersect_and_match()` left an overlap unmatched, and listed its surface in
+  `MatchReport.fenestration_conflicts`, when a window or door would have landed on the interior
+  fragment with no partner subsurface (PR-TBD).
+- `view_floor_plan(z_cut=...)` drew a section of only the zones that height cuts, instead of every
+  storey's floor (PR-TBD).
 
 ### Fixed
 
@@ -29,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (PR-TBD).
 - `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
   and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy (PR-TBD).
+- `intersect_and_match()` compared surfaces in world coordinates, so zone origins and rotations
+  under `Relative` geometry no longer paired the wrong walls; it also matched `Wall:Detailed`,
+  `Floor:Detailed`, `RoofCeiling:Detailed` and concave (L- or U-shaped) surfaces (PR-TBD).
+- Fragments split by `intersect_and_match()` kept `space_name`, `view_factor_to_ground` and every
+  other non-geometry field, and `MatchReport.unmatched_exteriors` counted surfaces with no coplanar
+  neighbour (PR-TBD).
+- `polygon_intersection_2d()` intersected two concave polygons instead of returning `None`
+  (PR-TBD).
+- `view_model`, `view_exploded`, `view_normals` and `view_floor_plan` warned, naming them, about
+  objects they could not draw instead of omitting them silently (PR-TBD).
 
 ## [1.4.0] - 2026-12-17
 

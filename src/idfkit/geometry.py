@@ -38,6 +38,7 @@ __all__ = [
     "polygon_difference_2d",
     "polygon_difference_parts_2d",
     "polygon_intersection_2d",
+    "polygon_intersection_parts_2d",
     "rotate_building",
     "set_surface_coords",
     "set_wwr",
@@ -1635,32 +1636,115 @@ def polygon_intersection_2d(
     poly_a: Sequence[tuple[float, float]],
     poly_b: Sequence[tuple[float, float]],
 ) -> Polygon2D | None:
-    """Compute the intersection of two 2-D polygons.
+    """Compute the intersection of two simple 2-D polygons as one polygon.
 
-    Uses the Sutherland-Hodgman algorithm.  At least one polygon must be
-    convex (the convex one is used as the clip polygon).  If both are
-    concave the function returns ``None``.
+    Two convex polygons are clipped with Sutherland-Hodgman.  When either
+    polygon is concave the intersection is traced from the planar overlay of
+    both outlines (see
+    [polygon_intersection_parts_2d][idfkit.geometry.polygon_intersection_parts_2d]),
+    so concave-concave pairs such as two L-shaped footprints are supported.
+
+    The intersection of two concave polygons can fall apart into several
+    separate pieces (a rectangle laid across the notch of a U, say).  One ring
+    cannot describe that without a degenerate "bridge" edge, so this function
+    raises instead; use ``polygon_intersection_parts_2d`` to get the pieces.
 
     Returns:
-        The intersection polygon vertices, or ``None`` if disjoint or
-        both polygons are concave.
+        The intersection polygon vertices, or ``None`` if the polygons are
+        disjoint or only touch along edges or at points.
+
+    Raises:
+        ValueError: If the intersection consists of more than one piece.
+
+    Examples:
+        >>> ell = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+        >>> polygon_area_2d(polygon_intersection_2d(ell, ell))
+        64.0
     """
-    a_convex = is_convex_2d(poly_a)
-    b_convex = is_convex_2d(poly_b)
-
-    if (a_convex and b_convex) or b_convex:
+    if is_convex_2d(poly_a) and is_convex_2d(poly_b):
         result = _sutherland_hodgman(poly_a, poly_b)
-    elif a_convex:
-        result = _sutherland_hodgman(poly_b, poly_a)
-    else:
-        logger.warning("polygon_intersection_2d: both polygons are concave — not supported")
-        return None
+        if len(result) < 3:
+            return None
+        if abs(polygon_area_2d(result)) < 1e-6:
+            return None
+        return result
 
-    if len(result) < 3:
+    parts = polygon_intersection_parts_2d(poly_a, poly_b)
+    if not parts:
         return None
-    if abs(polygon_area_2d(result)) < 1e-6:
-        return None
-    return result
+    if len(parts) == 1:
+        return parts[0]
+    msg = (
+        f"polygon_intersection_2d: the intersection splits into {len(parts)} separate polygons, "
+        "which one simple polygon cannot represent. Use polygon_intersection_parts_2d() to get the pieces."
+    )
+    raise ValueError(msg)
+
+
+def polygon_intersection_parts_2d(
+    poly_a: Sequence[tuple[float, float]],
+    poly_b: Sequence[tuple[float, float]],
+) -> list[Polygon2D]:
+    """Intersect two simple 2-D polygons, convex or concave, returning every piece.
+
+    The pieces are simple, counter-clockwise, free of duplicate or
+    coincident vertices, and do not overlap; together they cover exactly
+    ``poly_a & poly_b``.  The intersection of two simple polygons never has a
+    hole, so no piece needs cutting.  Either winding is accepted for both
+    inputs.
+
+    Args:
+        poly_a: First polygon.
+        poly_b: Second polygon.
+
+    Returns:
+        The pieces, largest first.  Empty when the polygons are disjoint or
+        only touch along edges or at points.
+
+    Examples:
+        A rectangle laid across the notch of a U overlaps both of its arms:
+
+        >>> u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        >>> parts = polygon_intersection_parts_2d(u_shape, [(0, 5), (10, 5), (10, 8), (0, 8)])
+        >>> [polygon_area_2d(p) for p in parts]
+        [9.0, 9.0]
+    """
+    a = list(poly_a)
+    b = list(poly_b)
+    if len(a) < 3 or len(b) < 3:
+        return []
+    if max(p[0] for p in a) < min(p[0] for p in b) or max(p[0] for p in b) < min(p[0] for p in a):
+        return []
+    if max(p[1] for p in a) < min(p[1] for p in b) or max(p[1] for p in b) < min(p[1] for p in a):
+        return []
+    xs = [p[0] for p in (*a, *b)]
+    ys = [p[1] for p in (*a, *b)]
+    scale = max(max(xs) - min(xs), max(ys) - min(ys))
+    if scale <= 0:
+        return []
+    tol = 1e-9 * scale
+    probe = 1e-7 * scale
+
+    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for r in (a, b):
+        segments.extend((r[i], r[(i + 1) % len(r)]) for i in range(len(r)))
+    snapper = _PointSnapper(tol)
+    keep = {snapper.snap(p) for r in (a, b) for p in r}
+    fragments = sorted(_split_segments(segments, snapper))
+    points = snapper.points
+    offsets = _probe_offsets(fragments, points, probe)
+
+    def in_both(p: tuple[float, float]) -> bool:
+        return _point_in_polygon_2d(p, a) and _point_in_polygon_2d(p, b)
+
+    order = {p: k for k, p in reversed(list(enumerate(a)))}
+    pieces: list[Polygon2D] = []
+    for ring in _trace_rings(_boundary_edges(fragments, offsets, points, in_both), points):
+        ring = _drop_collinear(ring, points, keep, tol)
+        poly = [points[v] for v in ring]
+        if len(poly) >= 3 and polygon_area_2d(poly) > max(tol * scale, 1e-6):
+            pieces.append(_rotate_to_first_input_vertex(poly, order))
+    return sorted(pieces, key=polygon_area_2d, reverse=True)
 
 
 class _PointSnapper:

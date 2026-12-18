@@ -813,3 +813,30 @@ class TestCounterClockwiseFootprint:
         top = polys[-1]
         assert top is not None
         assert abs(top.tilt) < 1e-6
+
+
+class TestDetectHorizontalAdjacenciesDisconnected:
+    def test_disconnected_overlap_reported_per_piece(self) -> None:
+        """A floor across a U-shaped roof's notch overlaps it twice: one adjacency per simple piece."""
+        doc = new_document()
+        roof = doc.add(
+            "BuildingSurface:Detailed",
+            "URoof",
+            surface_type="Roof",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+        u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        set_surface_coords(roof, Polygon3D([Vector3D(x, y, 3) for x, y in u_shape]))
+        floor_srf = doc.add(
+            "BuildingSurface:Detailed",
+            "Bar",
+            surface_type="Floor",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+        rect = [(0, 5), (0, 8), (10, 8), (10, 5)]
+        set_surface_coords(floor_srf, Polygon3D([Vector3D(x, y, 3) for x, y in rect]))
+        adjs = detect_horizontal_adjacencies(doc)
+        assert [round(a.intersection_area, 6) for a in adjs] == [9.0, 9.0]
+        assert all(len(a.intersection) == 4 for a in adjs)

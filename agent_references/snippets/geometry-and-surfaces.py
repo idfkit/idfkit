@@ -139,6 +139,7 @@ from idfkit import (
     polygon_area_2d,
     polygon_contains_2d,
     polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     polygon_difference_2d,
 )
 
@@ -150,6 +151,11 @@ polygon_area_2d(a)  # 50.0
 polygon_contains_2d(a, inner)  # True (every vertex of inner is inside a)
 polygon_intersection_2d(a, b)  # overlapping rectangle
 polygon_difference_2d(a, b)  # a minus b: [(0, 0), (5, 0), (5, 5), (0, 5)]
+
+# A bar across a U's notch overlaps both arms: two pieces, so use the parts form.
+u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+bar = [(0, 5), (10, 5), (10, 8), (0, 8)]
+polygon_intersection_parts_2d(u_shape, bar)  # two 3 x 3 squares, largest first
 # --8<-- [end:polygon-2d]
 
 
