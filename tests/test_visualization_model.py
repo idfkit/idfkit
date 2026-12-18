@@ -852,7 +852,8 @@ class TestResolveSurfacesNoneCoords:
                 "outside_boundary_condition": "Outdoors",
             },
         )
-        surfaces = _surfaces(doc)
+        with pytest.warns(UserWarning, match="omits some geometry"):
+            surfaces = _surfaces(doc)
         assert len(surfaces) == 0
 
     def test_fenestration_no_vertices(self) -> None:
@@ -881,7 +882,8 @@ class TestResolveSurfacesNoneCoords:
             },
             validate=False,
         )
-        surfaces = _surfaces(doc)
+        with pytest.warns(UserWarning, match="omits some geometry"):
+            surfaces = _surfaces(doc)
         fen = [s for s in surfaces if _is_fenestration(s)]
         assert len(fen) == 0
 
@@ -890,7 +892,8 @@ class TestResolveSurfacesNoneCoords:
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "Z1", {})
         doc.add("Shading:Site:Detailed", "NoVertShade", {})
-        surfaces = _surfaces(doc)
+        with pytest.warns(UserWarning, match="omits some geometry"):
+            surfaces = _surfaces(doc)
         shading = [s for s in surfaces if s.is_shading]
         assert len(shading) == 0
 
@@ -1000,7 +1003,8 @@ class TestResolveSurfacesNoneCoords:
                 ],
             },
         )
-        surfaces = _surfaces(doc, zones=["ExistingZone"])
+        with pytest.warns(UserWarning, match="omits some geometry"):
+            surfaces = _surfaces(doc, zones=["ExistingZone"])
         shading = [s for s in surfaces if s.is_shading]
         assert len(shading) == 1
         # No transform applied since zone_obj is None
@@ -1026,7 +1030,8 @@ class TestResolveSurfacesNoneCoords:
         )
         # With no base surface there is no zone frame to place it in, so it is not drawn and the
         # scene reports it, rather than drawing it in the world frame without saying so.
-        surfaces = _surfaces(doc)
+        with pytest.warns(UserWarning, match="omits some geometry"):
+            surfaces = _surfaces(doc)
         assert [s for s in surfaces if s.is_shading] == []
         (unresolved,) = get_scene(doc).unresolved
         assert (unresolved.name, unresolved.reason) == ("ZoneShade1", "base-surface-not-found")
@@ -1062,7 +1067,8 @@ class TestResolveSurfacesFenestrationEdgeCases:
                 "vertex_4_z_coordinate": 2.5,
             },
         )
-        surfaces = _surfaces(doc)
+        with pytest.warns(UserWarning, match="omits some geometry"):
+            surfaces = _surfaces(doc)
         fen = [s for s in surfaces if _is_fenestration(s)]
         assert len(fen) == 0
 
