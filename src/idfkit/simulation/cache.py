@@ -98,10 +98,12 @@ def _energyplus_build_fingerprint(config: EnergyPlusConfig) -> list[object]:
     """Identify the EnergyPlus build *config* runs, cheaply.
 
     The version, the executable's resolved path, and the size and
-    modification time of the executable, the IDD and the EnergyPlus shared
+    modification time of the executable, the IDD, the EnergyPlus shared
     library next to the executable (``libenergyplusapi.so``,
     ``energyplusapi.dll``, ...), which a rebuild replaces even when the small
-    ``energyplus`` launcher does not change. Files are stat'ed, not read.
+    ``energyplus`` launcher does not change, and the preprocessors that run
+    before it (ExpandObjects, Slab, Basement and their IDDs) where the
+    installation has them. Files are stat'ed, not read.
     """
     exe = Path(config.executable).resolve()
     paths = [exe, Path(config.idd_path)]
@@ -109,6 +111,14 @@ def _energyplus_build_fingerprint(config: EnergyPlusConfig) -> list[object]:
         paths.extend(
             sorted(p for p in exe.parent.iterdir() if "energyplusapi" in p.name.lower() and p.is_file() and p != exe)
         )
+    preprocessors = (
+        config.expand_objects_exe,
+        config.slab_exe,
+        config.slab_idd,
+        config.basement_exe,
+        config.basement_idd,
+    )
+    paths.extend(p for p in preprocessors if p is not None)
     files: list[object] = []
     for path in paths:
         try:
@@ -186,10 +196,10 @@ class SimulationCache:
 
     The key covers the model, the weather file, the run flags, the output
     prefix, the EnergyPlus build (version, executable path, and the size and
-    modification time of its executable, IDD and shared library) and the
-    contents of every other file the model names, so editing a staged
-    ``Schedule:File`` CSV (in ``output_dir`` or anywhere else) is a miss and
-    restoring it is a hit again.  A model that runs a ``PythonPlugin:Instance``
+    modification time of its executable, IDD, shared library and
+    preprocessors) and the contents of every other file the model names, so
+    editing a staged ``Schedule:File`` CSV (in ``output_dir`` or anywhere
+    else) is a miss and restoring it is a hit again.  A model that runs a ``PythonPlugin:Instance``
     or an ``ExternalInterface`` in ``PtolemyServer`` or
     ``FunctionalMockupUnitExport`` mode has inputs no key can cover, so
     [simulate][idfkit.simulation.runner.simulate] and
@@ -245,7 +255,7 @@ class SimulationCache:
         extra_args: list[str] | tuple[str, ...] | None = None,
         search_dirs: Sequence[str | Path] = (),
         energyplus: EnergyPlusConfig | None = None,
-        output_prefix: str | None = None,
+        output_prefix: str | None = "eplus",
     ) -> CacheKey:
         """Compute a deterministic cache key for a simulation invocation.
 
@@ -280,14 +290,16 @@ class SimulationCache:
                 executable's directory.
             energyplus: The installation that will run the model. Its
                 version, resolved executable path, and the size and
-                modification time of its executable, IDD and shared library
-                enter the key, so a run on another or a rebuilt EnergyPlus is
-                a miss. The runners always pass it; ``None`` leaves the build
-                out of the key.
-            output_prefix: The output file prefix (``"eplus"`` by default in
-                the runners). A cache entry holds files named after its
-                prefix, so a run with another prefix is a miss. The runners
-                always pass it; ``None`` leaves it out of the key.
+                modification time of its executable, IDD, shared library and
+                preprocessors (ExpandObjects, Slab, Basement) enter the key,
+                so a run on another or a rebuilt EnergyPlus is a miss. The
+                runners always pass it, so a key computed by hand matches the
+                one [simulate][idfkit.simulation.runner.simulate] stores only
+                when it is given; ``None`` leaves the build out of the key.
+            output_prefix: The output file prefix, ``"eplus"`` as in the
+                runners. A cache entry holds files named after its prefix, so
+                a run with another prefix is a miss. ``None`` leaves it out of
+                the key.
 
         Returns:
             A [CacheKey][idfkit.simulation.cache.CacheKey] for use with [get][idfkit.simulation.cache.SimulationCache.get] / [put][idfkit.simulation.cache.SimulationCache.put].
@@ -307,7 +319,7 @@ class SimulationCache:
             "readvars": readvars,
             "extra_args": list(extra_args) if extra_args else [],
         }
-        # Added only when given, so a key computed without them is unchanged.
+        # Added only when given, so a key computed without them keeps its older value.
         if energyplus is not None:
             flag_values["energyplus"] = _energyplus_build_fingerprint(energyplus)
         if output_prefix is not None:
