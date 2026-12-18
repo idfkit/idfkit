@@ -21,12 +21,13 @@ Tests cover:
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from conftest import fixed_vertices
 
 from idfkit import IDFDocument, new_document
-from idfkit.exceptions import RangeError
+from idfkit.exceptions import RangeError, SimulationError
 from idfkit.geometry import (
     Polygon3D,
     Vector3D,
@@ -40,6 +41,7 @@ from idfkit.geometry import (
     translate_building,
 )
 from idfkit.objects import IDFObject
+from idfkit.simulation import SimulationResult
 from idfkit.writers import write_idf
 
 _TOL = 1e-6
@@ -366,6 +368,55 @@ class TestRangeChecking:
         obj = IDFObject(obj_type="Zone", name="Z", data={})
         assert obj.getrange("nonexistent") == {}
 
+    def test_getrange_unknown_field_raises(self, simple_doc: IDFDocument) -> None:
+        """As eppy fails on a field name the object does not have, rather than returning {}."""
+        from idfkit.exceptions import InvalidFieldError
+
+        mat = simple_doc.getobject("Material", "TestMaterial")
+        assert mat is not None
+        with pytest.raises(InvalidFieldError, match="thickness"):
+            mat.getrange("thicknes")
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_getrange_unknown_field_raises_whatever_the_strictness(self, strict: bool) -> None:
+        from idfkit.exceptions import InvalidFieldError
+
+        doc = new_document(strict=strict)
+        mat = doc.add(
+            "Material", "M", roughness="Rough", thickness=0.1, conductivity=1.0, density=1.0, specific_heat=1000.0
+        )
+        with pytest.raises(InvalidFieldError, match="thickness"):
+            mat.getrange("thicknes")
+        # Real fields still read their constraints, or {} without any.
+        assert "exclusiveMinimum" in mat.getrange("Thickness")
+        assert mat.getrange("Name") == {}
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_getrange_extensible_spellings_are_fields(self, strict: bool) -> None:
+        from idfkit.exceptions import InvalidFieldError
+
+        doc = new_document(strict=strict)
+        surface = doc.add(
+            "BuildingSurface:Detailed",
+            "F",
+            surface_type="Floor",
+            construction_name="",
+            zone_name="",
+            outside_boundary_condition="Ground",
+            vertices=[{"vertex_x_coordinate": 0, "vertex_y_coordinate": 0, "vertex_z_coordinate": 0}] * 3,
+            validate=False,
+        )
+        for field in ("Vertex_1_Xcoordinate", "vertex_1_x_coordinate", "vertex_x_coordinate", "Vertex_4_Xcoordinate"):
+            assert surface.getrange(field) == {}
+        assert surface.getrange("Number_of_Vertices") == {"minimum": 3.0}
+        with pytest.raises(InvalidFieldError):
+            surface.getrange("vertex_1_w_coordinate")
+
+    def test_getrange_eppy_spelling_still_resolves(self, simple_doc: IDFDocument) -> None:
+        mat = simple_doc.getobject("Material", "TestMaterial")
+        assert mat is not None
+        assert mat.getrange("Thickness") == mat.getrange("thickness")
+
     def test_checkrange_valid(self, simple_doc: IDFDocument) -> None:
         mat = simple_doc.getobject("Material", "TestMaterial")
         assert mat is not None
@@ -682,14 +733,12 @@ class TestHTMLParser:
 # ---------------------------------------------------------------------------
 
 
-class TestGetReferencedObjectFallback:
-    """Test the fallback path in get_referenced_object (no schema match)."""
+class TestGetReferencedObjectFollowsObjectList:
+    """get_referenced_object follows only the field's object-list, as eppy does."""
 
-    def test_fallback_scan_finds_object(self) -> None:
-        """When schema lookup fails, collection scan should still find the target."""
+    def test_finds_object_through_object_list(self) -> None:
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "TargetZone")
-        # Create a standalone object with a reference-like field
         obj = IDFObject(
             obj_type="People",
             name="P1",
@@ -699,6 +748,108 @@ class TestGetReferencedObjectFallback:
         found = obj.get_referenced_object("zone_or_zonelist_or_space_or_spacelist_name")
         assert found is not None
         assert found.name == "TargetZone"
+
+    @staticmethod
+    def _wall_doc() -> IDFObject:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Material", "Ins", roughness="Rough", thickness=0.1, conductivity=0.04, density=30, specific_heat=1400)
+        doc.add("Schedule:Constant", "Office", hourly_value=1, validate=False)
+        return doc.add(
+            "BuildingSurface:Detailed",
+            "W",
+            surface_type="Wall",
+            construction_name="Ins",
+            zone_name="Office",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+
+    def test_same_name_of_wrong_type_is_not_returned(self) -> None:
+        """A zone_name naming only a schedule does not resolve to that schedule."""
+        assert self._wall_doc().get_referenced_object("zone_name") is None
+
+    def test_construction_name_naming_a_material_is_none(self) -> None:
+        assert self._wall_doc().get_referenced_object("construction_name") is None
+
+    def test_field_without_object_list_is_none(self) -> None:
+        """Name has no object-list, so it references nothing (not the object itself)."""
+        assert self._wall_doc().get_referenced_object("Name") is None
+
+
+class TestGetReferencedObjectFlatExtensible:
+    """eppy names a reference inside an extensible group by its flat key (``Zone_1_Name``); it follows that too."""
+
+    @staticmethod
+    def _doc() -> IDFDocument:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "Z1")
+        doc.add("Zone", "Z2")
+        doc.add("Schedule:Constant", "Z3", hourly_value=1, validate=False)
+        doc.add("Pipe:Adiabatic", "P1", inlet_node_name="In", outlet_node_name="Out")
+        doc.add("ZoneHVAC:IdealLoadsAirSystem", "Ideal", zone_supply_air_node_name="S", validate=False)
+        doc.add("ZoneList", "ZL", zones=[{"zone_name": "Z1"}, {"zone_name": "Z2"}, {"zone_name": "Z3"}])
+        doc.add(
+            "Branch",
+            "B",
+            components=[
+                {
+                    "component_object_type": "Pipe:Adiabatic",
+                    "component_name": "P1",
+                    "component_inlet_node_name": "In",
+                    "component_outlet_node_name": "Out",
+                }
+            ],
+            validate=False,
+        )
+        doc.add(
+            "ZoneHVAC:EquipmentList",
+            "EL",
+            equipment=[
+                {
+                    "zone_equipment_object_type": "ZoneHVAC:IdealLoadsAirSystem",
+                    "zone_equipment_name": "Ideal",
+                    "zone_equipment_cooling_sequence": 1,
+                    "zone_equipment_heating_or_no_load_sequence": 1,
+                }
+            ],
+            validate=False,
+        )
+        return doc
+
+    @pytest.mark.parametrize(
+        ("obj_type", "name", "field", "expected"),
+        [
+            ("ZoneList", "ZL", "Zone_1_Name", ("Zone", "Z1")),
+            ("ZoneList", "ZL", "zone_2_name", ("Zone", "Z2")),
+            ("Branch", "B", "Component_1_Name", ("Pipe:Adiabatic", "P1")),
+            ("ZoneHVAC:EquipmentList", "EL", "Zone_Equipment_1_Name", ("ZoneHVAC:IdealLoadsAirSystem", "Ideal")),
+        ],
+    )
+    def test_follows_the_group_fields_object_list(
+        self, obj_type: str, name: str, field: str, expected: tuple[str, str]
+    ) -> None:
+        obj = self._doc().getobject(obj_type, name)
+        assert obj is not None
+
+        with pytest.warns(DeprecationWarning):
+            found = obj.get_referenced_object(field)
+
+        assert found is not None
+        assert (found.obj_type, found.name) == expected
+
+    def test_a_name_of_the_wrong_type_is_not_followed(self) -> None:
+        """Z3 names only a schedule, which is not in the ZoneNames list."""
+        zone_list = self._doc().getobject("ZoneList", "ZL")
+        assert zone_list is not None
+
+        with pytest.warns(DeprecationWarning):
+            assert zone_list.get_referenced_object("Zone_3_Name") is None
+
+    def test_a_group_past_the_last_is_none(self) -> None:
+        zone_list = self._doc().getobject("ZoneList", "ZL")
+        assert zone_list is not None
+
+        assert zone_list.get_referenced_object("Zone_9_Name") is None
 
 
 class TestGetReferingObjsIddGroups:
@@ -1225,21 +1376,33 @@ class TestRun:
     """doc.run() forwards to idfkit.simulation.simulate."""
 
     def test_design_day_without_weather(self) -> None:
-        from unittest.mock import patch
-
         doc = new_document()
         with patch("idfkit.simulation.simulate") as mock_simulate:
             doc.run(design_day=True)
         mock_simulate.assert_called_once_with(doc, None, design_day=True)
 
     def test_weather_forwarded(self, tmp_path: Path) -> None:
-        from unittest.mock import patch
-
         doc = new_document()
         epw = tmp_path / "w.epw"
         with patch("idfkit.simulation.simulate") as mock_simulate:
             doc.run(epw, annual=True)
         mock_simulate.assert_called_once_with(doc, epw, annual=True)
+
+    def test_failed_run_raises(self, tmp_path: Path) -> None:
+        """As eppy's run() raises when EnergyPlus fails, so does doc.run()."""
+        failed = SimulationResult(
+            run_dir=tmp_path, success=False, exit_code=1, stdout="", stderr="boom", runtime_seconds=0.0
+        )
+        doc = new_document()
+        with patch("idfkit.simulation.simulate", return_value=failed), pytest.raises(SimulationError) as excinfo:
+            doc.run(design_day=True)
+        assert excinfo.value.result is failed
+
+    def test_successful_run_returns_result(self, tmp_path: Path) -> None:
+        ok = SimulationResult(run_dir=tmp_path, success=True, exit_code=0, stdout="", stderr="", runtime_seconds=0.0)
+        doc = new_document()
+        with patch("idfkit.simulation.simulate", return_value=ok):
+            assert doc.run(design_day=True) is ok
 
 
 # ---------------------------------------------------------------------------
@@ -1297,3 +1460,11 @@ class TestNewIdfObjectEppySemantics:
         zone = doc.newidfobject("Zone", name="Z", x_origin=5.0, Ceiling_Height=3.0)
         assert zone.x_origin == 5.0
         assert zone.ceiling_height == 3.0
+
+
+class TestReferencedObjectWithoutASchema:
+    def test_name_is_looked_up_in_every_collection(self) -> None:
+        doc = IDFDocument(version=(24, 1, 0))
+        zone = doc.add("Zone", "Z1")
+        people = doc.add("People", "P", zone_or_zonelist_or_space_or_spacelist_name="Z1")
+        assert people.get_referenced_object("zone_or_zonelist_or_space_or_spacelist_name") is zone

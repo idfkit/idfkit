@@ -34,8 +34,9 @@ class ExtractedLiteral:
         end_col: 0-based column offset of the literal end.
         obj_type: For CHOICE_VALUE and FIELD_NAME, the object type context (e.g. ``"Material"``).
         field_name: For CHOICE_VALUE, the field name context (e.g. ``"roughness"``).
-        call: The method the literal is an argument of (``"add"`` or ``"get_collection"``), or
-            ``None`` for a subscript.
+        call: The method the literal is an argument of (``"add"``, ``"get_collection"``, or one
+            of eppy's ``"newidfobject"``, ``"getobject"``, ``"popidfobject"`` and
+            ``"removeallidfobjects"``), or ``None`` for a subscript.
         receiver: Source text of the object the method was called on or subscripted
             (``"doc"`` for ``doc.get_collection("Zone")`` and ``doc["Zone"]``), or ``None``.
         in_idfkit_add: Whether the literal is an argument of idfkit's ``add()`` that raises when no

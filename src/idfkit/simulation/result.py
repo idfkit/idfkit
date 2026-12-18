@@ -474,7 +474,10 @@ class SimulationResult:
         """Parsed error report from the .err file (lazily cached).
 
         Returns:
-            Parsed ErrorReport from the simulation's .err output.
+            Parsed ErrorReport from the simulation's .err output. When the run
+            left no .err file (EnergyPlus crashed or never started), an empty
+            report with ``err_file_missing=True``, whose ``summary()`` says so;
+            check ``err_path is None`` to test for the file directly.
         """
         cached = object.__getattribute__(self, "_cached_errors")
         if cached is not _UNSET:
@@ -483,7 +486,7 @@ class SimulationResult:
         if self.refusal is not None:
             report = _refusal_report(self.refusal, cancelled=self.cancelled)
         elif err is None:
-            report = ErrorReport.from_string("")
+            report = ErrorReport.missing()
         elif self.fs is not None:
             text = self.fs.read_text(str(err), encoding="latin-1")
             report = ErrorReport.from_string(text)
@@ -778,7 +781,8 @@ class SimulationResult:
         [async_fs][idfkit.simulation.result.SimulationResult.async_fs] for file reads.
 
         Returns:
-            Parsed ErrorReport from the simulation's .err output.
+            Parsed ErrorReport from the simulation's .err output, or an empty
+            report with ``err_file_missing=True`` when the run left none.
         """
         cached = object.__getattribute__(self, "_cached_errors")
         if cached is not _UNSET:
@@ -787,7 +791,7 @@ class SimulationResult:
         if self.refusal is not None:
             report = _refusal_report(self.refusal, cancelled=self.cancelled)
         elif err is None:
-            report = ErrorReport.from_string("")
+            report = ErrorReport.missing()
         elif self.async_fs is not None:
             text = await self.async_fs.read_text(str(err), encoding="latin-1")
             report = ErrorReport.from_string(text)

@@ -32,8 +32,12 @@ class HTMLTable:
             ``<td>``), the table's first row.
         rows: Data rows as lists of strings, without the header row.
         report_name: The top-level report name (e.g.
-            ``"Annual Building Utility Performance Summary"``).
-        for_string: The ``"For:"`` qualifier (e.g. ``"Entire Facility"``).
+            ``"Annual Building Utility Performance Summary"``), read from the
+            ``<p>Report:<b> ...</b></p>`` label EnergyPlus writes before each
+            report, or from the table's ``<!-- FullName:... -->`` comment.
+            Empty when the file carries neither.
+        for_string: The ``"For:"`` qualifier (e.g. ``"Entire Facility"`` or a
+            zone name), read the same way. Empty when the file carries neither.
     """
 
     title: str
@@ -156,9 +160,32 @@ class HTMLResult:
 # Tags that indicate "bold title" text in EnergyPlus output
 _BOLD_TAGS = {"b", "strong"}
 
+_FULLNAME_PREFIX = "FullName:"
+
+
+def _clean(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
 
 class _EnergyPlusHTMLParser(HTMLParser):
-    """Low-level HTML parser for EnergyPlus tabular output."""
+    """Low-level HTML parser for EnergyPlus tabular output.
+
+    EnergyPlus (``OutputReportTabular``) writes each report as::
+
+        <p>Report:<b> Annual Building Utility Performance Summary</b></p>
+        <p>For:<b> Entire Facility</b></p>
+        <p>Timestamp: <b>...</b></p>
+        <b>Site and Source Energy</b><br><br>
+        <!-- FullName:Annual Building Utility Performance Summary_Entire Facility_Site and Source Energy-->
+        <table ...>
+
+    The ``Report:`` and ``For:`` labels give each following table its report
+    name and qualifier; bold text inside any other ``<p>`` label (program
+    version, timestamp, ...) is not a table title. Where a file has no labels,
+    the ``FullName`` comment supplies them. Files with neither fall back to the
+    older heuristic: bold ``For: ...`` text is the qualifier, and bold text
+    ending in ``Summary`` or ``Report`` is the report name.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -183,6 +210,13 @@ class _EnergyPlusHTMLParser(HTMLParser):
         self._last_title = ""
         self._report_name = ""
         self._for_string = ""
+        self._seen_report_label = False
+        self._fullname = ""
+
+        # <p> label tracking: the text of the current <p> before its <b>
+        self._in_p = False
+        self._p_text = ""
+        self._bold_label: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
@@ -208,9 +242,19 @@ class _EnergyPlusHTMLParser(HTMLParser):
             self._in_header_cell = False
             self._current_cell_text = ""
 
+        elif tag == "p":
+            self._in_p = True
+            self._p_text = ""
+
         elif tag in _BOLD_TAGS:
             self._in_bold = True
             self._bold_text = ""
+            self._bold_label = _clean(self._p_text) if self._in_p else None
+
+    def handle_comment(self, data: str) -> None:
+        text = data.strip()
+        if text.startswith(_FULLNAME_PREFIX) and not self._in_table:
+            self._fullname = text[len(_FULLNAME_PREFIX) :].strip()
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -223,6 +267,20 @@ class _EnergyPlusHTMLParser(HTMLParser):
             self._end_cell()
         elif tag in _BOLD_TAGS:
             self._end_bold()
+        elif tag == "p":
+            self._in_p = False
+
+    def _names_from_fullname(self, title: str) -> tuple[str, str]:
+        """Split a ``Report_For_Table`` FullName into ``(report, for)``.
+
+        Report names contain no underscore, but a ``For:`` qualifier (a zone
+        name, say) can, so the table title is stripped from the end first.
+        """
+        report, _, rest = self._fullname.partition("_")
+        suffix = "_" + title
+        if title and rest.endswith(suffix):
+            return report, rest[: -len(suffix)]
+        return report, rest.partition("_")[0]
 
     def _end_table(self) -> None:
         if not self._current_header and self._current_rows:
@@ -230,15 +288,20 @@ class _EnergyPlusHTMLParser(HTMLParser):
             # <th> row, the first row of the table is its header.
             self._current_header = self._current_rows.pop(0)
         if self._current_header or self._current_rows:
+            title = self._last_title.strip()
+            report_name, for_string = self._report_name, self._for_string
+            if self._fullname and not self._seen_report_label:
+                report_name, for_string = self._names_from_fullname(title)
             table = HTMLTable(
-                title=self._last_title.strip(),
+                title=title,
                 header=self._current_header,
                 rows=self._current_rows,
-                report_name=self._report_name,
-                for_string=self._for_string,
+                report_name=report_name,
+                for_string=for_string,
             )
             self.tables.append(table)
         self._in_table = False
+        self._fullname = ""
 
     def _end_row(self) -> None:
         if self._in_table:
@@ -257,17 +320,30 @@ class _EnergyPlusHTMLParser(HTMLParser):
 
     def _end_bold(self) -> None:
         if self._in_bold and not self._in_table:
-            trimmed = self._bold_text.strip()
-            if trimmed:
+            trimmed = _clean(self._bold_text)
+            label = self._bold_label
+            if label == "Report:":
+                self._seen_report_label = True
+                self._report_name = trimmed
+                self._for_string = ""
+            elif label == "For:":
+                self._for_string = trimmed
+            elif label:
+                pass  # Program Version:, Timestamp:, ... are not table titles
+            elif trimmed:
                 self._last_title = trimmed
-                # Detect report-level headers vs table-level titles
-                if trimmed.endswith("Summary") or trimmed.endswith("Report"):
-                    self._report_name = trimmed
-                elif trimmed.startswith("For:"):
-                    self._for_string = trimmed[4:].strip()
+                if not self._seen_report_label:
+                    # Legacy layout: report headers as bare bold text.
+                    if trimmed.endswith("Summary") or trimmed.endswith("Report"):
+                        self._report_name = trimmed
+                    elif trimmed.startswith("For:"):
+                        self._for_string = trimmed[4:].strip()
         self._in_bold = False
+        self._bold_label = None
 
     def handle_data(self, data: str) -> None:
+        if self._in_p and not self._in_bold:
+            self._p_text += data
         if self._in_cell:
             self._current_cell_text += data
         if self._in_bold:

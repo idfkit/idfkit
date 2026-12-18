@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from idfkit.simulation.parsers.html import HTMLResult, HTMLTable
 
 # ---------------------------------------------------------------------------
-# Sample HTML fixture
+# Legacy synthetic fixture: report names and "For:" as bare bold text
 # ---------------------------------------------------------------------------
 
 _SAMPLE_HTML = """\
@@ -326,3 +327,84 @@ class TestParserEdgeCases:
         result = HTMLResult.from_string(html)
         assert len(result) == 1
         assert result[0].title == "Title"
+
+
+# ---------------------------------------------------------------------------
+# EnergyPlus's real eplustbl.htm layout
+# ---------------------------------------------------------------------------
+
+# A trimmed eplustbl.htm from an EnergyPlus 24.1.0 run (fixtures/simulation/README.md): the report
+# name and its "For:" qualifier sit in <p> labels with the value in <b>, each table is preceded by a
+# bold subtitle (sometimes after a bold section heading such as "Normalized Metrics") and a FullName
+# comment, and column headers are written as <td>.
+_REAL_EPLUS_HTML = Path(__file__).parent / "fixtures" / "simulation" / "eplustbl.htm"
+
+
+class TestRealEnergyPlusLayout:
+    @pytest.fixture()
+    def real(self) -> HTMLResult:
+        return HTMLResult.from_file(_REAL_EPLUS_HTML)
+
+    def test_table_titles_are_the_bold_subtitles(self, real: HTMLResult) -> None:
+        assert [t.title for t in real] == [
+            "Site and Source Energy",
+            "Utility Use Per Conditioned Floor Area",
+            "Window-Wall Ratio",
+            "Estimated Cooling Peak Load Components",
+            "Custom Monthly Report",
+        ]
+
+    def test_report_name_comes_from_report_label(self, real: HTMLResult) -> None:
+        assert [t.report_name for t in real] == [
+            "Annual Building Utility Performance Summary",
+            "Annual Building Utility Performance Summary",
+            "Input Verification and Results Summary",
+            "Zone Component Load Summary",
+            "SPACE GAINS MONTHLY",
+        ]
+
+    def test_for_string_comes_from_for_label(self, real: HTMLResult) -> None:
+        assert [t.for_string for t in real] == [
+            "Entire Facility",
+            "Entire Facility",
+            "Entire Facility",
+            "SPACE1_X_1",
+            "SPACE1_X_1",
+        ]
+
+    def test_every_table_matches_its_fullname_comment(self, real: HTMLResult) -> None:
+        fullnames = re.findall(r"<!-- FullName:(.*?)-->", _REAL_EPLUS_HTML.read_text(encoding="latin-1"))
+        assert [f"{t.report_name}_{t.for_string}_{t.title}" for t in real] == fullnames
+
+    def test_tablesbyreport_groups_by_real_report(self, real: HTMLResult) -> None:
+        abups = real.tablesbyreport("Annual Building Utility")
+        assert [t.title for t in abups] == ["Site and Source Energy", "Utility Use Per Conditioned Floor Area"]
+        assert len(real.tablesbyreport("Zone Component Load Summary")) == 1
+
+    def test_td_headers_and_values(self, real: HTMLResult) -> None:
+        assert real[0].to_dict()["Total Site Energy"]["Total Energy [GJ]"] == "3.33"
+        monthly = real[4].to_dict()
+        assert monthly["January"] == {
+            "ZONE AIR TEMPERATURE {Maximum} [C]": "24.94",
+            "ZONE AIR TEMPERATURE {TIMESTAMP}": "31-JAN-14:00",
+        }
+        assert monthly["March"]["ZONE AIR TEMPERATURE {Maximum} [C]"] == "-"
+
+    def test_fullname_comment_used_without_labels(self, real: HTMLResult) -> None:
+        """With the Report:/For: labels removed, the FullName comments give the same names."""
+        text = _REAL_EPLUS_HTML.read_text(encoding="latin-1")
+        unlabelled = HTMLResult.from_string(re.sub(r"<p>(Report|For):<b>.*?</b></p>\n", "", text))
+        assert [(t.report_name, t.for_string, t.title) for t in unlabelled] == [
+            (t.report_name, t.for_string, t.title) for t in real
+        ]
+
+
+class TestFullNameWithoutTheTitle:
+    def test_for_string_is_the_second_part_when_the_title_is_not_the_suffix(self) -> None:
+        html = (
+            "<b>Shown Title</b><br><br>\n"
+            "<!-- FullName:Zone Summary_Core_Other Title-->\n"
+            "<table><tr><td></td><td>Area</td></tr><tr><td>Z</td><td>1</td></tr></table>\n"
+        )
+        (table,) = HTMLResult.from_string(html)
+        assert (table.report_name, table.for_string) == ("Zone Summary", "Core")

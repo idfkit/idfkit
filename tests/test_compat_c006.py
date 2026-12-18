@@ -528,3 +528,69 @@ class TestNumericFieldValue:
     def test_a_choice_field_keeps_its_wording(self) -> None:
         (found,) = _check('doc = new_document()\ndoc.add("Zone", "D", zone_inside_convection_algorithm="Bogus")\n')
         assert found.startswith("C006:Choice value 'Bogus'")
+
+
+class TestEppyMethods:
+    """eppy's methods take the object type first, as add() and get_collection() do, and are checked."""
+
+    _V23 = (23, 1, 0)
+    _V24 = (24, 1, 0)
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            'doc.newidfobject("DISTRICTHEATING", Name="x")',
+            'doc.getobject("DistrictHeating", "x")',
+            'doc.popidfobject("DistrictHeating", 0)',
+            'doc.removeallidfobjects("DistrictHeating")',
+        ],
+    )
+    def test_type_missing_in_a_target_is_c001(self, call: str) -> None:
+        found = _diagnostics(f"doc = load_idf('m.idf')\n{call}\n", targets=[self._V23, self._V24])
+        assert [(d.line, d.code) for d in found] == [(3, "C001")]
+
+    def test_newidfobject_misspelt_type_is_c006(self) -> None:
+        (found,) = _check('doc = new_document()\ndoc.newidfobject("Zoen", Name="Office")\n')
+        assert found.startswith("C006:")
+        assert "did you mean 'Zone'?" in found
+
+    def test_newidfobject_unknown_field_is_c006(self) -> None:
+        (found,) = _check('doc = new_document()\ndoc.newidfobject("Zone", Name="A", ceiling_hieght=3.0)\n')
+        assert found.startswith("C006:")
+        assert "'ceiling_hieght'" in found
+
+    def test_newidfobject_unknown_field_names_newidfobject(self) -> None:
+        """The finding names the call that refuses the field, and add()'s validate=False does not apply."""
+        (found,) = _check('doc = new_document()\ndoc.newidfobject("Zone", Name="A", ceiling_hieght=3.0)\n')
+        assert "newidfobject() refuses it" in found
+        assert "add()" not in found
+        assert "validate=False" not in found
+
+    def test_newidfobject_eppy_field_spelling_is_not_reported(self) -> None:
+        body = 'doc = new_document()\ndoc.newidfobject("Material", Name="M", Specific_Heat=1400, Thickness=0.1)\n'
+        assert _check(body) == []
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            'doc.newidfobject("WindowMaterial:SimpleGlazingSystem", Name="G", ufactor=2.0)',
+            'doc.newidfobject("BuildingSurface:Detailed", Name="F", vertex_1_xcoordinate=0)',
+            'doc.newidfobject("ZoneList", Name="ZL", zone_1_name="Z1")',
+        ],
+    )
+    def test_newidfobject_lowercase_eppy_spelling_is_not_reported(self, call: str) -> None:
+        """newidfobject resolves eppy's punctuation-free spelling, lowercase or not, at run time."""
+        assert _check(f"doc = new_document()\n{call}\n") == []
+
+    def test_newidfobject_lowercase_eppy_spelling_is_accepted_at_run_time(self) -> None:
+        doc = new_document()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            glazing = doc.newidfobject("WindowMaterial:SimpleGlazingSystem", Name="G", ufactor=2.0)
+            surface = doc.newidfobject("BuildingSurface:Detailed", Name="F", vertex_1_xcoordinate=1.5)
+        assert glazing.u_factor == 2.0
+        assert surface.vertices[0].vertex_x_coordinate == 1.5
+
+    def test_unrelated_getobject_without_idfkit_is_not_read(self) -> None:
+        source = 'registry.getobject("DistrictHeating", "x")\n'
+        assert check_compatibility(source, "t.py", [self._V23, self._V24]) == []

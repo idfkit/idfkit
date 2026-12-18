@@ -509,6 +509,13 @@ class TestIDFObjectsView:
         assert "ZONE" in view
         assert "NonexistentType" not in view
 
+    def test_idfobjects_contains_type_without_objects(self, empty_doc: IDFDocument) -> None:
+        """As in eppy, whose idfobjects holds every type, a schema type is in the view even with no objects."""
+        view = empty_doc.idfobjects
+        assert "MATERIAL" in view
+        assert "Material" in view
+        assert len(view["MATERIAL"]) == 0
+
     def test_idfobjects_iter(self, simple_doc: IDFDocument) -> None:
         view = simple_doc.idfobjects
         types = list(view)
