@@ -921,6 +921,77 @@ class TestSimulateCacheCoversExternalFiles:
         assert mock_run.call_count == 2
 
 
+class TestSimulateCacheKeyCoversRun:
+    """The key covers the EnergyPlus build and the output prefix, not just the model and flags."""
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_other_output_prefix_is_a_miss(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+        kw: dict[str, Any] = {"energyplus": mock_config, "cache": cache}
+        simulate(model, weather_file, output_dir=tmp_path / "a", output_prefix="alpha", **kw)
+        second = simulate(model, weather_file, output_dir=tmp_path / "b", output_prefix="beta", **kw)
+        assert not second.cached
+        assert second.output_prefix == "beta"
+        assert mock_run.call_count == 2
+        third = simulate(model, weather_file, output_dir=tmp_path / "c", output_prefix="beta", **kw)
+        assert third.cached
+        assert third.output_prefix == "beta"
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_other_energyplus_version_is_a_miss(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+        simulate(model, weather_file, energyplus=mock_config, cache=cache)
+        major, minor, patch_ = mock_config.version
+        other = EnergyPlusConfig(
+            executable=mock_config.executable,
+            version=(major, minor, patch_ + 1),
+            install_dir=mock_config.install_dir,
+            idd_path=mock_config.idd_path,
+        )
+        with patch("idfkit.simulation.runner.resolve_version_mismatch", return_value=(model, None)):
+            assert not simulate(model, weather_file, energyplus=other, cache=cache).cached
+        assert mock_run.call_count == 2
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_rebuilt_executable_is_a_miss(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+        simulate(model, weather_file, energyplus=mock_config, cache=cache)
+        assert simulate(model, weather_file, energyplus=mock_config, cache=cache).cached
+        mock_config.executable.write_bytes(b"#!/bin/sh\n# rebuilt\n")
+        assert not simulate(model, weather_file, energyplus=mock_config, cache=cache).cached
+        assert mock_run.call_count == 2
+
+    @patch("idfkit.simulation.runner.run_process")
+    def test_other_installation_is_a_miss(
+        self, mock_run: MagicMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+        simulate(model, weather_file, energyplus=mock_config, cache=cache)
+        other_dir = tmp_path / "other-install"
+        other_dir.mkdir()
+        exe = other_dir / "energyplus"
+        exe.touch()
+        exe.chmod(0o755)
+        other = EnergyPlusConfig(
+            executable=exe, version=mock_config.version, install_dir=other_dir, idd_path=mock_config.idd_path
+        )
+        assert not simulate(model, weather_file, energyplus=other, cache=cache).cached
+
+
 class TestSimulateCacheHitLocalOutputDir:
     """A local hit is copied into ``output_dir`` like a fresh run, and says it was cached."""
 

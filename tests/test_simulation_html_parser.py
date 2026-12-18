@@ -9,7 +9,7 @@ import pytest
 from idfkit.simulation.parsers.html import HTMLResult, HTMLTable
 
 # ---------------------------------------------------------------------------
-# Sample HTML fixture
+# Legacy synthetic fixture: report names and "For:" as bare bold text
 # ---------------------------------------------------------------------------
 
 _SAMPLE_HTML = """\
@@ -326,3 +326,151 @@ class TestParserEdgeCases:
         result = HTMLResult.from_string(html)
         assert len(result) == 1
         assert result[0].title == "Title"
+
+
+# ---------------------------------------------------------------------------
+# EnergyPlus's real eplustbl.htm layout
+# ---------------------------------------------------------------------------
+
+# A trimmed eplustbl.htm as EnergyPlus writes it (OutputReportTabular): the
+# report name and its "For:" qualifier sit in <p> labels with the value in
+# <b>, each table is preceded by a bold subtitle and a FullName comment, and
+# column headers are written as <td>.
+_REAL_EPLUS_HTML = """\
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html>
+<head>
+<title> Building ENVIRONMENT
+  2024-03-14
+  10:05:57
+ - EnergyPlus</title>
+</head>
+<body>
+<p><a href="#toc" style="float: right">Table of Contents</a></p>
+<a name=top></a>
+<p>Program Version:<b>EnergyPlus, Version 24.1.0-9d7789a3ac, YMD=2024.03.14 10:05</b></p>
+<p>Tabular Output Report in Format: <b>HTML</b></p>
+<p>Building: <b>Building</b></p>
+<p>Environment: <b>Chicago Ohare Intl Ap IL USA TMY3 WMO#=725300</b></p>
+<p>Simulation Timestamp: <b>2024-03-14
+  10:05:57</b></p>
+<hr>
+<p><a href="#toc" style="float: right">Table of Contents</a></p>
+<a name=AnnualBuildingUtilityPerformanceSummary::EntireFacility></a>
+<p>Report:<b> Annual Building Utility Performance Summary</b></p>
+<p>For:<b> Entire Facility</b></p>
+<p>Timestamp: <b>2024-03-14
+    10:05:57</b></p>
+<b>Values gathered over      8760.00 hours</b><br><br>
+<b></b><br><br>
+<b>Site and Source Energy</b><br><br>
+<!-- FullName:Annual Building Utility Performance Summary_Entire Facility_Site and Source Energy-->
+<table border="1" cellpadding="4" cellspacing="0">
+  <tr><td></td>
+    <td align="right">Total Energy [GJ]</td>
+  </tr>
+  <tr>
+    <td align="right">Total Site Energy</td>
+    <td align="right">      100.00</td>
+  </tr>
+</table>
+<br><br>
+<b>Comfort and Setpoint Not Met Summary</b><br><br>
+<!-- FullName:Annual Building Utility Performance Summary_Entire Facility_Comfort and Setpoint Not Met Summary-->
+<table border="1" cellpadding="4" cellspacing="0">
+  <tr><td></td>
+    <td align="right">Facility [Hours]</td>
+  </tr>
+  <tr>
+    <td align="right">Time Setpoint Not Met During Occupied Heating</td>
+    <td align="right">        5.00</td>
+  </tr>
+</table>
+<br><br>
+<hr>
+<p><a href="#toc" style="float: right">Table of Contents</a></p>
+<a name=SensibleHeatGainSummary::ZONE_1></a>
+<p>Report:<b> Sensible Heat Gain Summary</b></p>
+<p>For:<b> ZONE_1</b></p>
+<p>Timestamp: <b>2024-03-14
+    10:05:57</b></p>
+<b>Annual Building Sensible Heat Gain Components</b><br><br>
+<!-- FullName:Sensible Heat Gain Summary_ZONE_1_Annual Building Sensible Heat Gain Components-->
+<table border="1" cellpadding="4" cellspacing="0">
+  <tr><td></td>
+    <td align="right">People Sensible Heat Addition [GJ]</td>
+  </tr>
+  <tr>
+    <td align="right">ZONE_1</td>
+    <td align="right">        1.20</td>
+  </tr>
+</table>
+<br><br>
+<hr>
+<p><a href="#toc" style="float: right">Table of Contents</a></p>
+<a name=EnergyMeters::EntireFacility></a>
+<p>Report:<b> Energy Meters</b></p>
+<p>For:<b> Entire Facility</b></p>
+<p>Timestamp: <b>2024-03-14
+    10:05:57</b></p>
+<b>Annual and Peak Values - Electricity</b><br><br>
+<!-- FullName:Energy Meters_Entire Facility_Annual and Peak Values - Electricity-->
+<table border="1" cellpadding="4" cellspacing="0">
+  <tr><td></td>
+    <td align="right">Electricity Annual Value [GJ]</td>
+  </tr>
+  <tr>
+    <td align="right">Electricity:Facility</td>
+    <td align="right">       10.00</td>
+  </tr>
+</table>
+<br><br>
+</body>
+</html>
+"""
+
+
+class TestRealEnergyPlusLayout:
+    @pytest.fixture()
+    def real(self) -> HTMLResult:
+        return HTMLResult.from_string(_REAL_EPLUS_HTML)
+
+    def test_table_titles_are_the_bold_subtitles(self, real: HTMLResult) -> None:
+        assert [t.title for t in real] == [
+            "Site and Source Energy",
+            "Comfort and Setpoint Not Met Summary",
+            "Annual Building Sensible Heat Gain Components",
+            "Annual and Peak Values - Electricity",
+        ]
+
+    def test_report_name_comes_from_report_label(self, real: HTMLResult) -> None:
+        assert [t.report_name for t in real] == [
+            "Annual Building Utility Performance Summary",
+            "Annual Building Utility Performance Summary",
+            "Sensible Heat Gain Summary",
+            "Energy Meters",
+        ]
+
+    def test_for_string_comes_from_for_label(self, real: HTMLResult) -> None:
+        assert [t.for_string for t in real] == ["Entire Facility", "Entire Facility", "ZONE_1", "Entire Facility"]
+
+    def test_tablesbyreport_groups_by_real_report(self, real: HTMLResult) -> None:
+        abups = real.tablesbyreport("Annual Building Utility")
+        assert [t.title for t in abups] == ["Site and Source Energy", "Comfort and Setpoint Not Met Summary"]
+        assert len(real.tablesbyreport("Energy Meters")) == 1
+
+    def test_td_headers_and_values(self, real: HTMLResult) -> None:
+        assert real[0].to_dict()["Total Site Energy"]["Total Energy [GJ]"] == "100.00"
+
+    def test_fullname_comment_used_without_labels(self) -> None:
+        """A table with only the FullName comment still gets its report and qualifier."""
+        html = (
+            "<html><body><b>Site and Source Energy</b><br><br>"
+            "<!-- FullName:Annual Building Utility Performance Summary_Entire Facility_Site and Source Energy-->"
+            "<table><tr><td></td><td>Total Energy [GJ]</td></tr><tr><td>Total Site Energy</td><td>1</td></tr></table>"
+            "</body></html>"
+        )
+        table = HTMLResult.from_string(html)[0]
+        assert table.report_name == "Annual Building Utility Performance Summary"
+        assert table.for_string == "Entire Facility"
+        assert table.title == "Site and Source Energy"
