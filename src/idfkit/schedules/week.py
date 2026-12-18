@@ -5,12 +5,19 @@ Handles Schedule:Week:Daily and Schedule:Week:Compact objects.
 
 from __future__ import annotations
 
+import weakref
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, cast
 
-from idfkit.schedules.day_types import DAY_TYPE_PRIORITY, get_applicable_day_types
+from idfkit.schedules.day_types import (
+    DayTypeAssignment,
+    assign_day_types,
+    get_applicable_day_types,
+    parse_for_day_types,
+    specific_day_type,
+)
+from idfkit.schedules.errors import MalformedScheduleError
 from idfkit.schedules.types import (
-    DAY_TYPE_ALL_OTHER_DAYS,
     DayType,
     Interpolation,
 )
@@ -22,7 +29,13 @@ if TYPE_CHECKING:
 __all__ = [
     "evaluate_week_compact",
     "evaluate_week_daily",
+    "week_compact_problems",
 ]
+
+# Per Schedule:Week:Compact: (pairs, their day-type assignment, problems, mutation_version). Evaluation
+# reads them at every timestep, so they are worked out once per object and again when it is mutated.
+_Assigned = tuple[list[tuple[str, str]], DayTypeAssignment, tuple[str, ...]]
+_assignment_cache: weakref.WeakKeyDictionary[IDFObject, tuple[_Assigned, object]] = weakref.WeakKeyDictionary()
 
 # Schedule:Week:Daily field order (EnergyPlus uses Sunday as first day)
 _WEEK_DAILY_FIELDS = [
@@ -246,6 +259,10 @@ def evaluate_week_compact(
 
     Returns:
         The schedule value.
+
+    Raises:
+        MalformedScheduleError: If EnergyPlus would refuse the week's day-type assignments (see
+            [week_compact_problems][idfkit.schedules.week.week_compact_problems]).
     """
     from idfkit.schedules.day import (
         evaluate_constant,
@@ -254,6 +271,11 @@ def evaluate_week_compact(
         evaluate_day_list,
     )
 
+    problems = _assigned(obj)[2]
+    if problems:
+        msg = f"Schedule:Week:Compact {obj.name!r} would stop EnergyPlus: " + "; ".join(problems)
+        raise MalformedScheduleError(msg)
+
     d = dt.date()
 
     # Determine what day types apply to this date
@@ -261,7 +283,7 @@ def evaluate_week_compact(
         d, day_type, holidays or set(), custom_day_1 or set(), custom_day_2 or set()
     )
 
-    # Find the first matching DayType List / Schedule:Day Name pair
+    # Find the DayType List / Schedule:Day Name pair EnergyPlus assigns the day type
     day_name = _find_matching_day_in_week_compact(obj, applicable_types)
 
     if day_name is None:
@@ -287,26 +309,13 @@ def evaluate_week_compact(
         raise ValueError(msg)
 
 
-def _find_matching_day_in_week_compact(obj: IDFObject, applicable_types: set[str]) -> str | None:
-    """Find the day schedule name that matches the applicable day types.
+def _week_compact_pairs(obj: IDFObject) -> list[tuple[str, str]]:
+    """The ``(DayType List, Schedule:Day Name)`` pairs of a Schedule:Week:Compact, in order.
 
-    Schedule:Week:Compact has pairs of fields:
-    - "DayType List 1", "Schedule:Day Name 1"
-    - "DayType List 2", "Schedule:Day Name 2"
-    - etc.
-
-    Args:
-        obj: The Schedule:Week:Compact object.
-        applicable_types: Set of day type strings that apply.
-
-    Returns:
-        The matching day schedule name, or None.
+    Schedule:Week:Compact stores them as ``obj.data["data"]``: a list of
+    ``{"daytype_list": ..., "schedule_day_name": ...}`` dicts. Incomplete pairs are left out.
     """
-    # Build a map of day type -> schedule name from the canonical wrapper.
-    # Schedule:Week:Compact stores its DayType/Schedule pairs as
-    # ``obj.data["data"]`` — a list of ``{"daytype_list": ..., "schedule_day_name": ...}`` dicts.
-    type_to_schedule: dict[str, str] = {}
-
+    pairs: list[tuple[str, str]] = []
     items_raw: Any = obj.data.get("data") or []
     if not isinstance(items_raw, list):
         items_raw = []
@@ -315,20 +324,62 @@ def _find_matching_day_in_week_compact(obj: IDFObject, applicable_types: set[str
         schedule_value = item.get("schedule_day_name")
         if daytype_value is None or schedule_value is None:
             continue
+        pairs.append((str(daytype_value), str(schedule_value)))
+    return pairs
 
-        # DayType List can have multiple day types separated by spaces
-        daytype_str = str(daytype_value)
-        schedule_name = str(schedule_value)
-        for dt_part in daytype_str.split():
-            type_to_schedule[dt_part] = schedule_name
 
-    # Find the first matching day type by priority
-    for dt in DAY_TYPE_PRIORITY:
-        if dt in applicable_types and dt in type_to_schedule:
-            return type_to_schedule[dt]
+def _assigned(obj: IDFObject) -> _Assigned:
+    """The pairs of a Schedule:Week:Compact, their day-type assignment and its problems, cached per version."""
+    version = obj.mutation_version
+    cached = _assignment_cache.get(obj)
+    if cached is not None and cached[1] == version:
+        return cached[0]
+    pairs = _week_compact_pairs(obj)
+    assignment = assign_day_types(parse_for_day_types(text) for text, _ in pairs)
+    problems = [f"DayType List {pairs[i][0]!r} names no day type EnergyPlus knows" for i in assignment.empty]
+    problems.extend(
+        f"DayType List {pairs[i][0]!r} assigns {', '.join(days)}, which an earlier DayType List already has "
+        "(a duplicate assignment)"
+        for i, days in assignment.duplicates
+    )
+    if assignment.missing:
+        problems.append(f"Missing some day assignments: {', '.join(assignment.missing)}")
+    result: _Assigned = (pairs, assignment, tuple(problems))
+    _assignment_cache[obj] = (result, version)
+    return result
 
-    # Fallback to AllOtherDays if available
-    if DAY_TYPE_ALL_OTHER_DAYS in type_to_schedule:
-        return type_to_schedule[DAY_TYPE_ALL_OTHER_DAYS]
 
-    return None
+def week_compact_problems(obj: IDFObject) -> list[str]:
+    """List the ``DayType List`` assignments of a Schedule:Week:Compact that EnergyPlus refuses as severe.
+
+    EnergyPlus reads each ``DayType List`` as a Schedule:Compact ``For:`` field (by keyword
+    substring), and stops on a field naming no day type, on a day type assigned twice, and on a week
+    that leaves a day type unassigned ("Missing some day assignments").
+
+    Args:
+        obj: The Schedule:Week:Compact object.
+
+    Returns:
+        One message per problem; empty when every day type is assigned exactly once.
+    """
+    return list(_assigned(obj)[2])
+
+
+def _find_matching_day_in_week_compact(obj: IDFObject, applicable_types: set[str]) -> str | None:
+    """Find the day schedule name EnergyPlus gives the date's day type.
+
+    Each ``DayType List`` is read as EnergyPlus reads a ``For:`` field, by case-insensitive keyword
+    substring (``For:Weekdays``, ``weekdays`` and ``Weekdays,Holiday`` all name weekdays), and the
+    fields are assigned day types as [assign_day_types][idfkit.schedules.day_types.assign_day_types]
+    assigns them.
+
+    Args:
+        obj: The Schedule:Week:Compact object.
+        applicable_types: Set of day type strings that apply.
+
+    Returns:
+        The matching day schedule name, or None if no field assigns the date's day type.
+    """
+    pairs, assignment, _ = _assigned(obj)
+    index = assignment.field_for_day_type(specific_day_type(applicable_types))
+    return None if index is None else pairs[index][1]

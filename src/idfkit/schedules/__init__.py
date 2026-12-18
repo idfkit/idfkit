@@ -83,6 +83,7 @@ from idfkit.schedules.file import ScheduleFileCache
 from idfkit.schedules.holidays import (
     extract_special_days,
     get_holidays,
+    get_special_day_types,
     get_special_days_by_type,
 )
 from idfkit.schedules.series import plot_day, plot_schedule, plot_week, to_series
@@ -122,6 +123,7 @@ __all__ = [
     "evaluate",
     "extract_special_days",
     "get_holidays",
+    "get_special_day_types",
     "get_special_days_by_type",
     "plot_day",
     "plot_schedule",

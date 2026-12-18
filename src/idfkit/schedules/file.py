@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from idfkit._forksafe import ForkSafeLock
+from idfkit.schedules.errors import MalformedScheduleError
 from idfkit.schedules.time_utils import MINUTES_PER_DAY, step_minute_values, time_to_minutes, timestep_value
 from idfkit.schedules.types import Interpolation
 from idfkit.simulation.fs import FileSystem, LocalFileSystem
@@ -185,13 +186,21 @@ def _read_schedule_file(
 ) -> list[float]:
     """Read schedule values from a CSV file.
 
+    The first ``Rows to Skip at Top`` lines are skipped; every line after them is a row of data,
+    as EnergyPlus reads it. A row whose cell is blank is skipped, as EnergyPlus's CSV reader skips it,
+    which moves every later value up a row: a warning says so unless the blank rows end the file.
+
     Args:
         obj: The Schedule:File object.
         fs: FileSystem for reading the file.
         file_path: Resolved path to the file.
 
     Returns:
-        List of schedule values.
+        List of schedule values, one per data row.
+
+    Raises:
+        MalformedScheduleError: If a data row's cell in the column is not a number. EnergyPlus stops on
+            such a file; dropping the row would shift every later value by one row.
     """
     # Get configuration from the object
     column = obj.get("Column Number")
@@ -203,34 +212,53 @@ def _read_schedule_file(
     separator_name = obj.get("Column Separator")
     separator = "," if separator_name is None else _SEPARATORS.get(str(separator_name), ",")
 
-    # Read and parse the file
-    text = fs.read_text(file_path)
-    lines = text.strip().split("\n")
-
-    # Skip header rows
-    data_lines = lines[rows_to_skip:]
+    # Read and parse the file. Blank lines at the end are not rows, and a UTF-8 byte order mark is not
+    # part of the first row: EnergyPlus reads "\ufeff1.0" as 1.0.
+    text = fs.read_text(file_path).removeprefix("\ufeff")
+    lines = text.rstrip().splitlines()
 
     values: list[float] = []
-    for line in data_lines:
-        if not line.strip():
-            continue
-
+    blank_rows: list[int] = []
+    for row, line in enumerate(lines[rows_to_skip:], start=rows_to_skip + 1):
         cols = line.split(separator)
-        if column <= len(cols):
-            try:
-                # Column is 1-based
-                value = float(cols[column - 1].strip())
-                values.append(value)
-            except ValueError:
-                # Skip non-numeric values
-                continue
-        else:
+        if column > len(cols) and line.strip():
             warnings.warn(
                 f"Schedule:File row has {len(cols)} columns, but column {column} was requested",
                 stacklevel=2,
             )
+            continue
+        cell = cols[column - 1].strip() if column <= len(cols) else ""
+        if not cell:
+            blank_rows.append(row)
+            continue
+        try:
+            values.append(float(cell))
+        except ValueError:
+            msg = (
+                f"Schedule:File {obj.name!r}: row {row} of {file_path} has {cell!r} in column {column}, not a "
+                "number; set 'Rows to Skip at Top' to skip header rows"
+            )
+            raise MalformedScheduleError(msg) from None
 
+    if blank_rows:
+        shown = ", ".join(str(r) for r in blank_rows[:5]) + (" ..." if len(blank_rows) > 5 else "")
+        warnings.warn(
+            f"Schedule:File {obj.name!r}: row {shown} of {file_path} is blank in column {column}; EnergyPlus skips "
+            "such rows, so every later value moves up a row",
+            UserWarning,
+            stacklevel=2,
+        )
     return values
+
+
+def _required_rows(obj: IDFObject, minutes_per_item: int) -> int:
+    """The number of data rows EnergyPlus requires of a Schedule:File."""
+    if minutes_per_item <= 0 or 60 % minutes_per_item:
+        msg = f"Schedule:File {obj.name!r}: 'Minutes per Item' is {minutes_per_item}, which does not divide 60"
+        raise MalformedScheduleError(msg)
+    hours = obj.get("Number of Hours of Data")
+    hours = 8760 if hours is None or hours == "" else int(float(hours))
+    return hours * (60 // minutes_per_item)
 
 
 def _get_interpolation_from_obj(obj: IDFObject, default: Interpolation) -> Interpolation:
@@ -289,6 +317,15 @@ def evaluate_schedule_file(
 
     Returns:
         The schedule value at the given time.
+
+    Warns:
+        UserWarning: If the file has fewer rows than ``Number of Hours of Data`` (8760 by default) needs.
+            EnergyPlus warns about such a file too, and reads the rows it has.
+
+    Raises:
+        MalformedScheduleError: If a data row is not a number, ``Minutes per Item`` does not divide 60,
+            or the file has no row for the day evaluated: past its last row EnergyPlus reads memory the
+            file never filled.
     """
     fs = fs or LocalFileSystem()
     cache = cache or _default_cache
@@ -297,15 +334,26 @@ def evaluate_schedule_file(
     minutes_per_item = obj.get("Minutes per Item")
     minutes_per_item = 60 if minutes_per_item is None else int(minutes_per_item)
 
+    required = _required_rows(obj, minutes_per_item)
     values = cache.get_values(obj, fs, base_path)
-    if not values:
-        return 0.0
+    if len(values) < required:
+        warnings.warn(
+            f"Schedule:File {obj.name!r} has {len(values)} rows of data, fewer than the {required} its "
+            f"'Number of Hours of Data' needs at {minutes_per_item} minutes per item; EnergyPlus warns and "
+            "reads the rows it has",
+            UserWarning,
+            stacklevel=2,
+        )
 
     rows_per_day = MINUTES_PER_DAY // minutes_per_item
     first = _file_day(dt.date(), len(values), rows_per_day) * rows_per_day
-    if first >= len(values):
-        return values[-1]
     day = tuple(values[first : first + rows_per_day])
+    if len(day) < rows_per_day:
+        msg = (
+            f"Schedule:File {obj.name!r} has no data for {dt.month}/{dt.day}: its {len(values)} rows end before "
+            "that day, and EnergyPlus reads memory the file never filled in their place"
+        )
+        raise MalformedScheduleError(msg)
     minute = min(int(time_to_minutes(dt.time())), MINUTES_PER_DAY - 1)
 
     if minutes_per_item >= 60:

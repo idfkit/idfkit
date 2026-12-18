@@ -149,13 +149,16 @@ raw = cache.get_values(file_sched, LocalFileSystem())  # parsed once, cached by 
 
 
 # --8<-- [start:holidays]
-from idfkit.schedules import get_holidays, extract_special_days
+from idfkit.schedules import get_holidays, extract_special_days, get_special_day_types
 
 # Pull RunPeriodControl:SpecialDays from a document for a year
 specials = extract_special_days(doc, 2024)
 
 # Set[date] of dates classified as holidays for that year
 holidays = get_holidays(doc, 2024)
+
+# {date: "Holiday" | "CustomDay1" | ... | "WinterDesignDay"}, later SpecialDays overwriting earlier ones
+day_types = get_special_day_types(doc, 2024)
 # --8<-- [end:holidays]
 
 

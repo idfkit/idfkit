@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from datetime import datetime, time
 from unittest.mock import MagicMock
 
 import pytest
 
+from idfkit import new_document
+from idfkit.schedules import evaluate
 from idfkit.schedules.day import (
     _parse_time,
     evaluate_constant,
@@ -16,13 +17,11 @@ from idfkit.schedules.day import (
     evaluate_day_list,
     get_day_values,
 )
+from idfkit.schedules.errors import MalformedScheduleError
 from idfkit.schedules.time_utils import time_to_minutes
 from idfkit.schedules.types import Interpolation
 
-
-def _list_items(get: Callable[[str], object]) -> list[dict[str, object]]:
-    """Canonical Schedule:Day:List items for a mock whose ``get`` answers ``Value N``."""
-    return [{"value": v} for n in range(1, 1441) if (v := get(f"Value {n}")) is not None]
+from ._day_list import list_items
 
 
 class TestParseTime:
@@ -210,7 +209,7 @@ class TestEvaluateDayList:
             return None
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field)}
         return obj
 
     def test_evaluate(self, list_schedule: MagicMock) -> None:
@@ -334,12 +333,14 @@ class TestParseIntervalTimeValuesEdgeCases:
     """Tests for edge cases in _parse_interval_time_values (lines 194->216, 204)."""
 
     def test_value_none_causes_break(self) -> None:
-        """When value_until_time is None, parsing stops at that item."""
+        """When value_until_time is None, parsing stops at that item, leaving a day without values."""
         obj = MagicMock()
+        obj.name = "DI"
         obj.data = {"data": [{"time": "08:00", "value_until_time": None}]}
-        # With no valid value, there are no time_values -> returns 0.0
-        result = evaluate_day_interval(obj, datetime(2024, 1, 1, 6, 0))
-        assert result == 0.0
+        # With no valid value there are no time values: EnergyPlus refuses the day, so it raises
+        # (it used to read 0.0).
+        with pytest.raises(MalformedScheduleError, match="no time"):
+            evaluate_day_interval(obj, datetime(2024, 1, 1, 6, 0))
 
     def test_all_144_intervals_exhausted(self) -> None:
         """144 ten-minute intervals span the full day."""
@@ -374,7 +375,7 @@ class TestEvaluateDayListInterpolation:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field, 60)}
         # [0:30, 1:30) is half Value 1 (0.0) and half Value 2 (1.0).
         assert evaluate_day_list(obj, datetime(2024, 1, 1, 0, 30), interval_minutes=60) == pytest.approx(0.5)
         # On the hour the average over the hour is the step value, not a ramp.
@@ -394,7 +395,7 @@ class TestEvaluateDayListInterpolation:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field, 60)}
         result = evaluate_day_list(obj, datetime(2024, 1, 1, 0, 0))
         assert result == 0.0
 
@@ -413,7 +414,7 @@ class TestEvaluateDayListInterpolation:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field, 60)}
         assert evaluate_day_list(obj, datetime(2024, 1, 1, 1, 30)) == 1.0
         assert evaluate_day_list(obj, datetime(2024, 1, 1, 0, 0), interval_minutes=60) == 0.0
 
@@ -435,7 +436,7 @@ class TestEvaluateDayListExplicitNo:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field, 30)}
         # Averaging [0:00, 1:00) would give 0.5; the object asks for No, which reads the last minute.
         assert evaluate_day_list(obj, datetime(2024, 1, 1, 0, 0), Interpolation.AVERAGE, 60) == 1.0
 
@@ -457,7 +458,7 @@ class TestEvaluateDayListInterpolateOther:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field, 60)}
         # With "Other" as the interpolate value, interpolation stays NO
         result = evaluate_day_list(obj, datetime(2024, 1, 1, 0, 0))
         assert isinstance(result, float)
@@ -466,8 +467,8 @@ class TestEvaluateDayListInterpolateOther:
 class TestEvaluateDayListEmpty:
     """Test evaluate_day_list when no values exist (line 172)."""
 
-    def test_no_values_returns_zero(self) -> None:
-        """No Value fields returns 0.0."""
+    def test_no_values_raises(self) -> None:
+        """A list without values does not fill the day, which EnergyPlus refuses; it used to read 0.0."""
         obj = MagicMock()
 
         def get_field(field: str) -> object:
@@ -478,9 +479,9 @@ class TestEvaluateDayListEmpty:
             return None
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
-        result = evaluate_day_list(obj, datetime(2024, 1, 1, 10, 0))
-        assert result == 0.0
+        obj.data = {"extensions": list_items(get_field)}
+        with pytest.raises(MalformedScheduleError, match="0 items"):
+            evaluate_day_list(obj, datetime(2024, 1, 1, 10, 0))
 
 
 class TestEvaluateDayListEndOfDay:
@@ -503,7 +504,7 @@ class TestEvaluateDayListEndOfDay:
             return None
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field)}
         result = evaluate_day_list(obj, datetime(2024, 1, 1, 23, 0))
         assert result == 1.0
 
@@ -548,7 +549,47 @@ class TestGetDayValuesAllTypes:
             return None
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": list_items(get_field)}
         result = get_day_values(obj, timestep=1)
         assert len(result) == 24
         assert all(v == 0.9 for v in result)
+
+
+class TestIncompleteDaysRaise:
+    """Day schedules EnergyPlus refuses as incomplete raise instead of being extended."""
+
+    def test_day_interval_ending_before_midnight_raises(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        di = doc.add(
+            "Schedule:Day:Interval",
+            "DI",
+            data=[{"time": "08:00", "value_until_time": 0}, {"time": "18:00", "value_until_time": 1}],
+        )
+        with pytest.raises(MalformedScheduleError, match=r"18:00.*24:00"):
+            evaluate(di, datetime(2024, 1, 1, 22))
+
+    @pytest.mark.parametrize(
+        ("minutes_per_item", "n_items", "match"),
+        [
+            pytest.param(60, 12, r"12 items.*24", id="too-few-items"),
+            pytest.param(60, 25, "25 items", id="too-many-items"),
+            pytest.param(7, 206, "divide 60", id="minutes-per-item-must-divide-the-hour"),
+        ],
+    )
+    def test_malformed_day_list_raises(self, minutes_per_item: int, n_items: int, match: str) -> None:
+        doc = new_document(version=(24, 1, 0))
+        dl = doc.add(
+            "Schedule:Day:List",
+            "DL",
+            minutes_per_item=minutes_per_item,
+            extensions=[{"value": float(i)} for i in range(n_items)],
+        )
+        with pytest.raises(MalformedScheduleError, match=match):
+            evaluate(dl, datetime(2024, 1, 1, 20))
+
+    def test_complete_day_list_evaluates(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        dl = doc.add(
+            "Schedule:Day:List", "DL", minutes_per_item=30, extensions=[{"value": float(i)} for i in range(48)]
+        )
+        assert evaluate(dl, datetime(2024, 1, 1, 20, 30)) == 41.0
