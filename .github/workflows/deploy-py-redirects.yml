@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # The interlock for FR-090: the cutover may not proceed until the last full build of this
       # host is retained and still within its window. archive-retired-site.yml uploads it.

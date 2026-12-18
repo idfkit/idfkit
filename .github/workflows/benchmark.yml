@@ -70,7 +70,7 @@ jobs:
       matrix:
         run: ${{ fromJson(needs.setup.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.setup.outputs.ref }}
 
@@ -85,7 +85,7 @@ jobs:
       - name: Run benchmark
         run: uv run --group benchmark python benchmarks/bench.py
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: results-run-${{ matrix.run }}
           path: benchmarks/results.json
@@ -98,7 +98,7 @@ jobs:
     permissions:
       contents: write  # needed to upload to the triggering release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.setup.outputs.ref }}
 
@@ -110,7 +110,7 @@ jobs:
       - name: Install benchmark deps
         run: uv sync --frozen --group benchmark
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: per-run
           pattern: results-run-*
@@ -127,7 +127,7 @@ jobs:
           ls -l benchmarks/assets/
           echo "::endgroup::"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: benchmark-results
           path: |
