@@ -135,7 +135,7 @@ Common codes (see `ValidationError.code`):
 
 - `W005` — a floor whose vertex order makes it face up, or a roof or ceiling that faces down (reported with `check_geometry`), read under `GlobalGeometryRules`' entry direction. Its vertices are reversed, as a clockwise footprint extruded by hand gives; EnergyPlus runs it with only an "upside down" warning and a wrong zone volume.
 - `W006` — a schedule naming a `ScheduleTypeLimits` that does not exist. EnergyPlus only warns and runs the schedule without checking its values against limits, so it is not an `E009` error.
-- `W007` — the model has no `Building` or no `GlobalGeometryRules`, the types the schema requires in every model (reported with `check_required`, and with `object_types` only when it names the type). EnergyPlus refuses to run such a model; it is a warning so that a model under construction, or a fragment, still validates. `new_document()` adds both.
+- `W007` — the model has no `Building` or no `GlobalGeometryRules`, the types the schema requires in every model (reported only with `check_required_objects=True`, and with `object_types` only when it names the type). EnergyPlus refuses to run such a model; it is off by default so that a model under construction, or a fragment, still validates and the default findings stay those of the idfkit-conformance corpus. `new_document()` adds both.
 
 These codes are stable; agents and CI checks can filter on them.
 
