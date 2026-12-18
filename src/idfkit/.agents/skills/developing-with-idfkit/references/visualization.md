@@ -77,21 +77,21 @@ cfg = ModelViewConfig(
 view_model(doc, config=cfg).show()
 ```
 
-`view_model` returns a `plotly.graph_objects.Figure` — call `.show()`, `.write_image()`, or `.write_html()` on it. Requires `idfkit[plotly]`. `ColorBy` members: `ZONE`, `SURFACE_TYPE`, `BOUNDARY_CONDITION`, `CONSTRUCTION`. `zones=` (on `view_model`, `view_floor_plan`, `view_exploded` and `view_normals`) takes zone names or `Zone` objects; a name no `Zone` has raises `ObjectNotFoundError` rather than drawing an empty figure.
+`view_model` returns a `plotly.graph_objects.Figure` — call `.show()`, `.write_image()`, or `.write_html()` on it. Requires `idfkit[plotly]`. `ColorBy` members: `ZONE`, `SURFACE_TYPE`, `BOUNDARY_CONDITION`, `CONSTRUCTION`. `zones=` (on `view_model`, `view_floor_plan`, `view_exploded` and `view_normals`) takes zone names or `Zone` objects; a name no `Zone` has raises `ObjectNotFoundError` rather than drawing an empty figure. Geometry the views cannot draw (simplified types such as `Wall:Exterior` or a simple `Window`, and objects `get_scene` could not place) is named in a `UserWarning`; check `get_scene(doc).unattempted` / `.unresolved` when a figure looks incomplete.
 
 ## Floor plans and exploded views
 
 ```python
 from idfkit.visualization import view_floor_plan, view_exploded
 
-# Single-story plan
-view_floor_plan(doc, z_cut=0.5).show()  # cuts at Z=0.5 m
+# Ground-storey section of a multi-storey model
+view_floor_plan(doc, z_cut=0.5).show()  # section at Z=0.5 m: only the storey it cuts
 
 # Per-zone exploded view
 view_exploded(doc, separation=2.0).show()  # each zone offset by 2 m
 ```
 
-`view_floor_plan` is most useful for confirming zoning and core/perimeter splits. `view_exploded` is best for confirming surface ownership and adjacency.
+`view_floor_plan` is most useful for confirming zoning and core/perimeter splits. Without `z_cut` it overlays the floors of every storey; with `z_cut` it draws a section of only the zones whose height range contains the cut (their floors at or below it plus the walls crossing it), so `z_cut=0.5` shows the ground storey of a multi-storey block. `view_exploded` is best for confirming surface ownership and adjacency.
 
 ## Normals view (debugging)
 

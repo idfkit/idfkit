@@ -144,7 +144,7 @@ for orientation, ratio in [("North", 0.3), ("South", 0.5), ("East", 0.4), ("West
 
 ## Surface matching
 
-`intersect_and_match()` finds coplanar, oppositely-facing surfaces from adjacent zones that overlap and **splits** them as needed into congruent matched fragments (interior `Surface` boundary, cross-referenced) plus exterior remainders. A single long wall shared with several smaller neighbouring zones is split into one matched fragment per neighbour. It works for walls and horizontal floor/ceiling pairs alike, returns a typed `MatchReport`, and accepts a `MatchOptions` for tuning tolerances and scope. Detailed windows are re-homed onto the fragment that contains them; a window straddling a cut leaves that surface unsplit and is recorded in `report.fenestration_conflicts` (never silently clipped). `intersect_match()` is a void-returning shorthand that runs it with default options.
+`intersect_and_match()` finds coplanar, oppositely-facing surfaces from adjacent zones that overlap and **splits** them as needed into congruent matched fragments (interior `Surface` boundary, cross-referenced) plus exterior remainders. A single long wall shared with several smaller neighbouring zones is split into one matched fragment per neighbour. It works for walls and horizontal floor/ceiling pairs alike, returns a typed `MatchReport`, and accepts a `MatchOptions` for tuning tolerances and scope. It reads `BuildingSurface:Detailed`, `Wall:Detailed`, `Floor:Detailed` and `RoofCeiling:Detailed` (not the simplified vertex-less types), compares them in world coordinates (zone origins and `direction_of_relative_north` apply under `Relative` `GlobalGeometryRules`) and writes each fragment back in its own zone's frame, as the source's object type with every non-geometry field copied. Concave outlines (two L-shaped floor plates) match too; an overlap that falls apart into several pieces gives one matched pair per piece. Detailed windows are re-homed onto the fragment that contains them; a window straddling a cut leaves that surface unsplit, and a window or door that would land on a matched interior fragment (which would need a partner subsurface) leaves that overlap unmatched. Both are recorded in `report.fenestration_conflicts` (never silently clipped). `report.unmatched_exteriors` counts every eligible surface left without a match. `intersect_match()` is a void-returning shorthand that runs it with default options.
 
 ```python
 from idfkit import MatchOptions, intersect_and_match, intersect_match
@@ -174,6 +174,7 @@ from idfkit import (
     polygon_area_2d,
     polygon_contains_2d,
     polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     polygon_difference_2d,
 )
 
@@ -185,9 +186,14 @@ polygon_area_2d(a)  # 50.0
 polygon_contains_2d(a, inner)  # True (every vertex of inner is inside a)
 polygon_intersection_2d(a, b)  # overlapping rectangle
 polygon_difference_2d(a, b)  # a minus b: [(0, 0), (5, 0), (5, 5), (0, 5)]
+
+# A bar across a U's notch overlaps both arms: two pieces, so use the parts form.
+u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+bar = [(0, 5), (10, 5), (10, 8), (0, 8)]
+polygon_intersection_parts_2d(u_shape, bar)  # two 3 x 3 squares, largest first
 ```
 
-These take 2D `(x, y)` tuples (not `Vector3D`) because the typical use is on building footprints in plan view.
+These take 2D `(x, y)` tuples (not `Vector3D`) because the typical use is on building footprints in plan view. `polygon_intersection_2d` accepts convex and concave outlines alike; when the overlap of two concave outlines falls apart into several pieces it raises `ValueError` (one ring cannot hold them) and `polygon_intersection_parts_2d` returns the pieces instead.
 
 `polygon_difference_2d` returns one clean, counter-clockwise, simple polygon with no duplicate or coincident vertices, ready for `create_block`. The subtracted polygon may cross the outer boundary, sit flush with a corner, or extend outside it. A single ring cannot describe a result with a hole (the subtracted polygon strictly inside) or a result in several pieces, so `polygon_difference_2d` raises `ValueError` for those. Use `polygon_difference_parts_2d` from `idfkit.geometry` there. It subtracts any number of polygons and returns hole-free pieces, largest first, each one a valid EnergyPlus surface outline or `create_block` footprint. Building each piece with its own `create_block` call leaves the walls along the cuts as exterior walls; `create_courtyard_block` (in `idfkit.zoning`) builds the pieces as zones of one block so those walls are paired interior walls:
 

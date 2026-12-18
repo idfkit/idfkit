@@ -567,7 +567,7 @@ def _collect_surfaces(doc: AnyIDFDocument, opts: MatchOptions) -> list[_Surf]:
     frames = _zone_frames(doc)
     result: list[_Surf] = []
     for obj_type in _SURFACE_OBJECT_TYPES:
-        for obj in doc[obj_type]:
+        for obj in doc.get_collection(obj_type):
             st = _surface_class(obj)
             if st not in opts.surface_classes:
                 continue
@@ -869,7 +869,7 @@ def _emit(
     # Pass 1: assign a name to every fragment and record it per region+side.
     names: dict[int, list[str]] = {}  # surf id -> fragment names (parallel to frags)
     region_names: dict[int, dict[int, str]] = {}  # region id -> {side: name}
-    used = {o.name for t in _SURFACE_OBJECT_TYPES for o in doc[t]}
+    used = {o.name for t in _SURFACE_OBJECT_TYPES for o in doc.get_collection(t)}
     for p in projected:
         sid = id(p.surf.obj)
         if sid in conflicted:
