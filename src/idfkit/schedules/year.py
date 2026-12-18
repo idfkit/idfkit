@@ -60,10 +60,21 @@ def _parse_month_day(month_str: str, day_str: str) -> tuple[int, int]:
     }
 
     month_str = str(month_str).strip().lower()
-    month = month_names[month_str] if month_str in month_names else int(month_str)
+    month = month_names[month_str] if month_str in month_names else _whole_number(month_str)
 
-    day = int(day_str)
+    day = _whole_number(str(day_str))
     return month, day
+
+
+def _whole_number(text: str) -> int:
+    """*text* as an int, reading ``"1.0"`` as 1: the schemas of EnergyPlus 8.9-22.1 type months and days as numbers."""
+    try:
+        return int(text)
+    except ValueError:
+        number = float(text)
+        if not number.is_integer():
+            raise
+        return int(number)
 
 
 def evaluate_year(
@@ -158,6 +169,27 @@ def _label(index: int) -> str:
     return f"{d.month}/{d.day}"
 
 
+_RANGE_FIELDS = ("schedule_week_name", "start_month", "start_day", "end_month", "end_day")
+
+
+def _week_ranges(obj: IDFObject) -> list[dict[str, Any]]:
+    """The date-range groups of a Schedule:Year: dicts with schedule_week_name / start_month / start_day /
+    end_month / end_day.
+
+    They are stored canonically as ``obj.data["schedule_weeks"]``. EnergyPlus 8.9's schema has no extensible
+    group for Schedule:Year, so a model at 8.9 numbers them instead: ``schedule_week_name_1``,
+    ``start_month_1``, and so on.
+    """
+    items_raw: Any = obj.data.get("schedule_weeks")
+    if isinstance(items_raw, list):
+        return cast("list[dict[str, Any]]", items_raw)
+    ranges: list[dict[str, Any]] = []
+    while any(f"{key}_{len(ranges) + 1}" in obj.data for key in _RANGE_FIELDS):
+        number = len(ranges) + 1
+        ranges.append({key: obj.data.get(f"{key}_{number}") for key in _RANGE_FIELDS})
+    return ranges
+
+
 def _week_days(obj: IDFObject) -> tuple[tuple[str | None, ...], tuple[str, ...]]:
     """The week name of each leap-calendar day of a Schedule:Year, and what EnergyPlus would refuse.
 
@@ -170,12 +202,7 @@ def _week_days(obj: IDFObject) -> tuple[tuple[str | None, ...], tuple[str, ...]]
         return cached[0], cached[1]
     days: list[str | None] = [None] * _DAYS
     overlaps: list[int] = []
-    # Schedule:Year stores its date-range groups canonically as ``obj.data["schedule_weeks"]``: dicts with
-    # schedule_week_name / start_month / start_day / end_month / end_day.
-    items_raw: Any = obj.data.get("schedule_weeks") or []
-    if not isinstance(items_raw, list):
-        items_raw = []
-    for item in cast("list[dict[str, Any]]", items_raw):
+    for item in _week_ranges(obj):
         week_name = item.get("schedule_week_name")
         bounds = (item.get("start_month"), item.get("start_day"), item.get("end_month"), item.get("end_day"))
         if week_name is None or any(v is None for v in bounds):

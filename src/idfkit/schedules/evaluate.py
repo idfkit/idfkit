@@ -109,7 +109,8 @@ def _dst_days(
     if schedule.obj_type in _NO_DST_TYPES:
         return set()
     if schedule.obj_type == "Schedule:File":
-        adjust = schedule.get("Adjust Schedule for Daylight Savings")
+        # Read from the data: the field arrived in EnergyPlus 22.1, and before it every Schedule:File follows DST.
+        adjust = schedule.data.get("adjust_schedule_for_daylight_savings")
         if isinstance(adjust, str) and adjust.strip().lower() == "no":
             return set()
     return get_daylight_saving_days(document, year)
