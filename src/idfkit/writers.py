@@ -15,7 +15,6 @@ accept an *output_type* parameter that mirrors eppy's ``idf.outputtype`` options
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import math
@@ -27,6 +26,7 @@ from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+from ._caller import first_caller_outside_idfkit
 from ._finite import non_finite_fields, non_finite_message
 from ._idf_encoding import source_encoding, source_newline
 from .exceptions import FormattingLossWarning
@@ -493,23 +493,7 @@ def _warn_on_overwriting_comments(doc: AnyIDFDocument[bool], path: Path) -> None
         return
     count = len(_AUTHOR_COMMENT_LINE.findall(data))
     if count:
-        warnings.warn(FormattingLossWarning(str(path), count), stacklevel=_first_caller_outside_idfkit())
-
-
-def _first_caller_outside_idfkit() -> int:
-    """The ``stacklevel`` of the first frame outside the idfkit package, for a warning's location.
-
-    ``model.save()`` reaches ``save_idf()`` through the compatibility layer, so a fixed level would
-    point the warning into idfkit for one route or the other.
-    """
-    package = str(Path(__file__).resolve().parent)
-    frame = inspect.currentframe()
-    level = 0
-    while frame is not None and str(Path(frame.f_code.co_filename).resolve()).startswith(package):
-        frame = frame.f_back
-        level += 1
-    # Counting this helper's own frame makes up for the caller of warnings.warn being level 1.
-    return max(level, 1)
+        warnings.warn(FormattingLossWarning(str(path), count), stacklevel=first_caller_outside_idfkit())
 
 
 def write_epjson(

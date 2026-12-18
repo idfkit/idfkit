@@ -76,7 +76,7 @@ Each piece is concave, so there is no `zoning=` argument: every piece is one zon
 `ZoningScheme` controls how each story is partitioned:
 
 - `BY_STOREY` (default) — one zone per floor.
-- `CORE_PERIMETER` — core + 4 perimeter zones per floor. Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m).
+- `CORE_PERIMETER` — core + one perimeter zone per footprint edge, per floor: 4 for a rectangle, 6 for an L, 8 for a U or T, 12 for an H. Zones are named by orientation (`Perimeter_North`; `Perimeter_North_1`, `_2` when several edges face one way). Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m). If the depth leaves no single core inside the footprint (a wing narrower than twice the depth), the story stays one zone and a `UserWarning` says so: lower `perimeter_depth` or use `CUSTOM`.
 - `CUSTOM` — caller supplies `ZoneFootprint` polygons for each floor.
 
 ```python

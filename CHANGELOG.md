@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `CORE_PERIMETER` zoning split L-, U-, H- and T-shaped footprints into a core and one perimeter zone
+  per edge instead of one zone per story. When the perimeter depth leaves no single core, for example
+  a wing narrower than twice the depth, the story stays one zone and a `UserWarning` says so
+  ([#375](https://github.com/idfkit/idfkit/issues/375)).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
