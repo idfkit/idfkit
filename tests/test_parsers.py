@@ -370,6 +370,8 @@ class TestParserEdgeCases:
             pytest.param([{"name": "Z1"}], None, id="list-type-value"),
             pytest.param({"Z1": {}, "Z2": "not a dict"}, "Z2", id="string-object"),
             pytest.param({"Z1": {}, "Z3": None}, "Z3", id="null-object"),
+            pytest.param({"Z1": {}, "Z4": True}, "Z4", id="boolean-object"),
+            pytest.param({"Z1": {}, "Z5": 3}, "Z5", id="number-object"),
         ],
     )
     def test_epjson_with_non_dict_value_raises_in_strict_parsing(
@@ -1275,6 +1277,19 @@ class TestTextOutsideAnyObject:
         (diagnostic,) = caught.value.diagnostics
         assert diagnostic.code == "ParseError"
         assert diagnostic.line == line
+
+    def test_unknown_fieldless_type_is_skipped_when_not_strict(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Like any unknown type without strict parsing: skipped and logged, the rest kept."""
+        path = _write_idf(tmp_path, "Version,24.1;\nZonee;\nZone,Z1;\n")
+
+        with caplog.at_level("WARNING", logger="idfkit.idf_parser"):
+            doc = parse_idf(path, strict_parsing=False)
+
+        assert "Zonee" in caplog.text
+        assert "Zonee" not in doc
+        assert [z.name for z in doc["Zone"]] == ["Z1"]
 
     def test_unknown_fieldless_type_is_an_unknown_type(self, tmp_path: Path) -> None:
         path = _write_idf(tmp_path, "Version,24.1;\nZonee;\nZone,Z1;\n")

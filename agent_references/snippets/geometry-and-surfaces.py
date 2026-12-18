@@ -139,9 +139,9 @@ from idfkit import (
     polygon_area_2d,
     polygon_contains_2d,
     polygon_intersection_2d,
-    polygon_intersection_parts_2d,
     polygon_difference_2d,
 )
+from idfkit.geometry import polygon_intersection_parts_2d
 
 a = [(0, 0), (10, 0), (10, 5), (0, 5)]
 b = [(5, 0), (15, 0), (15, 5), (5, 5)]

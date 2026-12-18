@@ -20,9 +20,9 @@ read.  The two environment variables are not consulted.
 
 from __future__ import annotations
 
-import functools
 import os
 import re
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -62,7 +62,13 @@ def is_file_field(field_name: str, field_schema: dict[str, Any]) -> bool:
     )
 
 
-@functools.lru_cache(maxsize=32)
+#: ``external_file_fields`` per schema, held only as long as the schema is: an ``lru_cache`` keyed on
+#: the schema kept up to 32 of them alive after ``SchemaManager.clear_cache()``.
+_FILE_FIELDS_BY_SCHEMA: weakref.WeakKeyDictionary[EpJSONSchema, dict[str, tuple[str, ...]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def external_file_fields(schema: EpJSONSchema) -> dict[str, tuple[str, ...]]:
     """Return, per object type in *schema*, the fields that name a file EnergyPlus reads.
 
@@ -71,6 +77,9 @@ def external_file_fields(schema: EpJSONSchema) -> dict[str, tuple[str, ...]]:
     file fields that a new EnergyPlus release adds are covered without a
     change here.
     """
+    cached = _FILE_FIELDS_BY_SCHEMA.get(schema)
+    if cached is not None:
+        return cached
     fields: dict[str, tuple[str, ...]] = {}
     for obj_type in schema.object_types:
         inner = schema.get_inner_schema(obj_type) or {}
@@ -78,6 +87,7 @@ def external_file_fields(schema: EpJSONSchema) -> dict[str, tuple[str, ...]]:
         names = tuple(name for name, spec in properties.items() if is_file_field(name, spec))
         if names:
             fields[obj_type] = names
+    _FILE_FIELDS_BY_SCHEMA[schema] = fields
     return fields
 
 

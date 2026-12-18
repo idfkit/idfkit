@@ -49,15 +49,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `expand_objects()` returned EnergyPlus 8.9–9.4 models unexpanded and `simulate()` skipped their
   Slab and Basement preprocessors, because those releases' schemas record no IDD group ([#378](https://github.com/idfkit/idfkit/pull/378)).
-- `IDFDocument.get_zone_surfaces()` kept up to 32 schemas alive in a cache, so
-  `SchemaManager.clear_cache()` could not free them ([#378](https://github.com/idfkit/idfkit/pull/378)).
+- `IDFDocument.get_zone_surfaces()`, the simulation cache's file-field lookup and stub verification
+  kept schemas alive in caches, so `SchemaManager.clear_cache()` could not free them ([#378](https://github.com/idfkit/idfkit/pull/378)).
 - `migrate()` and `async_migrate()` raised `MigrationError` when a step's output was not at its target
   version (e.g. returned unchanged), instead of reporting success ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - `write_epjson` raised `DuplicateObjectError` for two objects of one type sharing a blank name instead
   of keeping only the last ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - `validate_document` reported a bad type, choice or range inside extensible groups (`E003`–`E008`,
-  `vertices[2].vertex_z_coordinate`) and warned (`W007`) about a missing `Building` or
-  `GlobalGeometryRules` ([#379](https://github.com/idfkit/idfkit/pull/379)).
+  `vertices[2].vertex_z_coordinate`), and with `check_required_objects=True` warns (`W007`) about a
+  missing `Building` or `GlobalGeometryRules` ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - Warnings that point at the caller's line skipped frames in sibling packages whose names start like
   idfkit's (`idfkit_mcp`), pointing past their code ([#379](https://github.com/idfkit/idfkit/pull/379)).
 - A file whose version is newer than every bundled schema warned that the newest schema was used
