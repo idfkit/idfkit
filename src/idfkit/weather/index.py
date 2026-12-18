@@ -1006,7 +1006,8 @@ class StationIndex:
 
         Uses the Haversine formula for great-circle distance.  A bounding-box
         pre-filter is applied when *max_distance_km* is specified to avoid
-        computing distances for stations that are obviously too far.
+        computing distances for stations that are obviously too far; it wraps
+        across the ±180° meridian and spans every longitude near a pole.
 
         Each result is one physical station: ``result.station`` is its newest
         dataset within *max_distance_km* and ``result.variants`` lists its datasets
@@ -1027,13 +1028,11 @@ class StationIndex:
             delta_deg = max_distance_km / 111.0 + 1.0  # small margin
             lat_min = latitude - delta_deg
             lat_max = latitude + delta_deg
-            # Longitude degrees vary with latitude
-            cos_lat = math.cos(math.radians(latitude))
-            lon_delta = delta_deg / max(cos_lat, 0.01)
-            lon_min = longitude - lon_delta
-            lon_max = longitude + lon_delta
+            # Longitude degrees shrink towards the poles; a box reaching a pole spans every longitude
+            cos_lat = math.cos(math.radians(min(abs(latitude) + delta_deg, 90.0)))
+            lon_delta = delta_deg / cos_lat if cos_lat > 1e-9 else math.inf
         else:
-            lat_min = lat_max = lon_min = lon_max = 0.0  # unused
+            lat_min = lat_max = lon_delta = 0.0  # unused
 
         candidates: list[tuple[float, WeatherStation]] = []
         for station in self._stations:
@@ -1042,7 +1041,8 @@ class StationIndex:
             if max_distance_km is not None:
                 if station.latitude < lat_min or station.latitude > lat_max:
                     continue
-                if station.longitude < lon_min or station.longitude > lon_max:
+                # Longitude difference wrapped to [-180, 180), so the box crosses the antimeridian
+                if abs((station.longitude - longitude + 180.0) % 360.0 - 180.0) > lon_delta:
                     continue
             dist = haversine_km(latitude, longitude, station.latitude, station.longitude)
             if max_distance_km is not None and dist > max_distance_km:
