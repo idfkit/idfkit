@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from idfkit.schedules.day_types import get_applicable_day_types
+from idfkit.schedules.errors import MalformedScheduleError
 from idfkit.schedules.types import (
     DAY_TYPE_ALL_OTHER_DAYS,
     DAY_TYPE_ALLDAYS,
@@ -610,7 +611,8 @@ class TestEvaluateWeekCompact:
         result = evaluate_week_compact(week_obj, datetime(2024, 1, 6, 12, 0), doc)  # Saturday
         assert result == 0.0
 
-    def test_no_matching_rule_returns_zero(self) -> None:
+    def test_unassigned_day_types_raise(self) -> None:
+        """EnergyPlus stops on a week missing day assignments ("Missing some day assignments"); it used to read 0.0."""
         week_obj = _make_week_compact([
             ("SummerDesignDay", "SummerSched"),
         ])
@@ -618,8 +620,8 @@ class TestEvaluateWeekCompact:
         doc.__getitem__.return_value = []
         doc.get_collection.return_value = []
 
-        result = evaluate_week_compact(week_obj, datetime(2024, 1, 8, 12, 0), doc)
-        assert result == 0.0
+        with pytest.raises(MalformedScheduleError, match="Missing some day assignments"):
+            evaluate_week_compact(week_obj, datetime(2024, 1, 8, 12, 0), doc)
 
     def test_day_schedule_not_found_raises(self) -> None:
         week_obj = _make_week_compact([
@@ -760,8 +762,58 @@ class TestFindMatchingDayInWeekCompactAllOtherDays:
             ("SummerDesignDay", "SummerSched"),
             ("AllOtherDays", "FallbackSched"),
         ])
-        # Types that don't include SummerDesignDay or anything that maps to it
-        # but do include AllOtherDays via fallback
-        non_matching_types = {"SomeOtherType"}
-        result = _find_matching_day_in_week_compact(obj, non_matching_types)
+        # A design day no earlier DayType List names gets the AllOtherDays schedule.
+        result = _find_matching_day_in_week_compact(obj, {"WinterDesignDay"})
         assert result == "FallbackSched"
+
+
+class TestWeekCompactEnergyPlusDayTypes:
+    """``DayType List`` fields are read with Schedule:Compact's ``For:`` rules, as EnergyPlus reads them."""
+
+    @staticmethod
+    def _doc() -> object:
+        from idfkit import new_document
+
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Schedule:Day:Hourly", "On", **{f"hour_{i}": 1.0 for i in range(1, 25)})
+        doc.add("Schedule:Day:Hourly", "Half", **{f"hour_{i}": 0.5 for i in range(1, 25)})
+        return doc
+
+    @pytest.mark.parametrize("day_types", ["For:Weekdays", "weekdays", "Weekdays,Holiday", "For: Weekday"])
+    def test_spellings_energyplus_accepts(self, day_types: str) -> None:
+        from idfkit.schedules import evaluate
+
+        doc = self._doc()
+        week = doc.add(  # type: ignore[attr-defined]
+            "Schedule:Week:Compact",
+            "W",
+            data=[
+                {"daytype_list": day_types, "schedule_day_name": "On"},
+                {"daytype_list": "AllOtherDays", "schedule_day_name": "Half"},
+            ],
+        )
+        assert evaluate(week, datetime(2024, 1, 8, 10), document=doc) == 1.0  # Monday
+        assert evaluate(week, datetime(2024, 1, 6, 10), document=doc) == 0.5  # Saturday
+
+    @pytest.mark.parametrize(
+        ("pairs", "match"),
+        [
+            ([("Weekdays", "On"), ("Monday", "Half"), ("AllOtherDays", "Half")], "duplicate"),
+            ([("Weekdays", "On")], "Missing"),
+            ([("Funday", "On"), ("AllOtherDays", "Half")], "no day type"),
+        ],
+        ids=["duplicate", "missing-days", "no-day-type"],
+    )
+    def test_assignments_energyplus_refuses_raise(self, pairs: list[tuple[str, str]], match: str) -> None:
+        from idfkit.schedules import MalformedScheduleError, evaluate, values
+
+        doc = self._doc()
+        week = doc.add(  # type: ignore[attr-defined]
+            "Schedule:Week:Compact",
+            "W",
+            data=[{"daytype_list": t, "schedule_day_name": n} for t, n in pairs],
+        )
+        with pytest.raises(MalformedScheduleError, match=match):
+            evaluate(week, datetime(2024, 1, 8, 10), document=doc)
+        with pytest.raises(MalformedScheduleError, match=match):
+            values(week, year=2024, end_date=(1, 1), document=doc)

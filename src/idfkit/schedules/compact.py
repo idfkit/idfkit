@@ -520,8 +520,8 @@ def _find_matching_rule(rules: list[CompactDayRule], applicable_types: set[str])
     """Find the rule EnergyPlus gives the date's day type.
 
     The ``For:`` fields of a period are assigned day types as EnergyPlus assigns them (see
-    [assign_day_types][idfkit.schedules.day_types.assign_day_types]): each day type goes to the first
-    field that claims it, and ``AllOtherDays`` claims what earlier fields left.
+    [assign_day_types][idfkit.schedules.day_types.assign_day_types]): ``AllOtherDays`` claims what
+    earlier fields left, and a day type assigned twice (which EnergyPlus refuses) goes to the later field.
 
     Args:
         rules: List of day rules.
@@ -530,11 +530,5 @@ def _find_matching_rule(rules: list[CompactDayRule], applicable_types: set[str])
     Returns:
         The rule assigned the date's day type, or None if no ``For:`` assigns it (EnergyPlus gives it 0.0).
     """
-    day_type = specific_day_type(applicable_types)
-    if day_type is None:
-        return None
-    assignment = assign_day_types(rule.day_types for rule in rules)
-    for rule, days in zip(rules, assignment.days, strict=True):
-        if day_type in days:
-            return rule
-    return None
+    index = assign_day_types(rule.day_types for rule in rules).field_for_day_type(specific_day_type(applicable_types))
+    return None if index is None else rules[index]

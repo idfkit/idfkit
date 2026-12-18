@@ -116,7 +116,11 @@ class DayTypeAssignment:
     """The day types each ``For:`` field of a block gets, as EnergyPlus assigns them."""
 
     days: tuple[frozenset[str], ...]
-    """Per field, the [ENERGYPLUS_DAY_TYPES][idfkit.schedules.day_types.ENERGYPLUS_DAY_TYPES] it was first to claim."""
+    """Per field, the [ENERGYPLUS_DAY_TYPES][idfkit.schedules.day_types.ENERGYPLUS_DAY_TYPES] it assigns.
+
+    A day type two fields assign (a duplicate) is in both; EnergyPlus points it at the later one,
+    as [field_for_day_type][idfkit.schedules.day_types.DayTypeAssignment.field_for_day_type] does.
+    """
 
     duplicates: tuple[tuple[int, tuple[str, ...]], ...]
     """``(field index, day types)`` for each field that claims a day type an earlier field (or itself) has."""
@@ -126,6 +130,15 @@ class DayTypeAssignment:
 
     missing: tuple[str, ...]
     """Day types no field claims, in EnergyPlus's order. EnergyPlus warns and gives them 0.0."""
+
+    def field_for_day_type(self, day_type: str | None) -> int | None:
+        """The index of the field *day_type* is assigned to (the last that assigns it), or None."""
+        if day_type is None:
+            return None
+        for index in range(len(self.days) - 1, -1, -1):
+            if day_type in self.days[index]:
+                return index
+        return None
 
 
 def assign_day_types(fields: Iterable[set[str] | frozenset[str]]) -> DayTypeAssignment:
@@ -154,13 +167,12 @@ def assign_day_types(fields: Iterable[set[str] | frozenset[str]]) -> DayTypeAssi
             if keyword not in keywords:
                 continue
             if keyword == DAY_TYPE_ALL_OTHER_DAYS:
-                new = [d for d in ENERGYPLUS_DAY_TYPES if d not in claimed]
+                targets = tuple(d for d in ENERGYPLUS_DAY_TYPES if d not in claimed)
             else:
                 targets = _CLAIMS.get(keyword, (keyword,))
                 clashes.extend(d for d in targets if d in claimed)
-                new = [d for d in targets if d not in claimed]
-            mine.update(new)
-            claimed.update(new)
+            mine.update(targets)
+            claimed.update(targets)
         if clashes:
             duplicates.append((index, tuple(d for d in ENERGYPLUS_DAY_TYPES if d in clashes)))
         days.append(frozenset(mine))

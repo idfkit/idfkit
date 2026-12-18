@@ -245,10 +245,10 @@ class TestFindMatchingRule:
         assert result == rules[1]
 
     def test_specific_day_match(self) -> None:
-        """Test matching specific day type (Monday)."""
+        """A specific day type (Monday) before ``AllOtherDays`` gets its own rule."""
         rules = [
             CompactDayRule(day_types={DAY_TYPE_MONDAY}, time_values=[]),
-            CompactDayRule(day_types={DAY_TYPE_WEEKDAYS}, time_values=[]),
+            CompactDayRule(day_types={"AllOtherDays"}, time_values=[]),
         ]
 
         day_types = get_applicable_day_types(
@@ -260,6 +260,18 @@ class TestFindMatchingRule:
         )
         result = _find_matching_rule(rules, day_types)
         assert result == rules[0]
+
+    def test_duplicate_goes_to_the_later_rule(self) -> None:
+        """``Monday`` then ``Weekdays`` assigns Monday twice, which EnergyPlus refuses; its pointer is the later one.
+
+        (Through the public API the duplicate is a ``compact_problems`` entry, so evaluation raises.)
+        """
+        rules = [
+            CompactDayRule(day_types={DAY_TYPE_MONDAY}, time_values=[]),
+            CompactDayRule(day_types={DAY_TYPE_WEEKDAYS}, time_values=[]),
+        ]
+        day_types = get_applicable_day_types(date(2024, 1, 8), DayType.NORMAL, set(), set(), set())
+        assert _find_matching_rule(rules, day_types) == rules[1]
 
     def test_no_match(self) -> None:
         """Test no matching rule returns None."""
