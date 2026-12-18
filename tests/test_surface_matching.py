@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -561,3 +562,48 @@ class TestFragmentFields:
             assert s.view_factor_to_ground == pytest.approx(0.3)
             assert s.construction_name == "Ext Wall"
             assert s.surface_type == "Wall"
+
+
+class TestRelativeMatchAgainstEnergyPlus:
+    """The fixture holds EnergyPlus 24.1.0's own world vertices for this model after matching."""
+
+    @staticmethod
+    def _box(doc: IDFDocument, zone: str, x0: float, y0: float, w: float, d: float) -> None:
+        x1, y1 = x0 + w, y0 + d
+        faces = {
+            "Floor": ("Floor", [(x1, y0, 0), (x0, y0, 0), (x0, y1, 0), (x1, y1, 0)]),
+            "Roof": ("Roof", [(x0, y1, 3), (x0, y0, 3), (x1, y0, 3), (x1, y1, 3)]),
+            "S": ("Wall", [(x0, y0, 3), (x0, y0, 0), (x1, y0, 0), (x1, y0, 3)]),
+            "E": ("Wall", [(x1, y0, 3), (x1, y0, 0), (x1, y1, 0), (x1, y1, 3)]),
+            "N": ("Wall", [(x1, y1, 3), (x1, y1, 0), (x0, y1, 0), (x0, y1, 3)]),
+            "W": ("Wall", [(x0, y1, 3), (x0, y1, 0), (x0, y0, 0), (x0, y0, 3)]),
+        }
+        for key, (surface_type, verts) in faces.items():
+            _wall(doc, f"{zone}_{key}", zone, verts, surface_type=surface_type)
+
+    def test_matched_pairs_coincide_in_energyplus_world_frame(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
+        doc.add("Zone", "A", {"x_origin": 100.0, "y_origin": 50.0})
+        doc.add("Zone", "B", {"x_origin": 110.0, "y_origin": 52.0, "direction_of_relative_north": 90.0})
+        self._box(doc, "A", 0, 0, 10, 8)
+        self._box(doc, "B", -4, 0, 4, 6)  # world x 110..116, y 52..56: against the middle of A's east wall
+        intersect_and_match(doc)
+
+        def key(points: list[tuple[float, float, float]]) -> list[tuple[float, float, float]]:
+            return sorted((round(x, 2), round(y, 2), round(z, 2)) for x, y, z in points)
+
+        eio = (Path(__file__).parent / "fixtures" / "geometry" / "interzone_relative_energyplus.eio").read_text()
+        energyplus: dict[str, tuple[str, list[tuple[float, float, float]]]] = {}
+        for line in eio.splitlines()[1:]:
+            cells = line.split(",")
+            coords = [float(c) for c in cells[27:]]
+            energyplus[cells[1].upper()] = (cells[17].upper(), key(list(zip(*[iter(coords)] * 3, strict=True))))
+
+        world = {s.name.upper(): s.polygon for s in get_scene(doc).surfaces}
+        assert set(world) == set(energyplus)
+        for name, polygon in world.items():
+            assert key([v.as_tuple() for v in polygon.vertices]) == energyplus[name][1], name
+        a_east = doc.getobject("BuildingSurface:Detailed", "A_E")
+        assert energyplus["A_E"][0] == a_east.outside_boundary_condition_object.upper() == "B_S"
+        assert energyplus["B_S"][0] == "A_E"

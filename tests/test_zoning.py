@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 
 from idfkit import IDFDocument, IDFObject, new_document
@@ -1751,3 +1753,58 @@ class TestAirBoundaryWithOtherExisting:
         assert names
         for name in names:
             assert doc.getobject("Construction:AirBoundary", name) is not None
+
+
+class TestZoningWarningsPointAtTheCaller:
+    """A zoning warning names the line that asked for the block, by either public entry point."""
+
+    _SQUARE: ClassVar[list[tuple[float, float]]] = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    _NOT_TILING: ClassVar[list[ZoneFootprint]] = [ZoneFootprint("Half", [(0, 0), (5, 0), (5, 10), (0, 10)])]
+
+    def test_single_zone_fallback_via_create_block(self) -> None:
+        with pytest.warns(UserWarning, match="fell back to a single zone") as caught:
+            create_block(
+                new_document(version=(24, 1, 0)),
+                "B",
+                self._SQUARE,
+                3.0,
+                zoning=ZoningScheme.CORE_PERIMETER,
+                perimeter_depth=6.0,
+            )
+        assert caught[0].filename == __file__
+
+    def test_single_zone_fallback_via_zoned_block_build(self) -> None:
+        block = ZonedBlock(
+            name="B",
+            footprint=self._SQUARE,
+            floor_to_floor=3.0,
+            zoning=ZoningScheme.CORE_PERIMETER,
+            perimeter_depth=6.0,
+        )
+        with pytest.warns(UserWarning, match="fell back to a single zone") as caught:
+            block.build(new_document(version=(24, 1, 0)))
+        assert caught[0].filename == __file__
+
+    def test_custom_zones_not_tiling_via_create_block(self) -> None:
+        with pytest.warns(UserWarning, match="do not tile") as caught:
+            create_block(
+                new_document(version=(24, 1, 0)),
+                "B",
+                self._SQUARE,
+                3.0,
+                zoning=ZoningScheme.CUSTOM,
+                custom_zones=self._NOT_TILING,
+            )
+        assert caught[0].filename == __file__
+
+    def test_custom_zones_not_tiling_via_zoned_block_build(self) -> None:
+        block = ZonedBlock(
+            name="B",
+            footprint=self._SQUARE,
+            floor_to_floor=3.0,
+            zoning=ZoningScheme.CUSTOM,
+            custom_zones=self._NOT_TILING,
+        )
+        with pytest.warns(UserWarning, match="do not tile") as caught:
+            block.build(new_document(version=(24, 1, 0)))
+        assert caught[0].filename == __file__

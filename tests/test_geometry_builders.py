@@ -7,7 +7,16 @@ from collections.abc import Callable
 import pytest
 
 from idfkit import IDFDocument, new_document
-from idfkit.geometry import Polygon3D, Vector3D, get_surface_coords, rotate_building, set_surface_coords, set_wwr
+from idfkit.geometry import (
+    Polygon3D,
+    Vector3D,
+    calculate_surface_area,
+    get_surface_coords,
+    polygon_intersection_parts_2d,
+    rotate_building,
+    set_surface_coords,
+    set_wwr,
+)
 from idfkit.geometry_builders import (
     add_shading_block,
     bounding_box,
@@ -723,6 +732,22 @@ class TestSplitHorizontalSurfaceCoverageEdges:
         assert roof is not None
         with pytest.raises(ValueError, match="overlap"):
             split_horizontal_surface(doc, roof, [(50, 50), (60, 50), (60, 60), (50, 60)])
+
+    def test_overlap_in_several_pieces_raises_and_leaves_the_model_alone(self) -> None:
+        """A bar across the notch of a U overlaps it twice; each piece has to be passed as its own region."""
+        u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        bar = [(0, 5), (10, 5), (10, 8), (0, 8)]
+        doc = new_document()
+        create_block(doc, "U", u_shape, 3.5, num_stories=1)
+        roof = doc.getobject("BuildingSurface:Detailed", "U Roof")
+        assert roof is not None
+        before = len(doc["BuildingSurface:Detailed"])
+        with pytest.raises(ValueError, match="2 separate pieces"):
+            split_horizontal_surface(doc, roof, bar)
+        assert len(doc["BuildingSurface:Detailed"]) == before
+        pieces = polygon_intersection_parts_2d(u_shape, bar)
+        region_surfaces, _ = split_horizontal_surface_by_regions(doc, roof, pieces)
+        assert [calculate_surface_area(s) for s in region_surfaces] == pytest.approx([9.0, 9.0])
 
     def test_region_covers_full_surface_returns_none_remaining(self) -> None:
         """When region equals the full surface footprint, no remaining surface (lines 459-460)."""

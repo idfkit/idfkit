@@ -491,6 +491,15 @@ class TestPolygonIntersection2D:
         result = polygon_intersection_2d(a, b)
         assert result is None
 
+    @pytest.mark.parametrize(("flip_a", "flip_b"), [(True, False), (False, True), (True, True)])
+    def test_convex_inputs_of_either_winding(self, flip_a: bool, flip_b: bool) -> None:
+        """Clockwise convex rings intersect as their counter-clockwise twins do, as concave ones already did."""
+        a = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+        b = [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)]
+        result = polygon_intersection_2d(a[::-1] if flip_a else a, b[::-1] if flip_b else b)
+        assert result is not None
+        assert polygon_area_2d(result) == pytest.approx(25.0)
+
     def test_concave_subject_convex_clip(self) -> None:
         # L-shape clipped by rectangle
         from idfkit.zoning import footprint_l_shape

@@ -901,3 +901,66 @@ class TestZoneShadingWithMissingBaseSurface:
         assert unresolved.name == "Typo"
         assert unresolved.reason == "base-surface-not-found"
         assert unresolved.missing_reference == "A Wal 1"
+
+    @pytest.mark.parametrize("base_type", ["Wall:Detailed", "Wall:Exterior"])
+    def test_zone_shading_and_window_on_a_typed_base_surface_resolve_where_energyplus_puts_them(
+        self, base_type: str
+    ) -> None:
+        """The base surface only gives the zone frame, whatever its type.
+
+        The fixture holds EnergyPlus 24.1.0's world vertices for this model, which were the same for
+        both base types.
+        """
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
+        doc.add("Zone", "Z", x_origin=100.0, y_origin=50.0, direction_of_relative_north=30.0)
+        if base_type == "Wall:Detailed":
+            set_surface_coords(
+                doc.add("Wall:Detailed", "Z_S", zone_name="Z", validate=False),
+                Polygon3D([Vector3D(0, 0, 3), Vector3D(0, 0, 0), Vector3D(10, 0, 0), Vector3D(10, 0, 3)]),
+            )
+        else:
+            doc.add(
+                "Wall:Exterior",
+                "Z_S",
+                zone_name="Z",
+                azimuth_angle=180,
+                tilt_angle=90,
+                length=10,
+                height=3,
+                validate=False,
+            )
+        shade = [(2, 0, 2.5), (2, -1, 2.5), (6, -1, 2.5), (6, 0, 2.5)]
+        window = [(2, 0, 2), (2, 0, 1), (6, 0, 1), (6, 0, 2)]
+        set_surface_coords(
+            doc.add("Shading:Zone:Detailed", "Overhang", base_surface_name="Z_S", validate=False),
+            Polygon3D([Vector3D(*v) for v in shade]),
+        )
+        set_surface_coords(
+            doc.add(
+                "FenestrationSurface:Detailed",
+                "Win",
+                surface_type="Window",
+                building_surface_name="Z_S",
+                validate=False,
+            ),
+            Polygon3D([Vector3D(*v) for v in window]),
+        )
+        scene = get_scene(doc)
+        assert scene.unresolved == ()
+
+        eio = (
+            Path(__file__).parent / "fixtures" / "geometry" / "zone_shading_on_typed_base_energyplus.eio"
+        ).read_text()
+        energyplus = {}
+        for line in eio.splitlines():
+            if line.startswith("!"):
+                continue
+            cells = line.split(",")
+            coords = [float(c) for c in cells[27:]]
+            energyplus[cells[1]] = [tuple(coords[i : i + 3]) for i in range(0, len(coords), 3)]
+        world = {s.name.upper(): s.polygon for s in scene.surfaces}
+        assert set(world) == set(energyplus)
+        for name, vertices in energyplus.items():
+            got = [(round(v.x, 2), round(v.y, 2), round(v.z, 2)) for v in world[name].vertices]
+            assert got == [tuple(round(c, 2) for c in v) for v in vertices], name

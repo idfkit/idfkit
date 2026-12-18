@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import pytest
+
 from idfkit import new_document
-from idfkit.migration.diff import document_diff
+from idfkit.migration.diff import document_diff, step_version_error
 
 
 def test_no_op_diff_is_empty() -> None:
@@ -64,3 +69,29 @@ def test_field_changes_across_versions() -> None:
     # if not, field_changes is empty — either case is acceptable, but the call
     # must not crash and the result must be well-typed.
     assert isinstance(diff.field_changes, dict)
+
+
+# The first lines each real EnergyPlus 24.1.0 Transition program wrote, along a 9.1 -> 24.1 chain.
+_TRANSITION_HEADS = json.loads(
+    (Path(__file__).parent / "fixtures" / "migration" / "transition_output_heads.json").read_text()
+)["steps"]
+
+
+def _release(text: str) -> tuple[int, int, int]:
+    major, minor, patch = (int(p) for p in text.split("."))
+    return (major, minor, patch)
+
+
+@pytest.mark.parametrize("step", sorted(_TRANSITION_HEADS))
+def test_real_transition_output_passes_version_check(step: str) -> None:
+    to_version = _release(step.split("->")[1])
+    assert step_version_error(_TRANSITION_HEADS[step], to_version) is None
+
+
+@pytest.mark.parametrize("step", sorted(_TRANSITION_HEADS))
+def test_real_transition_output_is_caught_when_not_migrated(step: str) -> None:
+    """The same text, checked against the release after its own, is reported."""
+    major, minor, _ = _release(step.split("->")[1])
+    error = step_version_error(_TRANSITION_HEADS[step], (major, minor + 1, 0))
+    assert error is not None
+    assert f"emitted Version {major}.{minor} " in error

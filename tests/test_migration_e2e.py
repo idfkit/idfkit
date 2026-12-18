@@ -91,3 +91,17 @@ def test_migration_renames_output_variables(energyplus: EnergyPlusConfig, update
     names = [o.variable_name for o in report.migrated_model["Output:Variable"]]
     assert names == ["Other Equipment FuelOilNo1 Rate"]
     assert "not found" not in (report.steps[0].stdout or "")
+
+
+def test_real_chain_passes_step_version_checks(energyplus: EnergyPlusConfig, updater_dir: Path) -> None:
+    """A multi-step chain through the shipped Transition programs is not stopped by the per-step Version check."""
+    if not (updater_dir / "Transition-V22-1-0-to-V22-2-0").exists() or energyplus.version <= (22, 2, 0):
+        pytest.skip("this EnergyPlus does not ship a 22.1 -> 22.2 transition and a later one")
+    doc = new_document(version=(22, 1, 0))
+    doc.add("Zone", "Z")
+    report = migrate(doc, target_version=energyplus.version, energyplus=energyplus, cache=False)
+    assert report.success
+    assert len(report.steps) >= 2
+    assert all(step.success for step in report.steps)
+    assert report.migrated_model is not None
+    assert report.migrated_model.version == energyplus.version
