@@ -531,7 +531,6 @@ def detect_horizontal_adjacencies(
     return adjacencies
 
 
-
 def _add_horizontal_like(
     doc: AnyIDFDocument,
     template: IDFObject,
