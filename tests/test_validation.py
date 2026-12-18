@@ -1938,6 +1938,16 @@ class TestExtensibleGroupValues:
             validate=False,
         )
 
+    def test_a_group_wrapper_that_is_not_a_list_is_left_to_the_type_check(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        el = self._equipment_list(doc, {"zone_equipment_object_type": "Zone"})
+        # add() refuses a wrapper that is not a list; only data edited directly can hold one.
+        el.data["equipment"] = {"zone_equipment_object_type": "Bogus:Type"}
+
+        result = validate_document(doc)
+
+        assert not [e for e in result.errors if (e.field or "").startswith("equipment[")]
+
     def test_bad_choice_type_and_range_in_a_group_are_reported(self) -> None:
         doc = new_document(version=(24, 1, 0))
         self._equipment_list(
@@ -2008,28 +2018,37 @@ class TestExtensibleGroupValues:
 
 
 class TestRequiredObjectTypes:
-    """EnergyPlus refuses a model without Building or GlobalGeometryRules (the schema's top-level ``required``)."""
+    """EnergyPlus refuses a model without Building or GlobalGeometryRules (the schema's top-level ``required``).
+
+    Reported only when asked for with ``check_required_objects=True``: the idfkit-conformance corpus,
+    which the Python and TypeScript libraries are both held to, lists no such finding by default.
+    """
 
     def test_missing_required_objects_are_reported(self, tmp_path: Path) -> None:
         path = tmp_path / "no_building.idf"
         path.write_text("Version,24.1;\nZone,Z1;\n")
         doc = parse_idf(path)
 
-        result = validate_document(doc)
+        result = validate_document(doc, check_required_objects=True)
 
         missing = sorted(w.obj_type for w in result.warnings if w.code == "W007")
         assert missing == ["Building", "GlobalGeometryRules"]
 
-    def test_present_required_objects_are_not_reported(self, simple_doc: IDFDocument) -> None:
-        assert not [w for w in validate_document(simple_doc).warnings if w.code == "W007"]
+    def test_not_reported_by_default(self, tmp_path: Path) -> None:
+        path = tmp_path / "no_building.idf"
+        path.write_text("Version,24.1;\nZone,Z1;\n")
+        doc = parse_idf(path)
 
-    def test_not_reported_without_check_required(self, empty_doc: IDFDocument) -> None:
-        assert not [w for w in validate_document(empty_doc, check_required=False).warnings if w.code == "W007"]
+        assert not [w for w in validate_document(doc).warnings if w.code == "W007"]
+
+    def test_present_required_objects_are_not_reported(self, simple_doc: IDFDocument) -> None:
+        result = validate_document(simple_doc, check_required_objects=True)
+        assert not [w for w in result.warnings if w.code == "W007"]
 
     def test_only_reported_for_the_types_asked_for(self, empty_doc: IDFDocument) -> None:
-        result = validate_document(empty_doc, object_types=["Zone"])
+        result = validate_document(empty_doc, object_types=["Zone"], check_required_objects=True)
         assert not [w for w in result.warnings if w.code == "W007"]
-        result = validate_document(empty_doc, object_types=["Building"])
+        result = validate_document(empty_doc, object_types=["Building"], check_required_objects=True)
         assert [w.obj_type for w in result.warnings if w.code == "W007"] == ["Building"]
 
 

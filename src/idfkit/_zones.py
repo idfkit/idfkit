@@ -46,14 +46,14 @@ def placed_zones(doc: AnyIDFDocument) -> list[str]:
     transform that edits vertices only does not move those frames. Empty in a ``World`` model.
     """
     rules = doc["GlobalGeometryRules"].first() if "GlobalGeometryRules" in doc else None
-    system = str((rules.data.get("coordinate_system") if rules else None) or "Relative")
+    system = str((rules["coordinate_system"] if rules else None) or "Relative")
     if system.strip().casefold() != "relative" or "Zone" not in doc:
         return []
     placed: list[str] = []
     for zone in doc["Zone"]:
         for field in ("x_origin", "y_origin", "z_origin", "direction_of_relative_north"):
             try:
-                value = float(zone.data.get(field) or 0.0)
+                value = float(zone[field] or 0.0)
             except (TypeError, ValueError):
                 value = 0.0
             if value:
