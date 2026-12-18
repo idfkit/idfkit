@@ -42,8 +42,10 @@ Each piece is concave, so there is no `zoning=` argument: every piece is one zon
 `ZoningScheme` controls how each story is partitioned:
 
 - `BY_STOREY` (default) — one zone per floor.
-- `CORE_PERIMETER` — core + 4 perimeter zones per floor. Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m).
-- `CUSTOM` — caller supplies `ZoneFootprint` polygons for each floor.
+- `CORE_PERIMETER` — core + one perimeter zone per side per floor. Perimeter depth defaults to `ASHRAE_PERIMETER_DEPTH` (4.57 m). Collinear vertices are dropped first. When the depth does not fit a convex footprint (an 8 m square, a 9 m deep bar at the default depth), the floor becomes one zone with a `UserWarning`; pass a smaller `perimeter_depth`.
+- `CUSTOM` — caller supplies `ZoneFootprint` polygons for each floor. The zones, not the footprint, are built, so they should tile it: gaps, overlaps or spill-over raise a `UserWarning`. A side shared with several neighbours (a T-junction) is cut at their corners and matched. Passing `custom_zones` with another scheme raises `ValueError`.
+
+A closed ring (last vertex repeating the first, as GeoJSON and shapely write it) and repeated consecutive vertices are dropped from any footprint, so they no longer make zero-area walls.
 
 ```python
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:zoning-schemes"
@@ -51,7 +53,7 @@ Each piece is concave, so there is no `zoning=` argument: every piece is one zon
 
 `create_block` also accepts:
 
-- `air_boundary=True` — apply `Construction:AirBoundary` to all inter-zone walls. Use for open-plan spaces that share air but are still thermally distinct. Needs EnergyPlus 9.2+; on an older document it raises `ValueError` before adding anything.
+- `air_boundary=True` — apply a `Construction:AirBoundary` named `"Air Boundary"` (created when the model has none of that name) to all inter-zone walls. Use for open-plan spaces that share air but are still thermally distinct. Needs EnergyPlus 9.2+; on an older document it raises `ValueError` before adding anything.
 - `base_elevation` — ground floor Z (default 0). When > 0, the ground-floor boundary becomes `Outdoors` instead of `Ground`.
 
 ## Multi-block buildings (setbacks)
@@ -62,7 +64,7 @@ For setback geometries (e.g. a base + tower), call `create_block` twice and link
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:multi-block"
 ```
 
-`link_blocks` finds matching ceiling/floor pairs between blocks and sets their boundary conditions to `Surface` pointing at each other.
+`link_blocks` finds matching ceiling/floor pairs between blocks and sets their boundary conditions to `Surface` pointing at each other. Both sides are split: a roof under several floors becomes one ceiling per floor, and a floor spanning several roofs (a tower on a core-and-perimeter podium) becomes one floor piece per roof, so every link is reciprocal and of equal area. The part of a floor over no roof (a cantilever) stays `Outdoors`, as does the exposed part of a roof. A pair that overlaps but cannot be intersected (both footprints concave, e.g. an L on an L) is skipped with a `UserWarning`, as is `link_blocks(doc, lower, upper)` when it links nothing.
 
 ## Shading blocks
 
