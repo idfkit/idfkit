@@ -10,7 +10,9 @@ Three zoning schemes are provided:
 * **by_storey** - one zone per floor.
 * **core_perimeter** - one perimeter zone per footprint edge (four for a
   rectangle, named by orientation) plus an interior core zone per floor,
-  for convex and concave (L, U, H, T) footprints alike.  Perimeter depth
+  for convex and concave (L, U, H, T) footprints alike.  A wing narrower
+  than twice the depth is perimeter zones only, and a core cut in two by a
+  narrow connector is two cores.  Perimeter depth
   defaults to **4.57 m (15 ft)** per ASHRAE 90.1 Appendix G and the DOE
   prototype buildings.
 * **custom** - the caller supplies named polygons for each floor.
@@ -45,11 +47,13 @@ from __future__ import annotations
 import enum
 import math
 import warnings
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, overload
 
 from ._caller import first_caller_outside_idfkit
+from ._straight_skeleton import SkeletonError, truncated_skeleton
 from .geometry import (
     Polygon3D,
     Vector3D,
@@ -492,41 +496,6 @@ class ZoneFootprint:
     polygon: list[tuple[float, float]]
 
 
-def _offset_edge(
-    p1: tuple[float, float],
-    p2: tuple[float, float],
-    dist: float,
-) -> tuple[tuple[float, float], tuple[float, float]]:
-    """Offset a directed edge inward (to the left) by *dist*."""
-    dx = p2[0] - p1[0]
-    dy = p2[1] - p1[1]
-    length = math.hypot(dx, dy)
-    if length < 1e-12:
-        return p1, p2
-    # Inward normal (left of travel direction)
-    nx = -dy / length * dist
-    ny = dx / length * dist
-    return (p1[0] + nx, p1[1] + ny), (p2[0] + nx, p2[1] + ny)
-
-
-def _line_intersection(
-    a1: tuple[float, float],
-    a2: tuple[float, float],
-    b1: tuple[float, float],
-    b2: tuple[float, float],
-) -> tuple[float, float] | None:
-    """Intersection of infinite lines through (a1,a2) and (b1,b2)."""
-    d1x = a2[0] - a1[0]
-    d1y = a2[1] - a1[1]
-    d2x = b2[0] - b1[0]
-    d2y = b2[1] - b1[1]
-    denom = d1x * d2y - d1y * d2x
-    if abs(denom) < 1e-12:
-        return None  # parallel
-    t = ((b1[0] - a1[0]) * d2y - (b1[1] - a1[1]) * d2x) / denom
-    return (a1[0] + t * d1x, a1[1] + t * d1y)
-
-
 def _polygon_area_signed(poly: list[tuple[float, float]]) -> float:
     """Signed area of a 2-D polygon (positive = CCW)."""
     n = len(poly)
@@ -536,65 +505,6 @@ def _polygon_area_signed(poly: list[tuple[float, float]]) -> float:
         area += poly[i][0] * poly[j][1]
         area -= poly[j][0] * poly[i][1]
     return area / 2.0
-
-
-def _inset_polygon_2d(
-    footprint: list[tuple[float, float]],
-    depth: float,
-) -> list[tuple[float, float]] | None:
-    """Offset a simple CCW polygon inward by *depth*, vertex for vertex.
-
-    Each edge moves inward by *depth* and consecutive offset lines are
-    intersected, so the result has one vertex, and one edge, per input
-    vertex and edge; a vertex between two collinear edges moves straight
-    in along their shared normal.  Returns ``None`` unless that is one simple
-    counter-clockwise polygon whose every edge is at least
-    ``_GEOMETRY_TOL`` long and runs the same way as its input edge: a wing
-    narrower than ``2 * depth`` reverses its edges, and a core that
-    splits in two or pinches crosses or touches itself.
-    """
-    n = len(footprint)
-    if n < 3:
-        return None
-
-    # Offset each edge inward
-    offset_edges: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    for i in range(n):
-        p1 = footprint[i]
-        p2 = footprint[(i + 1) % n]
-        offset_edges.append(_offset_edge(p1, p2, depth))
-
-    # Intersect consecutive offset edges to find inner vertices
-    inner: list[tuple[float, float]] = []
-    for i in range(n):
-        prev = (i - 1) % n
-        pt = _line_intersection(
-            offset_edges[prev][0],
-            offset_edges[prev][1],
-            offset_edges[i][0],
-            offset_edges[i][1],
-        )
-        if pt is None:
-            # Parallel neighbours: collinear edges running the same way share one offset
-            # line, so the vertex between them moves straight in.  Anything else (a
-            # zero-length edge, or an edge doubling back on the previous one) is degenerate.
-            (a1, a2), (b1, b2) = offset_edges[prev], offset_edges[i]
-            if (a2[0] - a1[0]) * (b2[0] - b1[0]) + (a2[1] - a1[1]) * (b2[1] - b1[1]) <= 0:
-                return None
-            pt = b1
-        inner.append(pt)
-
-    if _polygon_area_signed(inner) < _GEOMETRY_TOL**2:
-        return None  # collapsed or inside out
-    for i in range(n):
-        j = (i + 1) % n
-        ox, oy = footprint[j][0] - footprint[i][0], footprint[j][1] - footprint[i][1]
-        ix, iy = inner[j][0] - inner[i][0], inner[j][1] - inner[i][1]
-        if math.hypot(ix, iy) < _GEOMETRY_TOL or ox * ix + oy * iy <= 0:
-            return None  # edge vanished or reversed
-    if not _polygon_is_simple(inner, _GEOMETRY_TOL):
-        return None  # core split, pinched or folded
-    return inner
 
 
 def _segments_intersect(
@@ -642,56 +552,59 @@ def _classify_edge_orientation(
     return "West"
 
 
-def _core_perimeter_quads(
+def _perimeter_suffixes(footprint: list[tuple[float, float]]) -> list[str]:
+    """Zone name suffix of each footprint edge's perimeter zone.
+
+    Edges are named by the way they face, ``Perimeter_<Orientation>``, and
+    numbered in edge order, ``Perimeter_<Orientation>_<k>``, when several face
+    the same way.
+
+    Examples:
+        >>> _perimeter_suffixes([(0, 0), (10, 0), (10, 5), (5, 5), (5, 10), (0, 10)])[:4]
+        ['Perimeter_South', 'Perimeter_East_1', 'Perimeter_North_1', 'Perimeter_East_2']
+    """
+    n = len(footprint)
+    orientations = [_classify_edge_orientation(footprint[i], footprint[(i + 1) % n]) for i in range(n)]
+    total = Counter(orientations)
+    seen: Counter[str] = Counter()
+    suffixes: list[str] = []
+    for o in orientations:
+        seen[o] += 1
+        suffixes.append(f"Perimeter_{o}" if total[o] == 1 else f"Perimeter_{o}_{seen[o]}")
+    return suffixes
+
+
+def _core_perimeter_skeleton(
     footprint: list[tuple[float, float]],
     depth: float,
 ) -> list[ZoneFootprint] | None:
-    """Split a footprint into one perimeter quad per edge plus a core.
+    """Split a footprint along its straight skeleton, cut at *depth*.
 
-    The core is the footprint offset inward by *depth*
-    (``_inset_polygon_2d``); each footprint edge and the matching core
-    edge bound one perimeter quad.  Returns ``None`` if the footprint is
-    not simple or the core is not one simple polygon.
+    Each footprint edge's perimeter zone is the region its inward offset
+    sweeps before that part of the offset vanishes, up to *depth*; each piece
+    of the offset still alive at *depth* is a core (``Core``, or ``Core_1``,
+    ``Core_2``... when it has split, numbered by the first footprint edge each
+    one faces).  While the offset has no event before *depth*, the perimeter
+    zones are trapezoids between each edge and its core edge, and the core is
+    the mitred inset, bit for bit.  A wing narrower than ``2 * depth`` becomes
+    perimeter zones only, and a connector narrower than that splits the core.
 
-    That is enough for the zones to tile the footprint exactly, convex or
-    not.  Each core edge lies on its footprint edge's inward offset line
-    and runs the same way, so each quad is a trapezoid: simple and
-    counter-clockwise.  The footprint's boundary minus the core's equals
-    the sum of the quads' boundaries (the connecting edges cancel), so at
-    every point the footprint's winding number minus the core's equals the
-    sum of the quads'.  All of them are 0 or 1, so the core lies inside the
-    footprint and the quads cover the rest exactly once.
+    Returns ``None`` if the footprint is not simple, or if the zones fail
+    the tiling check of [idfkit._straight_skeleton][] or are not simple
+    polygons.
     """
     if not _polygon_is_simple(footprint, _GEOMETRY_TOL):
         return None
-    inner = _inset_polygon_2d(footprint, depth)
-    if inner is None:
+    try:
+        skeleton = truncated_skeleton(footprint, depth, _GEOMETRY_TOL)
+    except SkeletonError:
         return None
-
-    n = len(footprint)
-    # Count zones per orientation so we can append indices if duplicates arise
-    orient_count: dict[str, int] = {}
-    zones: list[ZoneFootprint] = []
-
-    for i in range(n):
-        j = (i + 1) % n
-        orientation = _classify_edge_orientation(footprint[i], footprint[j])
-        orient_count[orientation] = orient_count.get(orientation, 0) + 1
-        count = orient_count[orientation]
-        suffix = f"Perimeter_{orientation}" if count == 1 else f"Perimeter_{orientation}_{count}"
-        # Perimeter zone: quad from outer edge to inner edge
-        zones.append(ZoneFootprint(suffix, [footprint[i], footprint[j], inner[j], inner[i]]))
-
-    # Rename first occurrence if there are duplicates
-    for orient, cnt in orient_count.items():
-        if cnt > 1:
-            target = f"Perimeter_{orient}"
-            for k, z in enumerate(zones):
-                if z.name_suffix == target:
-                    zones[k] = ZoneFootprint(f"Perimeter_{orient}_1", z.polygon)
-                    break
-
-    zones.append(ZoneFootprint("Core", inner))
+    zones = [ZoneFootprint(s, face) for s, face in zip(_perimeter_suffixes(footprint), skeleton.faces, strict=True)]
+    cores = skeleton.cores
+    zones += [ZoneFootprint("Core" if len(cores) == 1 else f"Core_{k + 1}", core) for k, core in enumerate(cores)]
+    for z in zones:
+        if _polygon_area_signed(z.polygon) <= 0 or not _polygon_is_simple(z.polygon, _GEOMETRY_TOL):
+            return None
     return zones
 
 
@@ -713,20 +626,35 @@ def _segment_distance(
 
 
 def _polygon_is_simple(poly: list[tuple[float, float]], tol: float) -> bool:
-    """Whether no two non-adjacent edges of *poly* come within *tol* of each other.
+    """Whether *poly* has three or more vertices and no two non-adjacent edges within *tol* of each other.
 
     This rejects crossing edges, a polygon pinched at a point and
     collinear edges that fold back over each other.
     """
     n = len(poly)
+    if n < 3:
+        return False
+    boxes = [_edge_box(poly[i], poly[(i + 1) % n], tol) for i in range(n)]
     for i in range(n):
         a1, a2 = poly[i], poly[(i + 1) % n]
         for j in range(i + 2, n):
             if i == 0 and j == n - 1:
                 continue  # last edge is adjacent to the first
+            if not _boxes_overlap(boxes[i], boxes[j]):
+                continue  # farther apart than tol
             if _segment_distance(a1, a2, poly[j], poly[(j + 1) % n]) < tol:
                 return False
     return True
+
+
+def _edge_box(p: tuple[float, float], q: tuple[float, float], pad: float) -> tuple[float, float, float, float]:
+    """Bounding box of the segment *p*-*q*, grown by half of *pad* on every side."""
+    half = pad / 2
+    return (min(p[0], q[0]) - half, min(p[1], q[1]) - half, max(p[0], q[0]) + half, max(p[1], q[1]) + half)
+
+
+def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
 
 
 def _split_core_perimeter(
@@ -737,21 +665,23 @@ def _split_core_perimeter(
 ) -> list[ZoneFootprint]:
     """Split a footprint into core + perimeter zones.
 
-    Every footprint edge gets one perimeter zone of depth *depth*, and the
-    inset footprint becomes the core.  Convex footprints and concave ones
-    (L, U, H, T and other simple outlines) are split the same way, as long
-    as the core stays one simple polygon inside the footprint.  Otherwise,
-    for example when a wing is narrower than twice *depth*, the story is
-    one zone and a ``UserWarning``, pointing at the caller's line, says so.
+    Every footprint edge gets one perimeter zone of depth *depth*, and what
+    is left inside is the core, for convex and concave (L, U, H, T and other
+    simple) footprints alike (``_core_perimeter_skeleton``).  A wing
+    narrower than twice *depth* is perimeter zones only, and a core cut in
+    two by a narrow connector gives ``Core_1``, ``Core_2``...  Only a
+    footprint that crosses or touches itself, or one too degenerate for that
+    split, is one zone per story, and a ``UserWarning``, pointing at the
+    caller's line, says so.
     """
-    zones = _core_perimeter_quads(footprint, depth)
+    zones = _core_perimeter_skeleton(footprint, depth)
     if zones is not None:
         return zones
     block = f"block {name!r}" if name else "the block"
     warnings.warn(
-        f"CORE_PERIMETER zoning built {block} as one zone per story: a {depth:g} m perimeter does not leave "
-        "a single core inside the footprint (a wing may be narrower than twice the perimeter depth). "
-        "Reduce perimeter_depth or pass the zones with ZoningScheme.CUSTOM.",
+        f"CORE_PERIMETER zoning built {block} as one zone per story: its footprint could not be split into "
+        f"core and perimeter zones {depth:g} m deep (it may cross or touch itself, or nearly so). "
+        "Check the footprint or pass the zones with ZoningScheme.CUSTOM.",
         UserWarning,
         stacklevel=first_caller_outside_idfkit(),
     )
@@ -1275,10 +1205,11 @@ def create_block(
         zoning: Zoning strategy (default: one zone per floor).
         perimeter_depth: Depth of perimeter zones in metres.
             Only used when ``zoning`` is ``CORE_PERIMETER``.
-            Defaults to 4.57 m (ASHRAE 90.1 / DOE prototypes).  If the
-            depth leaves no single core inside the footprint (a wing
-            narrower than twice the depth, say), each story is one zone
-            and a ``UserWarning`` says so.
+            Defaults to 4.57 m (ASHRAE 90.1 / DOE prototypes).  A wing
+            narrower than twice the depth is perimeter zones only, and a
+            core cut in two by a narrow connector gives ``Core_1``,
+            ``Core_2``...  A footprint that crosses or touches itself is
+            one zone per story, and a ``UserWarning`` says so.
         custom_zones: Named zone polygons, required when ``zoning``
             is ``CUSTOM`` and refused (``ValueError``) otherwise.  They
             should tile *footprint*: CUSTOM builds the zones, not the

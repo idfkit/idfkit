@@ -54,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** eppy's `get_referenced_object()` followed only the field's object-list, returning
   `None` instead of a same-named object of another type; `getrange()` raised `InvalidFieldError` for
   a field the type lacks instead of returning `{}` ([#383](https://github.com/idfkit/idfkit/pull/383)).
+- `CORE_PERIMETER` zoning split a wing narrower than twice the perimeter depth into perimeter zones
+  only, and a core cut in two into `Core_1`, `Core_2`, instead of one zone per story; footprints it
+  already split kept the same zones ([#384](https://github.com/idfkit/idfkit/pull/384)).
 
 ### Fixed
 
