@@ -315,7 +315,8 @@ class TestSplitCorePerimeter:
     def test_small_footprint_falls_back(self) -> None:
         """Footprint too small for perimeter depth → single zone."""
         fp = footprint_rectangle(8, 8)
-        zones = _split_core_perimeter(fp, 5)  # 5m depth on 8m → bowties
+        with pytest.warns(UserWarning, match="single zone"):
+            zones = _split_core_perimeter(fp, 5)  # 5m depth on 8m → bowties
         assert len(zones) == 1
         assert zones[0].name_suffix == "Whole"
 
@@ -710,14 +711,15 @@ class TestCorePerimeter:
     def test_small_footprint_degrades_gracefully(self) -> None:
         """Footprint too small for core-perimeter → single zone per floor."""
         doc = new_document()
-        create_block(
-            doc,
-            "Tiny",
-            footprint_rectangle(8, 8),
-            floor_to_floor=3,
-            zoning=ZoningScheme.CORE_PERIMETER,
-            perimeter_depth=5,
-        )
+        with pytest.warns(UserWarning, match="single zone"):
+            create_block(
+                doc,
+                "Tiny",
+                footprint_rectangle(8, 8),
+                floor_to_floor=3,
+                zoning=ZoningScheme.CORE_PERIMETER,
+                perimeter_depth=5,
+            )
         # Should fall back to 1 zone since 5m on 8m causes bowtie quads
         assert len(doc["Zone"]) == 1
 
@@ -1212,7 +1214,8 @@ class TestSplitCorePerimeterConvexInnerNone:
         # A 2-vertex polygon triggers n<3 in _inset_polygon_2d → returns None
         # which hits line 534: return [ZoneFootprint("Whole", footprint)]
         fp = [(0.0, 0.0), (1.0, 0.0)]
-        zones = _split_core_perimeter_convex(fp, depth=0.5)
+        with pytest.warns(UserWarning, match="single zone"):
+            zones = _split_core_perimeter_convex(fp, depth=0.5)
         assert len(zones) == 1
         assert zones[0].name_suffix == "Whole"
 
@@ -1222,7 +1225,8 @@ class TestSplitCorePerimeterConvexInnerNone:
 
         fp = footprint_rectangle(10, 10)
         # depth larger than half width → inner vertices swap, quads become bowties
-        zones = _split_core_perimeter_convex(fp, depth=200.0)
+        with pytest.warns(UserWarning, match="single zone"):
+            zones = _split_core_perimeter_convex(fp, depth=200.0)
         assert len(zones) == 1
         assert zones[0].name_suffix == "Whole"
 
@@ -1641,3 +1645,38 @@ class TestLinkBlocksReciprocal:
         create_block(doc, "B", footprint_rectangle(10, 10, origin=(50, 0)), 3.0, base_elevation=3.0)
         with pytest.warns(UserWarning, match="linked nothing"):
             assert link_blocks(doc, "A", "B") == []
+
+
+# =========================================================================
+# CORE_PERIMETER: footprint normalisation and loud fallback
+# =========================================================================
+
+
+class TestCorePerimeterFallbackIsLoud:
+    def test_collinear_vertex_still_splits(self) -> None:
+        doc = new_document()
+        create_block(doc, "C", [(0, 0), (15, 0), (30, 0), (30, 20), (0, 20)], 3.0, zoning=ZoningScheme.CORE_PERIMETER)
+        assert len(doc["Zone"]) == 5
+
+    def test_closed_ring_splits_and_has_no_zero_area_wall(self) -> None:
+        closed = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+        doc = new_document()
+        create_block(doc, "G", closed, 3.0, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=3)
+        assert len(doc["Zone"]) == 5
+        doc = new_document()
+        create_block(doc, "G", closed, 3.0)
+        walls = [s for s in doc["BuildingSurface:Detailed"] if s.surface_type == "Wall"]
+        assert len(walls) == 4
+        assert all(calculate_surface_area(w) > 0 for w in walls)
+
+    def test_default_depth_on_small_footprint_warns(self) -> None:
+        doc = new_document()
+        with pytest.warns(UserWarning, match="single zone"):
+            create_block(doc, "Small", footprint_rectangle(8, 8), 3.0, zoning=ZoningScheme.CORE_PERIMETER)
+        assert len(doc["Zone"]) == 1
+
+    def test_thin_footprint_warns(self) -> None:
+        doc = new_document()
+        with pytest.warns(UserWarning, match="single zone"):
+            create_block(doc, "Thin", footprint_rectangle(40, 9), 3.0, zoning=ZoningScheme.CORE_PERIMETER)
+        assert len(doc["Zone"]) == 1

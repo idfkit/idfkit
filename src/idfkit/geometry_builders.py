@@ -97,6 +97,18 @@ def get_geometry_convention(doc: AnyIDFDocument) -> tuple[str, bool]:
 # ---------------------------------------------------------------------------
 
 
+def _drop_repeated_vertices(fp: list[tuple[float, float]], tol: float = 1e-9) -> list[tuple[float, float]]:
+    """Drop vertices that repeat their predecessor, including a closing vertex repeating the first."""
+    out: list[tuple[float, float]] = []
+    for p in fp:
+        if out and abs(p[0] - out[-1][0]) <= tol and abs(p[1] - out[-1][1]) <= tol:
+            continue
+        out.append(p)
+    while len(out) > 1 and abs(out[-1][0] - out[0][0]) <= tol and abs(out[-1][1] - out[0][1]) <= tol:
+        out.pop()
+    return out
+
+
 def counter_clockwise_footprint(
     footprint: Sequence[tuple[float, float]], what: str = "Footprint"
 ) -> list[tuple[float, float]]:
@@ -106,6 +118,10 @@ def counter_clockwise_footprint(
     a clockwise one gives walls facing into the building, a floor facing up
     and a roof facing down, which EnergyPlus simulates (with warnings) as an
     inside-out zone of negative volume.  The first vertex is kept first.
+
+    A vertex repeating the one before it is dropped, and so is a last vertex
+    repeating the first (a closed ring, as GeoJSON and shapely write it):
+    each would otherwise extrude into a wall of zero area.
 
     Args:
         footprint: 2-D polygon as ``(x, y)`` tuples, in either order.
@@ -122,9 +138,9 @@ def counter_clockwise_footprint(
         >>> counter_clockwise_footprint([(0, 0), (0, 2), (3, 2), (3, 0)])
         [(0, 0), (3, 0), (3, 2), (0, 2)]
     """
-    fp = list(footprint)
+    fp = _drop_repeated_vertices([(float(x), float(y)) for x, y in footprint])
     if len(fp) < 3:
-        msg = f"{what} must have at least 3 vertices, got {len(fp)}"
+        msg = f"{what} must have at least 3 vertices, got {len(fp)} distinct"
         raise ValueError(msg)
     area = polygon_area_2d(fp)
     if abs(area) < 1e-9:

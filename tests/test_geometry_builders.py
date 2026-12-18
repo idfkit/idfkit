@@ -796,6 +796,19 @@ class TestCounterClockwiseFootprint:
         with pytest.raises(ValueError, match="at least 3 vertices"):
             counter_clockwise_footprint([(0, 0), (1, 1)])
 
+    def test_closing_vertex_is_dropped(self) -> None:
+        """A closed ring (GeoJSON / shapely style) repeats its first vertex; that would make a 0-area wall."""
+        closed = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+        assert counter_clockwise_footprint(closed) == [(0, 0), (10, 0), (10, 10), (0, 10)]
+
+    def test_consecutive_duplicate_vertices_are_dropped(self) -> None:
+        assert counter_clockwise_footprint([(0, 0), (10, 0), (10, 0), (10, 10), (0, 10)]) == [
+            (0, 0),
+            (10, 0),
+            (10, 10),
+            (0, 10),
+        ]
+
     def test_collinear_vertices_raise(self) -> None:
         with pytest.raises(ValueError, match="zero area"):
             counter_clockwise_footprint([(0, 0), (1, 1), (2, 2)])

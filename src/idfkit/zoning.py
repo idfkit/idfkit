@@ -92,10 +92,6 @@ __all__ = [
 # ASHRAE 90.1 Appendix G default perimeter depth (15 ft ≈ 4.57 m).
 ASHRAE_PERIMETER_DEPTH: float = 4.57
 
-# Minimum footprint inradius below which core-perimeter zoning falls back
-# to single-zone.
-_MIN_INRADIUS: float = 0.5
-
 
 # ---------------------------------------------------------------------------
 # ZoningScheme enum
@@ -631,19 +627,58 @@ def _classify_edge_orientation(
     return "West"
 
 
+def _drop_collinear_vertices(footprint: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Drop vertices lying on the straight line between their neighbours.
+
+    An offset of two collinear edges has no corner, so insetting a footprint that keeps such a
+    vertex fails. A footprint of three or fewer vertices is returned as is.
+    """
+    pts = list(footprint)
+    changed = True
+    while changed and len(pts) > 3:
+        changed = False
+        for i in range(len(pts)):
+            a, b, c = pts[i - 1], pts[i], pts[(i + 1) % len(pts)]
+            ab = (b[0] - a[0], b[1] - a[1])
+            bc = (c[0] - b[0], c[1] - b[1])
+            cross = ab[0] * bc[1] - ab[1] * bc[0]
+            dot = ab[0] * bc[0] + ab[1] * bc[1]
+            if abs(cross) <= 1e-9 * math.hypot(*ab) * math.hypot(*bc) and dot > 0:
+                del pts[i]
+                changed = True
+                break
+    return pts
+
+
+def _warn_single_zone(footprint: Sequence[tuple[float, float]], depth: float) -> None:
+    """Say that CORE_PERIMETER zoning fell back to one zone for a convex footprint."""
+    warnings.warn(
+        f"CORE_PERIMETER zoning fell back to a single zone: a perimeter depth of {depth} m does not fit "
+        f"inside the footprint {list(footprint)!r}; pass a smaller perimeter_depth to get core and perimeter zones",
+        UserWarning,
+        # The caller of create_block: _warn_single_zone, _split_core_perimeter_convex,
+        # _split_core_perimeter, ZonedBlock.build and create_block lie in between.
+        stacklevel=6,
+    )
+
+
 def _split_core_perimeter_convex(
     footprint: list[tuple[float, float]],
     depth: float,
 ) -> list[ZoneFootprint]:
     """Split a convex footprint into core + perimeter zones.
 
-    Each footprint edge produces one perimeter zone.  The inward-offset
-    polygon becomes the core zone.  If the footprint is too small for the
-    requested depth, falls back to a single zone.
+    Each footprint edge produces one perimeter zone (collinear vertices are
+    dropped first, so a straight side is one zone).  The inward-offset
+    polygon becomes the core zone.  If the footprint is too small or too
+    thin for the requested depth, falls back to a single zone with a
+    ``UserWarning``.
     """
+    footprint = _drop_collinear_vertices(footprint)
     n = len(footprint)
     inner = _inset_polygon_2d(footprint, depth)
     if inner is None:
+        _warn_single_zone(footprint, depth)
         return [ZoneFootprint("Whole", footprint)]
 
     # Count zones per orientation so we can append indices if duplicates arise
@@ -664,6 +699,7 @@ def _split_core_perimeter_convex(
         # When the offset exceeds the apothem, the inner vertices
         # swap and non-adjacent edges of the quad cross each other.
         if _quad_is_self_intersecting(perim_poly):
+            _warn_single_zone(footprint, depth)
             return [ZoneFootprint("Whole", footprint)]
 
         orientation = _classify_edge_orientation(outer_p1, outer_p2)
