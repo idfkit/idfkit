@@ -1057,7 +1057,7 @@ class TestCompactValuesMatchPerTimestep:
 
     @pytest.mark.parametrize("timestep", [1, 4])
     def test_days_without_a_rule_read_zero(self, timestep: int) -> None:
-        """A day no For: block covers reads 0.0 at every timestep, as evaluate_compact() gives it."""
+        """A day no For: block covers reads 0.0 at every timestep, as evaluate_compact() gives it, with a warning."""
         doc = _special_days_doc()
         _compact(
             doc,
@@ -1066,8 +1066,10 @@ class TestCompactValuesMatchPerTimestep:
         )
         schedule = doc.get_collection("Schedule:Compact").get("WeekdaysOnly")
         assert schedule is not None
-        fast = values(schedule, year=2024, timestep=timestep, start_date=(1, 1), end_date=(1, 14), document=doc)
-        slow = _per_timestep(schedule, doc, 2024, timestep, (1, 1), (1, 14), None)
+        with pytest.warns(UserWarning, match="no 'For:' assigns"):
+            fast = values(schedule, year=2024, timestep=timestep, start_date=(1, 1), end_date=(1, 14), document=doc)
+        with pytest.warns(UserWarning, match="no 'For:' assigns"):
+            slow = _per_timestep(schedule, doc, 2024, timestep, (1, 1), (1, 14), None)
         assert fast == slow
         per_day = 24 * timestep
         saturday = (date(2024, 1, 6) - date(2024, 1, 1)).days * per_day
