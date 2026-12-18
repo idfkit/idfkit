@@ -7,12 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-18
+
 ### Changed
 
 - `CORE_PERIMETER` zoning split L-, U-, H- and T-shaped footprints into a core and one perimeter zone
   per edge instead of one zone per story. When the perimeter depth leaves no single core, for example
   a wing narrower than twice the depth, the story stays one zone and a `UserWarning` says so
-  ([#375](https://github.com/idfkit/idfkit/issues/375)).
+  ([#375](https://github.com/idfkit/idfkit/issues/375), [#376](https://github.com/idfkit/idfkit/pull/376)).
 
 ## [1.4.0] - 2026-12-17
 
@@ -1735,7 +1737,8 @@ Initial public release.
 - Performance benchmarks comparing idfkit against eppy and opyplus. ([#5](https://github.com/idfkit/idfkit/pull/5))
 - MkDocs Material documentation site with a full API reference, an eppy migration guide, and a getting-started Jupyter notebook. ([#2](https://github.com/idfkit/idfkit/pull/2))
 
-[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/idfkit/idfkit/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/idfkit/idfkit/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/idfkit/idfkit/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.2...v1.3.0
 [1.3.0-rc.2]: https://github.com/idfkit/idfkit/compare/v1.3.0-rc.1...v1.3.0-rc.2
