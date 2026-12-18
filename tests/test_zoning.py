@@ -643,6 +643,8 @@ _SPLITTABLE_FOOTPRINTS: dict[str, list[tuple[float, float]]] = {
     "U": footprint_u_shape(40, 30, 14, 15),
     "H": footprint_h_shape(40, 30, 14, 8),
     "T": footprint_t_shape(15, 15, 40, 12),
+    # A vertex midway along the south facade, as one placed to meet a neighbouring block.
+    "L-collinear-vertex": [(0.0, 0.0), (20.0, 0.0), *footprint_l_shape(40, 15, 15, 15)[1:]],
 }
 _EACH_FOOTPRINT = pytest.mark.parametrize("fp", list(_SPLITTABLE_FOOTPRINTS.values()), ids=list(_SPLITTABLE_FOOTPRINTS))
 _NARROW_L = footprint_l_shape(40, 5, 15, 15)
@@ -1190,14 +1192,8 @@ class TestInsetPolygonEdgeCases:
         result = _inset_polygon_2d([(0.0, 0.0), (1.0, 0.0)], depth=0.1)
         assert result is None
 
-    def test_collinear_edges_produce_none(self) -> None:
-        """A polygon with collinear consecutive edges → parallel offsets → _line_intersection returns None.
-
-        _inset_polygon_2d returns None when _line_intersection encounters parallel offset edges.
-        """
-        # A degenerate polygon with two adjacent collinear edges shares the same
-        # inward offset direction, so their intersect denominator is ~0.
-        # Create a 'flat' polygon where two adjacent edges point in the same direction.
+    def test_collinear_vertex_moves_straight_in(self) -> None:
+        """Collinear neighbours share one offset line, so the vertex between them moves along its normal."""
         fp = [
             (0.0, 0.0),
             (5.0, 0.0),
@@ -1206,9 +1202,13 @@ class TestInsetPolygonEdgeCases:
             (0.0, 5.0),
         ]
         result = _inset_polygon_2d(fp, depth=1.0)
-        # Two adjacent edges along y=0 are collinear: their offset lines are parallel
-        # so _line_intersection returns None → _inset_polygon_2d returns None
-        assert result is None
+        assert result is not None
+        assert [c for p in result for c in p] == pytest.approx([1.0, 1.0, 5.0, 1.0, 9.0, 1.0, 9.0, 4.0, 1.0, 4.0])
+
+    def test_zero_length_edge_produces_none(self) -> None:
+        """A repeated vertex (a closed ring) leaves a zero-length edge, which has no offset line."""
+        fp = [(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0), (0.0, 0.0)]
+        assert _inset_polygon_2d(fp, depth=1.0) is None
 
 
 class TestSegmentsIntersectParallel:

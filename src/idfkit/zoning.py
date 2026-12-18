@@ -542,7 +542,8 @@ def _inset_polygon_2d(
 
     Each edge moves inward by *depth* and consecutive offset lines are
     intersected, so the result has one vertex, and one edge, per input
-    vertex and edge.  Returns ``None`` unless that is one simple
+    vertex and edge; a vertex between two collinear edges moves straight
+    in along their shared normal.  Returns ``None`` unless that is one simple
     counter-clockwise polygon whose every edge is at least
     ``_GEOMETRY_TOL`` long and runs the same way as its input edge: a wing
     narrower than ``2 * depth`` reverses its edges, and a core that
@@ -570,7 +571,13 @@ def _inset_polygon_2d(
             offset_edges[i][1],
         )
         if pt is None:
-            return None  # parallel edges → degenerate
+            # Parallel neighbours: collinear edges running the same way share one offset
+            # line, so the vertex between them moves straight in.  Anything else (a
+            # zero-length edge, or an edge doubling back on the previous one) is degenerate.
+            (a1, a2), (b1, b2) = offset_edges[prev], offset_edges[i]
+            if (a2[0] - a1[0]) * (b2[0] - b1[0]) + (a2[1] - a1[1]) * (b2[1] - b1[1]) <= 0:
+                return None
+            pt = b1
         inner.append(pt)
 
     if _polygon_area_signed(inner) < _GEOMETRY_TOL**2:
