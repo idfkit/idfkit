@@ -446,3 +446,43 @@ class TestRelativeCoordinates:
         b_surfs = [s for s in get_scene(doc).surfaces if s.zone == "B"]
         assert sum(s.polygon.area for s in b_surfs) == pytest.approx(30.0)
         assert all(abs(v.x - 5) < 1e-6 for s in b_surfs for v in s.polygon.vertices)
+
+
+class TestConcaveOverlaps:
+    _ELL = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+
+    def test_concave_floor_ceiling_pair_matches(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "Lo", {})
+        doc.add("Zone", "Up", {})
+        _wall(doc, "Lo_C", "Lo", [(x, y, 3) for x, y in self._ELL], surface_type="Ceiling")
+        _wall(doc, "Up_F", "Up", [(x, y, 3) for x, y in reversed(self._ELL)], surface_type="Floor")
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 1
+        assert report.fragments_created == 0
+        c = doc.getobject("BuildingSurface:Detailed", "Lo_C")
+        assert c.outside_boundary_condition_object == "Up_F"
+        assert get_surface_coords(c).area == pytest.approx(64.0)
+
+    def test_disconnected_overlap_matched_piecewise(self) -> None:
+        """A floor across a U-shaped ceiling's notch overlaps it in two pieces, each matched on its own."""
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "Lo", {})
+        doc.add("Zone", "Up", {})
+        u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        rect = [(0, 5), (10, 5), (10, 8), (0, 8)]
+        _wall(doc, "Lo_C", "Lo", [(x, y, 3) for x, y in u_shape], surface_type="Ceiling")
+        _wall(doc, "Up_F", "Up", [(x, y, 3) for x, y in reversed(rect)], surface_type="Floor")
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 2
+        surfaces = list(doc["BuildingSurface:Detailed"])
+        matched = [s for s in surfaces if s.outside_boundary_condition == "Surface"]
+        assert len(matched) == 4
+        for s in matched:
+            assert get_surface_coords(s).area == pytest.approx(9.0)
+            partner = doc.getobject("BuildingSurface:Detailed", s.outside_boundary_condition_object)
+            assert partner.outside_boundary_condition_object == s.name
+        lo_area = sum(get_surface_coords(s).area for s in surfaces if s.zone_name == "Lo")
+        up_area = sum(get_surface_coords(s).area for s in surfaces if s.zone_name == "Up")
+        assert lo_area == pytest.approx(72.0)  # 100 minus the 4 x 7 notch
+        assert up_area == pytest.approx(30.0)

@@ -29,8 +29,13 @@ The algorithm is dependency-free and convex-preserving:
 
 The remainder is computed with a convex-cutter *onion difference* built entirely
 on half-plane clipping, so every output piece stays convex (EnergyPlus-friendly
-and window-safe). A concave cutter or subject (rare) is ear-clipped into
-triangles first.
+and window-safe). A concave cutter or subject is ear-clipped into triangles
+first, so the remainder of a concave surface comes back as several convex
+pieces. Overlaps are traced exactly instead (see
+[polygon_intersection_parts_2d][idfkit.geometry.polygon_intersection_parts_2d]):
+two concave outlines (two L-shaped floor plates, say) match as one, possibly
+concave, fragment, and an overlap that falls apart into several pieces gives
+one matched pair per piece.
 """
 
 from __future__ import annotations
@@ -52,6 +57,7 @@ from .geometry import (
     polygon_area_2d,
     polygon_contains_2d,
     polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     set_surface_coords,
     triangulate_2d,
 )
@@ -632,17 +638,16 @@ def _build_regions(plus: list[_ProjSurf], minus: list[_ProjSurf], opts: MatchOpt
                 continue
             if _bbox_disjoint(p.poly2d, m.poly2d):
                 continue
-            inter = polygon_intersection_2d(p.poly2d, m.poly2d)
-            if inter is None:
-                continue
-            inter = _clean_poly(list(inter))
-            if len(inter) < 3:
-                continue
-            if abs(_signed_area(inter)) < opts.min_area or _min_edge_len(inter) < opts.min_edge:
-                dropped += 1
-                continue
-            regions.append(_Region(rid, p, m, _ensure_ccw(inter)))
-            rid += 1
+            # One region per connected piece: two concave outlines can overlap in several.
+            for piece in _intersection_parts(p.poly2d, m.poly2d):
+                inter = _clean_poly(piece)
+                if len(inter) < 3:
+                    continue
+                if abs(_signed_area(inter)) < opts.min_area or _min_edge_len(inter) < opts.min_edge:
+                    dropped += 1
+                    continue
+                regions.append(_Region(rid, p, m, _ensure_ccw(inter)))
+                rid += 1
     return regions, dropped
 
 
@@ -705,11 +710,18 @@ def _drop_fenestrated_regions(
     return kept, blocked
 
 
-def _overlap_area(a: Poly2D, b: Poly2D) -> float:
+def _intersection_parts(a: Poly2D, b: Poly2D) -> list[Poly2D]:
+    """``a & b`` as separate simple pieces (convex pairs take the fast clipping path)."""
     if _bbox_disjoint(a, b):
-        return 0.0
-    inter = polygon_intersection_2d(a, b)
-    return abs(_signed_area(inter)) if inter else 0.0
+        return []
+    if _is_convex(a) and _is_convex(b):
+        inter = polygon_intersection_2d(a, b)
+        return [list(inter)] if inter else []
+    return polygon_intersection_parts_2d(a, b)
+
+
+def _overlap_area(a: Poly2D, b: Poly2D) -> float:
+    return sum(abs(_signed_area(piece)) for piece in _intersection_parts(a, b))
 
 
 def _fragments_for(p: _ProjSurf, regions: list[_Region], opts: MatchOptions) -> tuple[list[_Frag], int]:

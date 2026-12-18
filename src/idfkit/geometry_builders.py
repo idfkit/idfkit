@@ -24,6 +24,7 @@ from .geometry import (
     polygon_area_2d,
     polygon_difference_parts_2d,
     polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     set_surface_coords,
 )
 
@@ -463,7 +464,9 @@ def detect_horizontal_adjacencies(
     surfaces with ``Outdoors`` boundary condition and horizontal Floor
     surfaces with ``Outdoors`` boundary condition at the same elevation.
 
-    For each overlapping pair the 2-D polygon intersection is computed.
+    For each overlapping pair the 2-D polygon intersection is computed.  Two
+    concave footprints can overlap in several separate pieces; each piece is
+    reported as its own adjacency for the same pair.
 
     Args:
         doc: The document to scan.
@@ -481,21 +484,20 @@ def detect_horizontal_adjacencies(
             continue
         for roof_srf, roof_fp in roof_list:
             for floor_srf, floor_fp in floor_list:
-                inter = polygon_intersection_2d(roof_fp, floor_fp)
-                if inter is None:
-                    continue
-                area = abs(polygon_area_2d(inter))
-                if area < 0.01:
-                    continue
-                adjacencies.append(
-                    HorizontalAdjacency(
-                        roof_surface=roof_srf,
-                        floor_surface=floor_srf,
-                        z=z_key,
-                        intersection=inter,
-                        intersection_area=area,
+                # Concave footprints can overlap in several separate pieces: one record per piece.
+                for inter in polygon_intersection_parts_2d(roof_fp, floor_fp):
+                    area = abs(polygon_area_2d(inter))
+                    if area < 0.01:
+                        continue
+                    adjacencies.append(
+                        HorizontalAdjacency(
+                            roof_surface=roof_srf,
+                            floor_surface=floor_srf,
+                            z=z_key,
+                            intersection=inter,
+                            intersection_area=area,
+                        )
                     )
-                )
     return adjacencies
 
 
