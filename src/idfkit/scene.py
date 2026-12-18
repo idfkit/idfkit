@@ -115,11 +115,32 @@ _SHADING: Final = (
 )
 _READ: Final = (_HEAT_TRANSFER, _FENESTRATION, *_SHADING)
 
-#: The types a ``building_surface_name`` or a ``base_surface_name`` may name. The schema declares the
-#: ``SurfaceNames`` reference list on the heat transfer surfaces and on nothing else, so a shading
-#: surface is never anyone's parent. Keeping it out of the lookup is what stops a name shared across
-#: the two families from answering a parent lookup with a shading object.
-_PARENTS: Final = (_HEAT_TRANSFER,)
+#: The types a ``building_surface_name`` or a ``base_surface_name`` may name: every type the schema
+#: puts in the ``SurfaceNames`` reference list, which is the heat transfer surfaces and nothing else,
+#: so a shading surface is never anyone's parent. Keeping it out of the lookup is what stops a name
+#: shared across the two families from answering a parent lookup with a shading object.
+#:
+#: A parent only lends its zone, so one whose own geometry this slice does not read (a
+#: ``Wall:Detailed``, a ``Wall:Exterior``) still places its windows and zone shading. MEASURED:
+#: EnergyPlus 24.1.0 put a ``Shading:Zone:Detailed`` and a window on a ``Wall:Detailed`` and on a
+#: ``Wall:Exterior``, in a ``Relative`` zone with an origin and a relative north, at the same world
+#: vertices as the zone frame gives (``tests/fixtures/geometry/zone_shading_on_typed_base_energyplus.eio``).
+_PARENTS: Final = (
+    _HEAT_TRANSFER,
+    "Wall:Detailed",
+    "Floor:Detailed",
+    "RoofCeiling:Detailed",
+    "Wall:Exterior",
+    "Wall:Adiabatic",
+    "Wall:Underground",
+    "Wall:Interzone",
+    "Roof",
+    "Ceiling:Adiabatic",
+    "Ceiling:Interzone",
+    "Floor:GroundContact",
+    "Floor:Adiabatic",
+    "Floor:Interzone",
+)
 
 #: Geometry types this slice does not read, reported rather than skipped. Two families, deferred for
 #: different reasons and reported the same way, because FR-018 is unconditional: every geometry type
@@ -639,7 +660,7 @@ def get_scene(doc: AnyIDFDocument) -> Scene:
     surfaces_by_name: dict[str, IDFObject] = {}
     for object_type in _PARENTS:
         for obj in _objects(doc, object_type):
-            surfaces_by_name[obj.name.upper()] = obj
+            surfaces_by_name.setdefault(obj.name.upper(), obj)
 
     resolved: list[ResolvedSurface] = []
     unresolved: list[UnresolvedObject] = []

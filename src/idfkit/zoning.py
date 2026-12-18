@@ -48,6 +48,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, overload
 
+from ._stacklevel import first_caller_outside_idfkit
 from .geometry import (
     Polygon3D,
     Vector3D,
@@ -658,9 +659,8 @@ def _warn_single_zone(footprint: Sequence[tuple[float, float]], depth: float) ->
         f"CORE_PERIMETER zoning fell back to a single zone: a perimeter depth of {depth} m does not fit "
         f"inside the footprint {list(footprint)!r}; pass a smaller perimeter_depth to get core and perimeter zones",
         UserWarning,
-        # The caller of create_block: _warn_single_zone, _split_core_perimeter_convex,
-        # _split_core_perimeter, _realise, ZonedBlock.build and create_block lie in between.
-        stacklevel=7,
+        # create_block and ZonedBlock.build reach this through different depths.
+        stacklevel=first_caller_outside_idfkit(),
     )
 
 
@@ -1060,7 +1060,7 @@ def _warn_unless_tiling(footprint: Sequence[tuple[float, float]], zones: Sequenc
             "CUSTOM zones do not tile the footprint (" + "; ".join(problems) + "). The zones are built as given "
             "and the footprint itself is not used",
             UserWarning,
-            stacklevel=5,  # the caller of create_block
+            stacklevel=first_caller_outside_idfkit(),
         )
 
 
@@ -1478,17 +1478,9 @@ def _split_floors_for_links(
         if len(group) == 1 and group[0].intersection_area >= calculate_surface_area(floor) - 0.01:
             floor_for[id(group[0])] = floor
             continue
-        try:
-            pieces, remaining = split_horizontal_surface_by_regions(doc, floor, [adj.intersection for adj in group])
-        except ValueError:
-            warnings.warn(
-                f"link_blocks: floor {floor.name!r} lies over {len(group)} roof regions or overhangs its roof, "
-                "but could not be split (concave overlap); it was linked to one roof region only",
-                UserWarning,
-                stacklevel=3,
-            )
-            floor_for[id(group[-1])] = floor
-            continue
+        # Each region is one piece of this floor's overlap with a roof, so it lies inside the floor
+        # in one piece and the split cannot refuse it.
+        pieces, remaining = split_horizontal_surface_by_regions(doc, floor, [adj.intersection for adj in group])
         if not remaining:
             doc.remove(floor)
         for piece, adj in zip(pieces, group, strict=True):
@@ -1522,9 +1514,9 @@ def link_blocks(
     reciprocal and of equal area.  The part of a roof or floor that overlaps
     nothing (an exposed podium roof, a cantilevered floor) stays
     ``Outdoors``.  A roof or floor covered entirely by its split pieces is
-    removed.  Pairs that overlap but cannot be intersected (both
-    footprints concave), and named blocks that link nothing, raise a
-    ``UserWarning``.
+    removed.  Two concave footprints that overlap in several separate
+    pieces are linked once per piece.  Named blocks that link nothing raise
+    a ``UserWarning``.
 
     Can be called in two ways:
 

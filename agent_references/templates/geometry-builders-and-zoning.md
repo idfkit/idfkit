@@ -64,7 +64,7 @@ For setback geometries (e.g. a base + tower), call `create_block` twice and link
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:multi-block"
 ```
 
-`link_blocks` finds matching ceiling/floor pairs between blocks and sets their boundary conditions to `Surface` pointing at each other. Both sides are split: a roof under several floors becomes one ceiling per floor, and a floor spanning several roofs (a tower on a core-and-perimeter podium) becomes one floor piece per roof, so every link is reciprocal and of equal area. The part of a floor over no roof (a cantilever) stays `Outdoors`, as does the exposed part of a roof. A pair that overlaps but cannot be intersected (both footprints concave, e.g. an L on an L) is skipped with a `UserWarning`, as is `link_blocks(doc, lower, upper)` when it links nothing.
+`link_blocks` finds matching ceiling/floor pairs between blocks and sets their boundary conditions to `Surface` pointing at each other. Both sides are split: a roof under several floors becomes one ceiling per floor, and a floor spanning several roofs (a tower on a core-and-perimeter podium) becomes one floor piece per roof, so every link is reciprocal and of equal area. The part of a floor over no roof (a cantilever) stays `Outdoors`, as does the exposed part of a roof. Two concave footprints that overlap in several separate pieces (a bar across the notch of a U) are linked once per piece. `link_blocks(doc, lower, upper)` raises a `UserWarning` when it links nothing.
 
 ## Shading blocks
 
@@ -100,7 +100,7 @@ When a footprint changes and you want to keep one surface but redraw it:
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:split-surface"
 ```
 
-The remainder is always EnergyPlus-safe: no holes and no zero-width slits. When the region sits strictly inside the surface, the remainder would be a frame with a hole, so it is cut into hole-free pieces. The original surface keeps the largest piece, and each other piece becomes a new `"<name> Remainder"` surface that copies its construction, zone and boundary conditions. To get those surfaces back, or to split under several adjacent regions at once (as `link_blocks` does for every floor resting on one roof), use `split_horizontal_surface_by_regions`:
+The remainder is always EnergyPlus-safe: no holes and no zero-width slits. When the region sits strictly inside the surface, the remainder would be a frame with a hole, so it is cut into hole-free pieces. The original surface keeps the largest piece, and each other piece becomes a new `"<name> Remainder"` surface that copies its construction, zone and boundary conditions. To get those surfaces back, or to split under several adjacent regions at once (as `link_blocks` does for every floor resting on one roof), use `split_horizontal_surface_by_regions`. A region that overlaps the surface in several separate pieces raises `ValueError` and changes nothing; pass each piece of `polygon_intersection_parts_2d(footprint, region)` as its own region:
 
 ```python
 --8<-- "agent_references/snippets/geometry-builders-and-zoning.py:split-surface-regions"

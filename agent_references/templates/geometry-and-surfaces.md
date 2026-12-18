@@ -51,7 +51,7 @@ Internally these read the vertex list off the surface object and build a `Polygo
 --8<-- "agent_references/snippets/geometry-and-surfaces.py:zone-calculations"
 ```
 
-Zone volume is computed from the bounding surfaces (`BuildingSurface:Detailed`, `Wall:Detailed`, `Floor:Detailed`, `RoofCeiling:Detailed`) — it works for any closed shell. When the zone's surfaces do not close (no roof, an omitted interzone wall) it warns and returns floor area × height, EnergyPlus's own fallback. Simplified surfaces (`Wall:Exterior`, `Floor:Adiabatic`, …) have no vertices and are skipped with a warning.
+Zone volume is computed from the bounding surfaces (`BuildingSurface:Detailed`, `Wall:Detailed`, `Floor:Detailed`, `RoofCeiling:Detailed`) as EnergyPlus computes it: the enclosed volume when every surface edge is shared with another surface. When the shell is open (no roof, an omitted interzone wall) it warns and uses EnergyPlus's fallbacks in its order: floor area × height to a ceiling over the same plan, floor area × wall height (simplified floors counted by length × width), then opposite wall area × the distance between them. When none applies, EnergyPlus itself stops with a severe error unless the `Zone` volume is entered; idfkit warns and returns floor area × height as an estimate. Simplified surfaces (`Wall:Exterior`, `Floor:Adiabatic`, …) have no vertices and are skipped with a warning.
 
 Each helper takes the zone's name (any case) or the `Zone` object. A name no `Zone` has raises `ObjectNotFoundError` (a `KeyError`) with the closest zone names, as `doc["Zone"][name]` does, rather than returning `0.0`.
 

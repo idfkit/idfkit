@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
@@ -1178,16 +1178,26 @@ def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | No
 
 
 def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
-    """Calculate the volume of a zone from its surfaces.
+    """Calculate the volume of a zone from its surfaces, as EnergyPlus does.
 
-    Uses the divergence theorem to compute volume from surface polygons
-    (``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed``
-    and ``RoofCeiling:Detailed``).  That is only valid for a closed,
-    consistently oriented shell; when the zone's surfaces do not close (a
-    missing roof, an omitted interzone wall) a ``UserWarning`` is raised and
-    floor area times zone height is returned instead, which is EnergyPlus's
-    own fallback for a zone that is not enclosed.  Returns 0.0 if the zone
-    has no surfaces.
+    Reads ``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed`` and
+    ``RoofCeiling:Detailed``. When every edge of every surface is shared with another
+    surface (an enclosed zone) the volume is the divergence-theorem volume of that
+    shell, with upside-down floors and roofs turned over as EnergyPlus turns them.
+    Otherwise a ``UserWarning`` is raised and the volume comes from the first of
+    EnergyPlus's fallbacks that applies:
+
+    1. one floor and one ceiling or roof over the same plan: floor area times the
+       height from the floor to the middle of the ceiling's height range;
+    2. a horizontal floor and vertical walls of a single height: floor area (simplified
+       floors included, by length times width) times that height;
+    3. two walls of equal area facing opposite ways: their area times the distance
+       between their centroids.
+
+    When none applies, EnergyPlus cannot calculate the volume either (it reports a
+    severe error and needs the ``Zone`` volume field); the warning says so and floor
+    area times zone height is returned as an estimate. Returns 0.0 if the zone has no
+    surfaces.
 
     Args:
         doc: The document holding the zone.
@@ -1199,38 +1209,166 @@ def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> fl
         TypeError: If *zone_name* is an object of another type than ``Zone``.
     """
     surfaces = _zone_surfaces(doc, zone_name, caller="calculate_zone_volume")
-    polygons = [c for s in surfaces if (c := get_surface_coords(s)) is not None and c.num_vertices >= 3]
-    if not polygons:
+    faces = [
+        (c, _surface_kind(s)) for s in surfaces if (c := get_surface_coords(s)) is not None and c.num_vertices >= 3
+    ]
+    if not faces:
         return 0.0
+    polygons = [_upright(c, kind) for c, kind in faces]
+    if _edges_closed(polygons) and _vector_area_vanishes(polygons):
+        return _enclosed_volume(polygons)
 
-    # A closed, consistently oriented shell has a zero vector area (the sum of area x normal).
+    name = resolve_zone_name(doc, zone_name)
+    for method, volume in _open_zone_volumes(doc, name, faces):
+        if volume is not None:
+            warnings.warn(
+                f"calculate_zone_volume: the surfaces of zone {name!r} are not a closed shell; returning "
+                f"{method} ({volume:.6g} m3), as EnergyPlus does",
+                UserWarning,
+                stacklevel=2,
+            )
+            return volume
+    estimate = _floor_area(surfaces) * _height(surfaces)
+    warnings.warn(
+        f"calculate_zone_volume: the surfaces of zone {name!r} are not a closed shell and EnergyPlus cannot "
+        f"calculate its volume either (it reports a severe error): enter the Zone's volume; returning floor "
+        f"area x height ({estimate:.6g} m3) as an estimate",
+        UserWarning,
+        stacklevel=2,
+    )
+    return estimate
+
+
+#: How close two vertices are, in metres, to count as one when checking that a zone is enclosed.
+_VERTEX_TOLERANCE = 1e-4
+
+
+def _upright(poly: Polygon3D, kind: str) -> Polygon3D:
+    """*poly* turned over when it is a floor facing up or a roof or ceiling facing down, as EnergyPlus fixes them."""
+    n = poly.normal
+    if (kind == "floor" and n.z > 0.5) or (kind in ("roof", "ceiling") and n.z < -0.5):
+        return Polygon3D(list(reversed(poly.vertices)))
+    return poly
+
+
+def _vector_area_vanishes(polygons: Sequence[Polygon3D]) -> bool:
+    """Whether the outward normals, weighted by area, sum to zero, as they do on a consistently oriented shell."""
     vector_area = Vector3D(0.0, 0.0, 0.0)
-    total_area = 0.0
-    for coords in polygons:
-        vector_area = vector_area + coords.normal * coords.area
-        total_area += coords.area
-    if vector_area.length() > 1e-5 * total_area:
-        fallback = _floor_area(surfaces) * _height(surfaces)
-        warnings.warn(
-            f"calculate_zone_volume: the surfaces of zone {resolve_zone_name(doc, zone_name)!r} are not a closed, "
-            f"consistently oriented shell; returning floor area x height ({fallback:.6g} m3) instead",
-            UserWarning,
-            stacklevel=2,
-        )
-        return fallback
+    for poly in polygons:
+        vector_area = vector_area + poly.normal * poly.area
+    return vector_area.length() <= 1e-5 * sum(p.area for p in polygons)
 
+
+def _edges_closed(polygons: Sequence[Polygon3D]) -> bool:
+    """Whether every edge of every polygon is an edge of exactly one other polygon.
+
+    Edges are first split at any vertex lying on them, so a wall split in two under a whole roof
+    edge still closes, as it does in EnergyPlus.
+    """
+
+    def key(v: Vector3D) -> tuple[int, int, int]:
+        return (round(v.x / _VERTEX_TOLERANCE), round(v.y / _VERTEX_TOLERANCE), round(v.z / _VERTEX_TOLERANCE))
+
+    points = {key(v): v for poly in polygons for v in poly.vertices}
+    counts: dict[frozenset[tuple[int, int, int]], int] = {}
+    for poly in polygons:
+        for a, b in zip(poly.vertices, poly.vertices[1:] + poly.vertices[:1], strict=True):
+            ab = b - a
+            length_sq = ab.dot(ab)
+            if length_sq <= _VERTEX_TOLERANCE**2:
+                continue
+            cuts = [0.0, 1.0]
+            for p in points.values():
+                t = (p - a).dot(ab) / length_sq
+                if 0.0 < t < 1.0 and (a + ab * t - p).length() <= _VERTEX_TOLERANCE:
+                    cuts.append(t)
+            cuts.sort()
+            for t0, t1 in pairwise(cuts):
+                segment = frozenset((key(a + ab * t0), key(a + ab * t1)))
+                if len(segment) == 2:
+                    counts[segment] = counts.get(segment, 0) + 1
+    return all(n == 2 for n in counts.values())
+
+
+def _enclosed_volume(polygons: Sequence[Polygon3D]) -> float:
+    """The divergence-theorem volume of a closed, consistently oriented shell."""
     volume = 0.0
     for coords in polygons:
-        # Contribution to volume using signed volume of tetrahedra
         centroid = coords.centroid
         for i in range(coords.num_vertices):
             v1 = coords.vertices[i]
             v2 = coords.vertices[(i + 1) % coords.num_vertices]
-
-            # Volume of tetrahedron with origin
             volume += v1.dot(v2.cross(centroid)) / 6.0
-
     return abs(volume)
+
+
+def _open_zone_volumes(
+    doc: AnyIDFDocument, zone: str, faces: Sequence[tuple[Polygon3D, str]]
+) -> Iterator[tuple[str, float | None]]:
+    """EnergyPlus's volume fallbacks for a zone that is not enclosed, in the order it tries them.
+
+    Each yields its description and its volume, or ``None`` when it does not apply.
+    """
+    floors = [c for c, kind in faces if kind == "floor"]
+    ceilings = [c for c, kind in faces if kind in ("roof", "ceiling")]
+    walls = [c for c, kind in faces if kind == "wall"]
+
+    def plan(poly: Polygon3D) -> set[tuple[int, int]]:
+        return {(round(v.x / _VERTEX_TOLERANCE), round(v.y / _VERTEX_TOLERANCE)) for v in poly.vertices}
+
+    same_plan = None
+    if len(floors) == 1 and len(ceilings) == 1 and plan(floors[0]) == plan(ceilings[0]):
+        floor_z = sum(v.z for v in floors[0].vertices) / floors[0].num_vertices
+        top = [v.z for v in ceilings[0].vertices]
+        same_plan = floors[0].area * ((max(top) + min(top)) / 2 - floor_z)
+    yield "floor area x height to a ceiling over the same plan", same_plan
+
+    simplified_floor_area = _simplified_floor_area(doc, zone)
+    heights = {round(max(v.z for v in w.vertices) - min(v.z for v in w.vertices), 4) for w in walls}
+    prism = None
+    if (
+        (floors or simplified_floor_area > 0)
+        and all(f.is_horizontal for f in floors)
+        and walls
+        and all(w.is_vertical for w in walls)
+        and len(heights) == 1
+    ):
+        prism = (sum(f.area for f in floors) + simplified_floor_area) * heights.pop()
+    yield "floor area x wall height", prism
+
+    opposite = None
+    for i, a in enumerate(walls):
+        b = next(
+            (
+                b
+                for b in walls[i + 1 :]
+                if a.normal.dot(b.normal) < -0.999 and math.isclose(a.area, b.area, rel_tol=1e-4, abs_tol=1e-6)
+            ),
+            None,
+        )
+        if b is not None:
+            opposite = a.area * (a.centroid - b.centroid).length()
+            break
+    yield "opposite wall area x the distance between them", opposite
+
+
+#: Simplified floor types, whose area is their ``length`` times their ``width``.
+_SIMPLE_FLOOR_TYPES = ("Floor:Adiabatic", "Floor:Interzone", "Floor:GroundContact")
+
+
+def _simplified_floor_area(doc: AnyIDFDocument, zone: str) -> float:
+    """The area of *zone*'s horizontal simplified floors."""
+    total = 0.0
+    for object_type in _SIMPLE_FLOOR_TYPES:
+        if object_type not in doc:
+            continue
+        for s in doc.get_collection(object_type):
+            if (getattr(s, "zone_name", None) or "").upper() != zone.upper():
+                continue
+            tilt = _float_field(s, "tilt_angle") if s.data.get("tilt_angle") not in (None, "") else 180.0
+            if math.isclose(math.sin(math.radians(tilt)), 0.0, abs_tol=0.02):
+                total += _float_field(s, "length") * _float_field(s, "width")
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -1922,9 +2060,10 @@ def polygon_intersection_2d(
 ) -> Polygon2D | None:
     """Compute the intersection of two simple 2-D polygons as one polygon.
 
-    Two convex polygons are clipped with Sutherland-Hodgman.  When either
-    polygon is concave the intersection is traced from the planar overlay of
-    both outlines (see
+    Either winding is accepted for both inputs, and the result is
+    counter-clockwise.  Two convex polygons are clipped with
+    Sutherland-Hodgman.  When either polygon is concave the intersection is
+    traced from the planar overlay of both outlines (see
     [polygon_intersection_parts_2d][idfkit.geometry.polygon_intersection_parts_2d]),
     so concave-concave pairs such as two L-shaped footprints are supported.
 
@@ -1946,7 +2085,8 @@ def polygon_intersection_2d(
         64.0
     """
     if is_convex_2d(poly_a) and is_convex_2d(poly_b):
-        result = _sutherland_hodgman(poly_a, poly_b)
+        # The clipper reads "inside" as left of each edge, so both rings go counter-clockwise first.
+        result = _sutherland_hodgman(_counter_clockwise(poly_a), _counter_clockwise(poly_b))
         if len(result) < 3:
             return None
         if abs(polygon_area_2d(result)) < 1e-6:
@@ -1963,6 +2103,11 @@ def polygon_intersection_2d(
         "which one simple polygon cannot represent. Use polygon_intersection_parts_2d() to get the pieces."
     )
     raise ValueError(msg)
+
+
+def _counter_clockwise(poly: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """*poly* as a counter-clockwise ring."""
+    return list(poly) if polygon_area_2d(poly) >= 0 else list(reversed(poly))
 
 
 def polygon_intersection_parts_2d(

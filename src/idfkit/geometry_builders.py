@@ -24,7 +24,6 @@ from .geometry import (
     get_surface_coords,
     polygon_area_2d,
     polygon_difference_parts_2d,
-    polygon_intersection_2d,
     polygon_intersection_parts_2d,
     set_surface_coords,
 )
@@ -456,7 +455,7 @@ def _extract_horizontal_footprint(
         return None
     z = z_values[0]
     fp = [(v.x, v.y) for v in coords.vertices]
-    # Normalise to CCW winding so polygon_intersection_2d works correctly.
+    # Normalise to CCW winding, the winding every 2-D helper here returns.
     if polygon_area_2d(fp) < 0:
         fp.reverse()
     return z, fp
@@ -588,8 +587,8 @@ def split_horizontal_surface_by_regions(
     Args:
         doc: The document containing the surface.
         surface: Horizontal surface to split (floor, ceiling, or roof).
-        regions: 2-D polygons to split at.  Each must overlap the surface
-            and be convex or have a convex overlap with it.
+        regions: 2-D polygons to split at, convex or not.  Each must
+            overlap the surface in one piece.
 
     Returns:
         ``(region_surfaces, remaining_surfaces)``.  *region_surfaces*
@@ -599,8 +598,11 @@ def split_horizontal_surface_by_regions(
         original surface is then left unchanged.
 
     Raises:
-        ValueError: If the surface has no coordinates or a region does not
-            overlap it.
+        ValueError: If the surface has no coordinates, or a region does not
+            overlap it or overlaps it in several separate pieces (a bar laid
+            across the notch of a U-shaped roof).  Pass each piece of
+            [polygon_intersection_parts_2d][idfkit.geometry.polygon_intersection_parts_2d]
+            as its own region instead.  Nothing is added to *doc*.
     """
     result = _extract_horizontal_footprint(surface)
     if result is None:
@@ -611,11 +613,17 @@ def split_horizontal_surface_by_regions(
 
     inters: list[list[tuple[float, float]]] = []
     for region in regions:
-        inter = polygon_intersection_2d(footprint, list(region))
-        if inter is None:
+        parts = polygon_intersection_parts_2d(footprint, list(region))
+        if not parts:
             msg = f"Region does not overlap surface '{surface.name}'"
             raise ValueError(msg)
-        inters.append(inter)
+        if len(parts) > 1:
+            msg = (
+                f"Region overlaps surface '{surface.name}' in {len(parts)} separate pieces, which one surface "
+                "cannot describe; pass each piece of polygon_intersection_parts_2d(footprint, region) as its own region"
+            )
+            raise ValueError(msg)
+        inters.append(parts[0])
 
     # Determine surface type for winding
     st = (getattr(surface, "surface_type", "") or "").upper()
@@ -669,6 +677,11 @@ def split_horizontal_surface(
         ``(new_region_surface, remaining_surface)``.
         *remaining_surface* is ``None`` if the region covers the entire
         surface (i.e. no remaining area).
+
+    Raises:
+        ValueError: If the surface has no coordinates, or the region does not
+            overlap it or overlaps it in several separate pieces.  Nothing is
+            added to *doc*.
     """
     region_surfaces, remaining = split_horizontal_surface_by_regions(doc, surface, [region])
     return region_surfaces[0], (remaining[0] if remaining else None)
