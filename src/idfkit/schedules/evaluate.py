@@ -17,6 +17,12 @@ from idfkit.schedules.day import (
     evaluate_day_interval,
     evaluate_day_list,
 )
+from idfkit.schedules.errors import (
+    MalformedScheduleError,
+    ScheduleEvaluationError,
+    ScheduleReferenceError,
+    UnsupportedScheduleType,
+)
 from idfkit.schedules.file import ScheduleFileCache, evaluate_schedule_file
 from idfkit.schedules.holidays import get_holidays, get_special_days_by_type
 from idfkit.schedules.types import (
@@ -43,30 +49,6 @@ __all__ = [
     "evaluate",
     "values",
 ]
-
-
-class ScheduleEvaluationError(Exception):
-    """Base exception for schedule evaluation errors."""
-
-    pass
-
-
-class UnsupportedScheduleType(ScheduleEvaluationError):
-    """Raised when a schedule type is not supported."""
-
-    pass
-
-
-class ScheduleReferenceError(ScheduleEvaluationError):
-    """Raised when a referenced schedule cannot be found."""
-
-    pass
-
-
-class MalformedScheduleError(ScheduleEvaluationError):
-    """Raised when a schedule has invalid syntax."""
-
-    pass
 
 
 def _get_special_days(document: AnyIDFDocument | None, year: int) -> tuple[set[date], set[date], set[date]]:
