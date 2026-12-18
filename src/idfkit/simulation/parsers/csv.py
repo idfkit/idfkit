@@ -35,9 +35,15 @@ class CSVColumn:
         key_value: Parsed key value (e.g. ``"Environment"``).
         units: Parsed units string.
         values: The numeric values for this column, across every environment
-            in the file (design days, then run periods), in run order.
+            in the file (design days, then run periods), in run order. Only
+            rows where the column reports a value are included: ReadVarsESO
+            leaves a coarser column (Daily, Monthly) blank on the finer rows,
+            and those blanks are skipped rather than read as ``0.0``.
         frequency: Parsed reporting frequency (e.g. ``"Hourly"``); empty when
             the header carries none.
+        timestamps: The Date/Time of each value, aligned with ``values``. For
+            the file's finest column it equals
+            [CSVResult.timestamps][idfkit.simulation.parsers.csv.CSVResult.timestamps].
     """
 
     header: str
@@ -46,6 +52,7 @@ class CSVColumn:
     units: str
     values: tuple[float, ...]
     frequency: str = ""
+    timestamps: tuple[str, ...] = ()
 
     def __repr__(self) -> str:
         # A summary, not the data: one hourly annual column would otherwise print every value.
@@ -67,7 +74,11 @@ class CSVResult:
     (``result.eso``), which takes ``environment_index=``.
 
     Attributes:
-        timestamps: The timestamp strings from the Date/Time column.
+        timestamps: The timestamp strings from the Date/Time column, one per
+            data row. A column that reports less often than the file's finest
+            frequency has fewer values; its own
+            [CSVColumn.timestamps][idfkit.simulation.parsers.csv.CSVColumn.timestamps]
+            say when each was reported.
         columns: Parsed data columns with extracted metadata.
     """
 
@@ -111,25 +122,26 @@ class CSVResult:
 
         timestamps: list[str] = []
         col_values: list[list[float]] = [[] for _ in data_headers]
+        col_times: list[list[str]] = [[] for _ in data_headers]
 
         for row in reader:
             if not row or not row[0].strip():
                 continue
-            timestamps.append(row[0].strip())
+            stamp = row[0].strip()
+            timestamps.append(stamp)
             data_cells = row[1:]
-            for i in range(len(col_values)):
-                if i < len(data_cells):
-                    try:
-                        col_values[i].append(float(data_cells[i].strip()))
-                    except ValueError:
-                        col_values[i].append(0.0)
-                else:
-                    # Short row: pad missing columns with 0.0 to keep
-                    # all column value lists aligned with timestamps.
-                    col_values[i].append(0.0)
+            for i in range(min(len(col_values), len(data_cells))):
+                # A blank (or short) cell means the column reported nothing at
+                # this row, e.g. a Daily column on an hourly row: skip it.
+                try:
+                    value = float(data_cells[i].strip())
+                except ValueError:
+                    continue
+                col_values[i].append(value)
+                col_times[i].append(stamp)
 
         columns: list[CSVColumn] = []
-        for header, values in zip(data_headers, col_values, strict=False):
+        for header, values, times in zip(data_headers, col_values, col_times, strict=True):
             m = _HEADER_RE.match(header)
             if m:
                 columns.append(
@@ -140,6 +152,7 @@ class CSVResult:
                         units=m.group(3).strip(),
                         values=tuple(values),
                         frequency=m.group(4),
+                        timestamps=tuple(times),
                     )
                 )
             else:
@@ -150,6 +163,7 @@ class CSVResult:
                         key_value="",
                         units="",
                         values=tuple(values),
+                        timestamps=tuple(times),
                     )
                 )
 

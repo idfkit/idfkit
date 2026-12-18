@@ -34,6 +34,35 @@ class TestErrorReportFromFile:
         assert not report.simulation_complete
 
 
+class TestWarmupConvergence:
+    """EnergyPlus reports warmup only when it fails to converge, as a CheckWarmupConvergence warning."""
+
+    _COMPLETE = (
+        "Program Version,EnergyPlus, Version 24.1.0-9d7789a3ac, YMD=2024.03.14 10:05,\n"
+        "   ************* Beginning Zone Sizing Calculations\n"
+        "   ************* Beginning Simulation\n"
+        "   ************* Simulation Error Summary *************\n"
+        "   ************* EnergyPlus Completed Successfully-- 0 Warning; 0 Severe Errors; "
+        "Elapsed Time=00hr 00min  2.10sec\n"
+    )
+    _NOT_CONVERGED = (
+        '   ** Warning ** CheckWarmupConvergence: Loads Initialization, Zone="ZONE ONE" did not converge '
+        "after 25 warmup days.\n"
+        "   **   ~~~   ** See Warmup Convergence Information in .eio file for details.\n"
+    )
+
+    def test_completed_run_without_warning_converged(self) -> None:
+        assert ErrorReport.from_string(self._COMPLETE).warmup_converged
+
+    def test_non_convergence_warning_is_not_converged(self) -> None:
+        text = self._NOT_CONVERGED + self._COMPLETE
+        assert not ErrorReport.from_string(text).warmup_converged
+
+    def test_run_that_did_not_complete_is_not_converged(self) -> None:
+        text = "   **  Fatal  ** GetSurfaceData: Errors discovered, program terminates.\n"
+        assert not ErrorReport.from_string(text).warmup_converged
+
+
 class TestErrorReportFromString:
     """Tests for ErrorReport.from_string()."""
 

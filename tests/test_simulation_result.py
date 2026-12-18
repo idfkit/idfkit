@@ -343,6 +343,15 @@ class TestBasicEdgeCases:
     def test_errors_returns_empty_when_no_err_file(self, tmp_path: Path) -> None:
         assert _make_result(tmp_path).errors.raw_text == ""
 
+    def test_errors_flags_missing_err_file(self, tmp_path: Path) -> None:
+        """A run with no .err file says so, rather than reading as a clean report."""
+        report = _make_result(tmp_path).errors
+        assert report.err_file_missing
+        assert "No .err file" in report.summary()
+
+    def test_errors_from_file_not_flagged_missing(self, result_dir: Path) -> None:
+        assert not _make_result(result_dir).errors.err_file_missing
+
     def test_errors_from_local_file(self, result_dir: Path) -> None:
         assert _make_result(result_dir).errors.raw_text != ""
 
@@ -479,6 +488,7 @@ class TestAsyncAccessors:
     async def test_async_errors_no_file(self, tmp_path: Path) -> None:
         report = await _make_result(tmp_path).async_errors()
         assert report.raw_text == ""
+        assert report.err_file_missing
 
     async def test_async_errors_cached(self, tmp_path: Path) -> None:
         result = _make_result(tmp_path)

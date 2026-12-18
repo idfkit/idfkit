@@ -549,6 +549,20 @@ class TestAsyncSimulateBatch:
         assert second.run_dir == (tmp_path / "b").resolve()
         assert {p.name for p in second.run_dir.iterdir()} == {p.name for p in first.run_dir.iterdir()}
 
+    @pytest.mark.asyncio
+    @patch("idfkit.simulation.async_runner.asyncio.create_subprocess_exec")
+    async def test_other_output_prefix_is_a_miss(
+        self, mock_exec: AsyncMock, mock_config: EnergyPlusConfig, weather_file: Path, tmp_path: Path
+    ) -> None:
+        mock_exec.return_value = _make_mock_process()
+        cache = SimulationCache(cache_dir=tmp_path / "cache")
+        model = runnable_model()
+        await async_simulate(model, weather_file, energyplus=mock_config, output_prefix="alpha", cache=cache)
+        second = await async_simulate(model, weather_file, energyplus=mock_config, output_prefix="beta", cache=cache)
+        assert not second.cached
+        assert second.output_prefix == "beta"
+        assert mock_exec.call_count == 2
+
 
 class TestAsyncSimulateCacheCoversExternalFiles:
     """async_simulate hashes the files the model names into the cache key (#216)."""

@@ -366,6 +366,20 @@ class TestRangeChecking:
         obj = IDFObject(obj_type="Zone", name="Z", data={})
         assert obj.getrange("nonexistent") == {}
 
+    def test_getrange_unknown_field_raises(self, simple_doc: IDFDocument) -> None:
+        """As eppy fails on a field name the object does not have, rather than returning {}."""
+        from idfkit.exceptions import InvalidFieldError
+
+        mat = simple_doc.getobject("Material", "TestMaterial")
+        assert mat is not None
+        with pytest.raises(InvalidFieldError, match="thickness"):
+            mat.getrange("thicknes")
+
+    def test_getrange_eppy_spelling_still_resolves(self, simple_doc: IDFDocument) -> None:
+        mat = simple_doc.getobject("Material", "TestMaterial")
+        assert mat is not None
+        assert mat.getrange("Thickness") == mat.getrange("thickness")
+
     def test_checkrange_valid(self, simple_doc: IDFDocument) -> None:
         mat = simple_doc.getobject("Material", "TestMaterial")
         assert mat is not None
@@ -682,14 +696,12 @@ class TestHTMLParser:
 # ---------------------------------------------------------------------------
 
 
-class TestGetReferencedObjectFallback:
-    """Test the fallback path in get_referenced_object (no schema match)."""
+class TestGetReferencedObjectFollowsObjectList:
+    """get_referenced_object follows only the field's object-list, as eppy does."""
 
-    def test_fallback_scan_finds_object(self) -> None:
-        """When schema lookup fails, collection scan should still find the target."""
+    def test_finds_object_through_object_list(self) -> None:
         doc = new_document(version=(24, 1, 0))
         doc.add("Zone", "TargetZone")
-        # Create a standalone object with a reference-like field
         obj = IDFObject(
             obj_type="People",
             name="P1",
@@ -699,6 +711,32 @@ class TestGetReferencedObjectFallback:
         found = obj.get_referenced_object("zone_or_zonelist_or_space_or_spacelist_name")
         assert found is not None
         assert found.name == "TargetZone"
+
+    @staticmethod
+    def _wall_doc() -> IDFObject:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Material", "Ins", roughness="Rough", thickness=0.1, conductivity=0.04, density=30, specific_heat=1400)
+        doc.add("Schedule:Constant", "Office", hourly_value=1, validate=False)
+        return doc.add(
+            "BuildingSurface:Detailed",
+            "W",
+            surface_type="Wall",
+            construction_name="Ins",
+            zone_name="Office",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+
+    def test_same_name_of_wrong_type_is_not_returned(self) -> None:
+        """A zone_name naming only a schedule does not resolve to that schedule."""
+        assert self._wall_doc().get_referenced_object("zone_name") is None
+
+    def test_construction_name_naming_a_material_is_none(self) -> None:
+        assert self._wall_doc().get_referenced_object("construction_name") is None
+
+    def test_field_without_object_list_is_none(self) -> None:
+        """Name has no object-list, so it references nothing (not the object itself)."""
+        assert self._wall_doc().get_referenced_object("Name") is None
 
 
 class TestGetReferingObjsIddGroups:
@@ -1240,6 +1278,31 @@ class TestRun:
         with patch("idfkit.simulation.simulate") as mock_simulate:
             doc.run(epw, annual=True)
         mock_simulate.assert_called_once_with(doc, epw, annual=True)
+
+    def test_failed_run_raises(self, tmp_path: Path) -> None:
+        """As eppy's run() raises when EnergyPlus fails, so does doc.run()."""
+        from unittest.mock import patch
+
+        from idfkit.exceptions import SimulationError
+        from idfkit.simulation import SimulationResult
+
+        failed = SimulationResult(
+            run_dir=tmp_path, success=False, exit_code=1, stdout="", stderr="boom", runtime_seconds=0.0
+        )
+        doc = new_document()
+        with patch("idfkit.simulation.simulate", return_value=failed), pytest.raises(SimulationError) as excinfo:
+            doc.run(design_day=True)
+        assert excinfo.value.result is failed
+
+    def test_successful_run_returns_result(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        from idfkit.simulation import SimulationResult
+
+        ok = SimulationResult(run_dir=tmp_path, success=True, exit_code=0, stdout="", stderr="", runtime_seconds=0.0)
+        doc = new_document()
+        with patch("idfkit.simulation.simulate", return_value=ok):
+            assert doc.run(design_day=True) is ok
 
 
 # ---------------------------------------------------------------------------

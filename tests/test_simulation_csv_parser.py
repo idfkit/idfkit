@@ -177,19 +177,46 @@ class TestEdgeCases:
         # The empty row is skipped; only two data rows
         assert len(result.timestamps) == 2
 
-    def test_non_numeric_value_becomes_zero(self) -> None:
-        """Non-numeric cell values (L94-95) should be stored as 0.0."""
-        text = "Date/Time,Env:Var [C](Hourly)\n 01/01  01:00:00,N/A\n"
+    def test_non_numeric_value_is_missing(self) -> None:
+        """A cell that holds no number is a missing value, not 0.0."""
+        text = "Date/Time,Env:Var [C](Hourly)\n 01/01  01:00:00,N/A\n 01/01  02:00:00,2.0\n"
         result = CSVResult.from_string(text)
-        assert result.columns[0].values == (0.0,)
+        assert result.columns[0].values == (2.0,)
+        assert result.columns[0].timestamps == ("01/01  02:00:00",)
 
-    def test_short_row_pads_with_zero(self) -> None:
-        """Rows shorter than the header (L96-99) should be padded with 0.0."""
+    def test_short_row_leaves_value_missing(self) -> None:
+        """A row shorter than the header reports nothing for the missing columns."""
         text = "Date/Time,ColA [C](Hourly),ColB [C](Hourly)\n 01/01  01:00:00,1.5\n"
         result = CSVResult.from_string(text)
         assert result.columns[0].values == (1.5,)
-        # ColB has no value in the short row — should be padded with 0.0
-        assert result.columns[1].values == (0.0,)
+        assert result.columns[1].values == ()
+        assert result.columns[1].timestamps == ()
+
+
+class TestMixedFrequencies:
+    """ReadVarsESO leaves a coarser column blank on the rows where it reports nothing."""
+
+    @staticmethod
+    def _hourly_and_daily() -> CSVResult:
+        rows = [
+            "Date/Time,Environment:Site Outdoor Air Drybulb Temperature [C](Hourly),"
+            "Environment:Site Outdoor Air Drybulb Temperature [C](Daily)"
+        ]
+        for h in range(1, 25):
+            rows.append(f" 01/01  {h:02d}:00:00,{h:.1f}," + ("-3.75" if h == 24 else ""))
+        rows.append(" 01/02  01:00:00,-4.0,")
+        return CSVResult.from_string("\n".join(rows) + "\n")
+
+    def test_daily_column_holds_only_reported_values(self) -> None:
+        col = self._hourly_and_daily().get_column("Site Outdoor Air Drybulb Temperature", frequency="Daily")
+        assert col.values == (-3.75,)
+        assert col.timestamps == ("01/01  24:00:00",)
+
+    def test_hourly_column_keeps_every_row(self) -> None:
+        result = self._hourly_and_daily()
+        col = result.get_column("Site Outdoor Air Drybulb Temperature", frequency="Hourly")
+        assert len(col.values) == 25
+        assert col.timestamps == result.timestamps
 
 
 class TestEnvironmentsJoined:
