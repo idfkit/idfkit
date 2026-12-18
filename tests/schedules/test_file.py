@@ -560,12 +560,11 @@ class TestMalformedScheduleFile:
         with pytest.raises(MalformedScheduleError, match=r"row 101.*'NA'"):
             _read_schedule_file(_file_obj(), _fs("\n".join(rows)), Path("test.csv"))
 
-    def test_blank_interior_row_raises(self) -> None:
-        """A blank row inside the data is a missing value, not a row to skip."""
-        rows = ["1.0"] * 8760
-        rows[5] = ""
-        with pytest.raises(MalformedScheduleError, match="row 6"):
-            _read_schedule_file(_file_obj(), _fs("\n".join(rows)), Path("test.csv"))
+    def test_blank_interior_row_is_skipped_with_a_warning(self) -> None:
+        """EnergyPlus's CSV reader skips a blank row, moving every later value up; idfkit does too, loudly."""
+        with pytest.warns(UserWarning, match="row 2 .*blank"):
+            result = _read_schedule_file(_file_obj(), _fs("0.5\n\n1.0"), Path("test.csv"))
+        assert result == [0.5, 1.0]
 
     def test_trailing_blank_lines_are_fine(self) -> None:
         """Blank lines after the last row are not data."""

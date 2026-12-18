@@ -187,7 +187,8 @@ def _read_schedule_file(
     """Read schedule values from a CSV file.
 
     The first ``Rows to Skip at Top`` lines are skipped; every line after them is a row of data,
-    as EnergyPlus reads it. Blank lines after the last row are ignored.
+    as EnergyPlus reads it. A row whose cell is blank is skipped, as EnergyPlus's CSV reader skips it,
+    which moves every later value up a row: a warning says so unless the blank rows end the file.
 
     Args:
         obj: The Schedule:File object.
@@ -198,8 +199,8 @@ def _read_schedule_file(
         List of schedule values, one per data row.
 
     Raises:
-        MalformedScheduleError: If a data row's cell in the column is blank or not a number. EnergyPlus
-            stops on such a file; dropping the row would shift every later value by one row.
+        MalformedScheduleError: If a data row's cell in the column is not a number. EnergyPlus stops on
+            such a file; dropping the row would shift every later value by one row.
     """
     # Get configuration from the object
     column = obj.get("Column Number")
@@ -211,21 +212,24 @@ def _read_schedule_file(
     separator_name = obj.get("Column Separator")
     separator = "," if separator_name is None else _SEPARATORS.get(str(separator_name), ",")
 
-    # Read and parse the file. Only trailing blank lines are dropped: a blank line inside the data
-    # is a row without a value.
+    # Read and parse the file. Blank lines at the end are not rows.
     text = fs.read_text(file_path)
     lines = text.rstrip().splitlines()
 
     values: list[float] = []
+    blank_rows: list[int] = []
     for row, line in enumerate(lines[rows_to_skip:], start=rows_to_skip + 1):
         cols = line.split(separator)
-        if column > len(cols):
+        if column > len(cols) and line.strip():
             warnings.warn(
                 f"Schedule:File row has {len(cols)} columns, but column {column} was requested",
                 stacklevel=2,
             )
             continue
-        cell = cols[column - 1].strip()
+        cell = cols[column - 1].strip() if column <= len(cols) else ""
+        if not cell:
+            blank_rows.append(row)
+            continue
         try:
             values.append(float(cell))
         except ValueError:
@@ -235,6 +239,14 @@ def _read_schedule_file(
             )
             raise MalformedScheduleError(msg) from None
 
+    if blank_rows:
+        shown = ", ".join(str(r) for r in blank_rows[:5]) + (" ..." if len(blank_rows) > 5 else "")
+        warnings.warn(
+            f"Schedule:File {obj.name!r}: row {shown} of {file_path} is blank in column {column}; EnergyPlus skips "
+            "such rows, so every later value moves up a row",
+            UserWarning,
+            stacklevel=2,
+        )
     return values
 
 
