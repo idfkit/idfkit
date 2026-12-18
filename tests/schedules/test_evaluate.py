@@ -32,6 +32,15 @@ def _list_items(get: Callable[[str], object]) -> list[dict[str, object]]:
     return [{"value": v} for n in range(1, 1441) if (v := get(f"Value {n}")) is not None]
 
 
+def _full_day(items: list[dict[str, object]], minutes_per_item: int) -> list[dict[str, object]]:
+    """Pad Day:List *items* with their last value to one per ``minutes_per_item`` of the day.
+
+    EnergyPlus refuses a Day:List that does not fill the day, so a test that only cares about the
+    first items fills the rest this way.
+    """
+    return items + [items[-1]] * (1440 // minutes_per_item - len(items))
+
+
 class TestExceptions:
     """Tests for schedule evaluation exceptions."""
 
@@ -329,7 +338,7 @@ class TestEvalSimpleDay:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": _full_day(_list_items(get_field), 60)}
         del obj._document
 
         result = evaluate(obj, datetime(2024, 1, 1, 0, 0))
@@ -552,7 +561,7 @@ class TestEvaluateWithInterpolation:
             return fields.get(field)
 
         obj.get.side_effect = get_field
-        obj.data = {"extensions": _list_items(get_field)}
+        obj.data = {"extensions": _full_day(_list_items(get_field), 60)}
         del obj._document
 
         result = values(
