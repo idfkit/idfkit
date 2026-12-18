@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ValueError` for an unknown percentile, before changing the model; they used to remove the model's
   design days and add only those found (PR-TBD).
 
+### Fixed
+
+- Thermal calculations ignored low-e coatings, gas mixtures, custom gases, green-roof soil and C-/F-factor
+  constructions and gave SHGC 1.0 for spectral glazing; they computed these (so glazing U-values shifted),
+  returned `None` for spectral glazing and warned when they skipped a layer (PR-TBD).
+- `gas_gap_resistance()` accepted a `GasProperties` or the new `GasMixture`, and `typical_gap_r_value()`
+  computed gaps outside its 6–15 mm table instead of clamping them (PR-TBD).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
