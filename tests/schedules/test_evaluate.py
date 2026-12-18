@@ -1220,3 +1220,43 @@ class TestDaylightSaving:
         july = values(sched, year=2024, start_date=(7, 1), end_date=(7, 1), fs=fs, base_path="/b")
         assert july[7] == expected
         assert evaluate(sched, datetime(2024, 7, 1, 7), fs=fs, base_path="/b") == expected
+
+
+class TestDesignDaySpecialDays:
+    """RunPeriodControl:SpecialDays of a design-day type are not applied, and say so."""
+
+    @staticmethod
+    def _doc() -> IDFDocument[Literal[True]]:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("RunPeriodControl:SpecialDays", "SDD", start_date="7/15", duration=1, special_day_type="SummerDesignDay")
+        _compact(
+            doc,
+            "C",
+            ["Through: 12/31", "For: SummerDesignDay", "Until: 24:00", "9", "For: AllOtherDays", "Until: 24:00", "1"],
+        )
+        return doc
+
+    def test_values_warn_on_a_design_day_special_day(self) -> None:
+        doc = self._doc()
+        sched = doc.get_collection("Schedule:Compact").get("C")
+        assert sched is not None
+        with pytest.warns(UserWarning, match=r"'SDD'.*SummerDesignDay.*7/15|SummerDesignDay.*'SDD'"):
+            result = values(sched, year=2024, start_date=(7, 15), end_date=(7, 15))
+        assert result == [1.0] * 24
+
+    def test_evaluate_warns_on_a_design_day_special_day(self) -> None:
+        doc = self._doc()
+        sched = doc.get_collection("Schedule:Compact").get("C")
+        assert sched is not None
+        with pytest.warns(UserWarning, match="SummerDesignDay"):
+            evaluate(sched, datetime(2024, 7, 15, 12))
+
+    def test_no_warning_outside_the_special_day(self) -> None:
+        import warnings
+
+        doc = self._doc()
+        sched = doc.get_collection("Schedule:Compact").get("C")
+        assert sched is not None
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            values(sched, year=2024, start_date=(7, 16), end_date=(7, 16))

@@ -6,6 +6,7 @@ type-specific evaluators.
 
 from __future__ import annotations
 
+import warnings
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +25,12 @@ from idfkit.schedules.errors import (
     UnsupportedScheduleType,
 )
 from idfkit.schedules.file import ScheduleFileCache, evaluate_schedule_file
-from idfkit.schedules.holidays import get_daylight_saving_days, get_holidays, get_special_days_by_type
+from idfkit.schedules.holidays import (
+    extract_special_days,
+    get_daylight_saving_days,
+    get_holidays,
+    get_special_days_by_type,
+)
 from idfkit.schedules.types import (
     DayType,
     DayTypeInput,
@@ -90,6 +96,34 @@ def _dst_days(
         if isinstance(adjust, str) and adjust.strip().lower() == "no":
             return set()
     return get_daylight_saving_days(document, year)
+
+
+_DESIGN_SPECIAL_DAY_TYPES = ("summerdesignday", "winterdesignday")
+
+
+def _warn_design_special_days(
+    schedule: IDFObject, document: AnyIDFDocument | None, first: date, last: date, day_type: DayType
+) -> None:
+    """Warn that a design-day RunPeriodControl:SpecialDays in *first*..*last* is read as its weekday.
+
+    EnergyPlus gives such a date its SummerDesignDay or WinterDesignDay day schedule; idfkit does not
+    apply these special days yet.
+    """
+    if document is None or day_type is not DayType.NORMAL or schedule.obj_type in _NO_DST_TYPES:
+        return
+    for year in range(first.year, last.year + 1):
+        for special in extract_special_days(document, year):
+            if special.day_type.strip().lower() not in _DESIGN_SPECIAL_DAY_TYPES:
+                continue
+            end = special.start_date + timedelta(days=max(special.duration, 1) - 1)
+            if special.start_date <= last and end >= first:
+                warnings.warn(
+                    f"RunPeriodControl:SpecialDays {special.name!r} ({special.day_type}, from "
+                    f"{special.start_date.month}/{special.start_date.day}) is not applied: idfkit evaluates its "
+                    f"dates as their weekday, while EnergyPlus gives them the {special.day_type} day schedule",
+                    UserWarning,
+                    stacklevel=3,
+                )
 
 
 def _eval_simple_day(schedule: IDFObject, dt: datetime, schedule_type: str) -> float:
@@ -164,6 +198,7 @@ def evaluate(
     schedule_type = schedule.obj_type
     if dt.date() in _dst_days(schedule, document, dt.year, day_type_enum, daylight_saving):
         dt += timedelta(hours=1)
+    _warn_design_special_days(schedule, document, dt.date(), dt.date(), day_type_enum)
 
     try:
         # Simple day schedules
@@ -292,6 +327,7 @@ def values(
     # A shifted day's last hour reads the next day's first hour, so the series runs a day further.
     series_end = last + timedelta(days=1) if shift else last
 
+    _warn_design_special_days(schedule, document, first, series_end, day_type_enum)
     holidays: set[date] = set()
     custom_day_1: set[date] = set()
     custom_day_2: set[date] = set()
