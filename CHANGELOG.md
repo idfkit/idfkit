@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `load_idf` raised `IDFParseError` on text between objects that is not one (`Zone Z0;`,
+  a stray line) instead of dropping it, and read `Type;` as a fieldless object; with
+  `strict_parsing=False` it warned and `load_idf_with_diagnostics` reported it (PR-TBD).
+- **Breaking:** `load_epjson` raised `IDFParseError` on a type or object whose value is not a JSON object
+  instead of skipping it; with `strict_parsing=False` it warns (PR-TBD).
+- **Breaking:** `validate_document(object_types=...)` matched names case-insensitively and raised
+  `UnknownObjectTypeError` for an unknown one instead of checking nothing (PR-TBD).
+- **Breaking:** `add()` refused a bad type, choice or range inside an extensible group, as it refuses
+  one in a field; pass `validate=False` to store it (PR-TBD).
+
+### Fixed
+
+- `migrate()` and `async_migrate()` raised `MigrationError` when a step's output was not at its target
+  version (e.g. returned unchanged), instead of reporting success (PR-TBD).
+- `write_epjson` raised `DuplicateObjectError` for two objects of one type sharing a blank name instead
+  of keeping only the last (PR-TBD).
+- `validate_document` reported a bad type, choice or range inside extensible groups (`E003`–`E008`,
+  `vertices[2].vertex_z_coordinate`) and warned (`W007`) about a missing `Building` or
+  `GlobalGeometryRules` (PR-TBD).
+- A file whose version is newer than every bundled schema warned that the newest schema was used
+  (PR-TBD).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

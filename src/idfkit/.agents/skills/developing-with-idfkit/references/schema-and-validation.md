@@ -27,7 +27,7 @@ if not result.is_valid:
 | `get_schema(version)` | Load and cache the `EpJSONSchema` for an EnergyPlus version. |
 | `get_schema_manager()` | Process-wide schema cache. |
 | `EpJSONSchema` | The schema container; see methods below. |
-| `validate_document(doc, *, check_references=True, check_required=True, check_types=True, check_ranges=True, check_singletons=True, object_types=None, check_geometry=True)` | Validate a whole document. Returns `ValidationResult`. |
+| `validate_document(doc, *, check_references=True, check_required=True, check_types=True, check_ranges=True, check_singletons=True, object_types=None, check_geometry=True)` | Validate a whole document. Returns `ValidationResult`. `object_types` names are matched case-insensitively; a name the schema does not have raises `UnknownObjectTypeError` with the closest type, rather than checking nothing. |
 | `validate_object(obj, schema=None)` | Validate one object. Returns a `list[ValidationError]`. |
 | `ValidationResult` | `.errors`, `.warnings`, `.info`, `.is_valid`, `.total_issues`. |
 | `ValidationError` | `severity`, `obj_type`, `obj_name`, `field`, `message`, `code`, and `obj`: the `IDFObject` itself (`None` for a document-level issue). |
@@ -122,6 +122,7 @@ Common codes (see `ValidationError.code`):
 - `E002` — value matches none of a field's permitted types
 - `E003` — type mismatch on a single-typed field; also a NaN or infinity in any numeric field or extensible group slot (`field` names the slot as `vertices[2].vertex_z_coordinate`), which only a write straight into `obj.data` can store
 - `E004` — value not among a field's permitted values
+- `E003` to `E008` also cover each value inside an extensible group (a vertex coordinate, an equipment list's object type or sequence), with `field` naming the slot as `equipment[0].zone_equipment_object_type`; `add()` refuses such a group as it refuses a bad field
 - `E005` — below the minimum; `E006` — not above an exclusive minimum
 - `E007` — above the maximum; `E008` — not below an exclusive maximum
 - `E009` — reference to a name no object declares. The message quotes the value as typed, the reference list it was looked up in and the closest declared names: `Reference to non-existent object 'Opaqe' (looked up in ConstructionNames). Did you mean 'Opaque'?` A name that exists but is the wrong type for the field is `E009` too: `Reference to 'Office', which is a Zone, not in ScheduleNames`. A related type EnergyPlus also accepts there (a window where the list is `SurfaceNames`) passes. A part or a grouping of the accepted type does not: a `Schedule:Day:*` or `Schedule:Week:*` where the list is `ScheduleNames`, or a `ZoneList` where it is `ZoneNames`. EnergyPlus's built-in fluids count as declared only where EnergyPlus looks them up: all four (`Water`, `Steam`, `EthyleneGlycol`, `PropyleneGlycol`) in a `FluidProperties:Concentration`, `:Saturated` or `:Superheated` `fluid_name`, `Water` in a loop's or secondary system's user-defined fluid (a glycol there must be a `FluidProperties:GlycolConcentration`), and `Steam` in a refrigerant field. A reference in a field the object's mode makes unused is not checked: an `AirflowNetwork:MultiZone:Zone` or `:Surface` setpoint schedule unless its ventilation mode is `Temperature`, `Enthalpy`, `AdjacentTemperature` or `AdjacentEnthalpy`, or a surface's `external_node_name` unless `AirflowNetwork:SimulationControl` sets `Wind Pressure Coefficient Type = Input`.
@@ -134,6 +135,7 @@ Common codes (see `ValidationError.code`):
 
 - `W005` — a floor whose vertex order makes it face up, or a roof or ceiling that faces down (reported with `check_geometry`), read under `GlobalGeometryRules`' entry direction. Its vertices are reversed, as a clockwise footprint extruded by hand gives; EnergyPlus runs it with only an "upside down" warning and a wrong zone volume.
 - `W006` — a schedule naming a `ScheduleTypeLimits` that does not exist. EnergyPlus only warns and runs the schedule without checking its values against limits, so it is not an `E009` error.
+- `W007` — the model has no `Building` or no `GlobalGeometryRules`, the types the schema requires in every model (reported with `check_required`, and with `object_types` only when it names the type). EnergyPlus refuses to run such a model; it is a warning so that a model under construction, or a fragment, still validates. `new_document()` adds both.
 
 These codes are stable; agents and CI checks can filter on them.
 
