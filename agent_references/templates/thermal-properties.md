@@ -81,7 +81,7 @@ Use this when you're emitting a construction report and don't want N round-trips
 
 `typical_gap_r_value` interpolates `TYPICAL_GAP_R_VALUES`, which is `gas_gap_resistance` for clear glass at 6, 9, 12 and 15 mm, and computes `gas_gap_resistance` outside that range, so it has no step at the edges.
 
-A `GasMixture`'s fractions must sum to 1 within 0.01 and are used as given, not normalised, as EnergyPlus uses them. A `Custom` `WindowMaterial:Gas` whose coefficients give a non-positive conductivity, viscosity, specific heat or molecular weight raises `ValueError` naming it.
+A `GasMixture`'s fractions are used as given, not normalised and whatever they sum to, as EnergyPlus uses them; each must be finite and not negative, and one positive. A `Custom` `WindowMaterial:Gas` whose coefficients give a non-positive conductivity, viscosity, specific heat or molecular weight raises `ValueError` naming it.
 
 ## Worked example: comparing wall assemblies
 

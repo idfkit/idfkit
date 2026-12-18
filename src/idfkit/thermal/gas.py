@@ -169,12 +169,13 @@ class GasMixture:
         >>> round(mix.molecular_weight, 2)
         38.85
 
-    The fractions are used as given, not normalised, as EnergyPlus 24.1 uses a
-    ``WindowMaterial:GasMixture``'s: a run with fractions summing to 1.05 or 0.9 reports a U-factor
-    that only the unnormalised fractions reproduce.
+    The fractions are used as given, not normalised and whatever they sum to, as EnergyPlus 24.1 uses
+    a ``WindowMaterial:GasMixture``'s: a run with fractions summing to 1.05 or 0.9 reports a U-factor
+    that only the unnormalised fractions reproduce, and sums of 0.7 or 0.5 run without a message.
 
     Attributes:
-        components: ``(gas, mole fraction)`` pairs; the fractions sum to 1 within 0.01.
+        components: ``(gas, mole fraction)`` pairs; each fraction is finite and not negative, and
+            at least one is positive.
     """
 
     components: tuple[tuple[GasProperties, float], ...]
@@ -189,9 +190,8 @@ class GasMixture:
         if any(fraction < 0 for _, fraction in self.components):
             msg = f"Gas mixture fractions must not be negative, got {[f for _, f in self.components]}"
             raise ValueError(msg)
-        total = sum(fraction for _, fraction in self.components)
-        if abs(total - 1.0) > 0.01:
-            msg = f"Gas mixture fractions must sum to 1, got {total:g}"
+        if not any(fraction > 0 for _, fraction in self.components):
+            msg = f"A gas mixture needs a positive fraction, got {[f for _, f in self.components]}"
             raise ValueError(msg)
 
     @classmethod
@@ -199,8 +199,8 @@ class GasMixture:
         """Build a mixture from mole fractions keyed by gas type name or by ``GasProperties``.
 
         Raises:
-            ValueError: If a gas type is unknown, a fraction is negative or not finite, or the
-                fractions do not sum to 1 (within 0.01).
+            ValueError: If a gas type is unknown, a fraction is negative or not finite, or no
+                fraction is positive.
         """
         components: list[tuple[GasProperties, float]] = []
         for gas, fraction in fractions.items():
