@@ -15,13 +15,14 @@ Example:
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from .._zones import resolve_zone_name
 from ..geometry import Polygon3D, Vector3D, is_convex_2d, triangulate_2d
-from ..scene import _FENESTRATION, ResolvedSurface, get_scene  # pyright: ignore[reportPrivateUsage]
+from ..scene import _FENESTRATION, ResolvedSurface, Scene, get_scene  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -171,15 +172,47 @@ def _surfaces(doc: AnyIDFDocument, zones: Sequence[str | IDFObject] | None = Non
 
     Every zone asked for must exist: a misspelt name raises the ``ObjectNotFoundError`` that
     ``doc["Zone"][name]`` raises, rather than drawing an empty figure.
+
+    Geometry the scene could not place (``Scene.unresolved``) or does not read
+    (``Scene.unattempted``, such as ``Wall:Exterior`` or a simple ``Window``) is
+    missing from every view, so it is named in a ``UserWarning`` rather than
+    dropped silently.
     """
     if zones is not None and isinstance(zones, str):
         msg = f"zones must be a list of zone names or Zone objects, not a single string ({zones!r})"
         raise TypeError(msg)
     wanted = None if zones is None else {resolve_zone_name(doc, zone).upper() for zone in zones}
     scene = get_scene(doc)
+    _warn_undrawn(scene)
     if wanted is None:
         return list(scene.surfaces)
     return [s for s in scene.surfaces if s.is_shading or s.zone.upper() in wanted]
+
+
+_MAX_LISTED = 10
+
+
+def _warn_undrawn(scene: Scene) -> None:
+    """Warn, naming them, about geometry objects the view cannot draw."""
+    parts: list[str] = []
+    if scene.unattempted:
+        types = ", ".join(f"{u.object_type} ({u.count})" for u in scene.unattempted)
+        parts.append(f"object types not read by the viewer: {types}")
+    if scene.unresolved:
+        listed = [
+            f"{u.object_type} {u.name!r} ({u.reason}{': ' + u.missing_reference if u.missing_reference else ''})"
+            for u in scene.unresolved[:_MAX_LISTED]
+        ]
+        more = len(scene.unresolved) - _MAX_LISTED
+        if more > 0:
+            listed.append(f"and {more} more")
+        parts.append(f"objects that could not be placed: {', '.join(listed)}")
+    if parts:
+        warnings.warn(
+            "The figure omits some geometry; " + "; ".join(parts) + ".",
+            UserWarning,
+            stacklevel=4,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -538,14 +571,18 @@ def view_floor_plan(
 ) -> Any:
     """2D top-down floor plan projection.
 
-    Projects floor polygons onto the XY plane. If ``z_cut`` is given,
-    wall polygons intersecting that height are also shown.
+    Projects floor polygons onto the XY plane. Without ``z_cut`` every floor
+    of every storey is drawn, one over another. With ``z_cut`` the plan is a
+    horizontal section at that height: only zones whose vertical extent
+    contains the cut are drawn, with their floors at or below the cut and the
+    walls that cross it.
 
     Args:
         doc: An IDFDocument with building geometry.
         config: Optional view configuration.
         title: Optional plot title.
-        z_cut: Optional Z height for wall slicing.
+        z_cut: Optional section height (metres, world Z). Limits the plan to the
+            storey it cuts and adds the walls crossing it.
         zones: Optional zone names or ``Zone`` objects to include.
 
     Returns:
@@ -562,22 +599,12 @@ def view_floor_plan(
 
     fig = go.Figure()
     seen_labels: set[str] = set()
+    cut_zones = None if z_cut is None else _zones_cut_at(surfaces, z_cut)
 
     for s in surfaces:
         if _is_fenestration(s) or s.is_shading:
             continue
-
-        stype = s.surface_type.lower()
-        show = False
-
-        if stype == "floor":
-            show = True
-        elif z_cut is not None and stype == "wall":
-            zs = [v.z for v in s.polygon.vertices]
-            if min(zs) <= z_cut <= max(zs):
-                show = True
-
-        if not show:
+        if not _in_plan(s, z_cut, cut_zones):
             continue
 
         color = _get_color(s, cfg, zone_colors)
@@ -614,6 +641,31 @@ def view_floor_plan(
         showlegend=True,
     )
     return fig
+
+
+def _zones_cut_at(surfaces: list[ResolvedSurface], z_cut: float) -> set[str]:
+    """Upper-cased names of the zones whose vertical extent contains *z_cut*."""
+    extent: dict[str, tuple[float, float]] = {}
+    for s in surfaces:
+        if not s.zone or s.is_shading:
+            continue
+        zs = [v.z for v in s.polygon.vertices]
+        lo, hi = extent.get(s.zone.upper(), (min(zs), max(zs)))
+        extent[s.zone.upper()] = (min(lo, *zs), max(hi, *zs))
+    return {zone for zone, (lo, hi) in extent.items() if lo <= z_cut <= hi}
+
+
+def _in_plan(surface: ResolvedSurface, z_cut: float | None, cut_zones: set[str] | None) -> bool:
+    """Whether *surface* belongs in a floor plan, optionally sectioned at *z_cut*."""
+    stype = surface.surface_type.lower()
+    if z_cut is None or cut_zones is None:
+        return stype == "floor"
+    if surface.zone.upper() not in cut_zones:
+        return False
+    zs = [v.z for v in surface.polygon.vertices]
+    if stype == "floor":
+        return max(zs) <= z_cut
+    return stype == "wall" and min(zs) <= z_cut <= max(zs)
 
 
 def _compute_zone_offsets(

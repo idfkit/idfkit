@@ -1620,7 +1620,9 @@ def _assert_simple(poly: list[tuple[float, float]]) -> None:
     def cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
         return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 
-    def touch(p1: tuple[float, float], p2: tuple[float, float], q1: tuple[float, float], q2: tuple[float, float]) -> bool:
+    def touch(
+        p1: tuple[float, float], p2: tuple[float, float], q1: tuple[float, float], q2: tuple[float, float]
+    ) -> bool:
         d1, d2 = cross(q1, q2, p1), cross(q1, q2, p2)
         d3, d4 = cross(p1, p2, q1), cross(p1, p2, q2)
         if ((d1 > 1e-12 and d2 < -1e-12) or (d1 < -1e-12 and d2 > 1e-12)) and (
@@ -1629,8 +1631,10 @@ def _assert_simple(poly: list[tuple[float, float]]) -> None:
             return True
 
         def on(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
-            return abs(cross(a, b, c)) <= 1e-12 and min(a[0], b[0]) - 1e-12 <= c[0] <= max(a[0], b[0]) + 1e-12 and (
-                min(a[1], b[1]) - 1e-12 <= c[1] <= max(a[1], b[1]) + 1e-12
+            return (
+                abs(cross(a, b, c)) <= 1e-12
+                and min(a[0], b[0]) - 1e-12 <= c[0] <= max(a[0], b[0]) + 1e-12
+                and (min(a[1], b[1]) - 1e-12 <= c[1] <= max(a[1], b[1]) + 1e-12)
             )
 
         return on(q1, q2, p1) or on(q1, q2, p2) or on(p1, p2, q1) or on(p1, p2, q2)

@@ -656,9 +656,7 @@ def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptio
 
     _emit(doc, projected, surviving, frags_by_surf, frame, opts, report, conflicted)
     return {
-        sid
-        for sid, frags in frags_by_surf.items()
-        if sid not in conflicted and any(f.kind == "matched" for f in frags)
+        sid for sid, frags in frags_by_surf.items() if sid not in conflicted and any(f.kind == "matched" for f in frags)
     }
 
 
