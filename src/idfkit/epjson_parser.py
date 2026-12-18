@@ -449,7 +449,8 @@ class EpJSONParser:
             obj_name=obj_name,
             code="ParseError",
         )
-        raise IDFParseError("Failed to parse epJSON", diagnostics=[diagnostic])
+        summary = "Failed to parse epJSON"
+        raise IDFParseError(summary, diagnostics=[diagnostic])
 
     def _unknown_type(
         self, obj_type: str, objects: dict[str, Any], schema: EpJSONSchema, *, strict_parsing: bool
