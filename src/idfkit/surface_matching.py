@@ -40,6 +40,7 @@ one matched pair per piece.
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 from dataclasses import dataclass, field
@@ -456,6 +457,18 @@ def intersect_and_match(doc: AnyIDFDocument, options: MatchOptions | None = None
     A single surface abutting several neighbours is split into one matched
     fragment per neighbour. The document is modified in place.
 
+    ``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed`` and
+    ``RoofCeiling:Detailed`` surfaces are matched (the simplified, vertex-less
+    surface types are not). Surfaces are compared in world coordinates: under
+    ``Relative`` ``GlobalGeometryRules`` each zone's origin and
+    ``direction_of_relative_north`` are applied first, and every fragment is
+    written back in its own zone's frame. A new fragment has its source
+    surface's object type and copies all of its non-geometry fields.
+
+    An overlap is left unmatched, and its surface named in
+    ``MatchReport.fenestration_conflicts``, when a window or door would end up
+    on the interior fragment: no partner subsurface is created for it.
+
     Args:
         doc: The document to modify.
         options: Tolerances and scope; defaults to [MatchOptions][idfkit.surface_matching.MatchOptions].
@@ -524,30 +537,57 @@ def _number(obj: IDFObject, name: str) -> float:
         return 0.0
 
 
+#: Heat-transfer surface types stated by vertices. The three typed forms carry the
+#: same fields as ``BuildingSurface:Detailed`` minus ``surface_type``, which their
+#: object type implies.
+_SURFACE_OBJECT_TYPES: tuple[str, ...] = (
+    "BuildingSurface:Detailed",
+    "Wall:Detailed",
+    "Floor:Detailed",
+    "RoofCeiling:Detailed",
+)
+_IMPLIED_CLASS = {"Wall:Detailed": "WALL", "Floor:Detailed": "FLOOR"}
+
+
+def _surface_class(obj: IDFObject) -> str:
+    """The uppercase surface class used by ``MatchOptions.surface_classes``.
+
+    ``RoofCeiling:Detailed`` counts as ``ROOF`` when it faces the outdoors and
+    as ``CEILING`` otherwise.
+    """
+    if obj.obj_type == "BuildingSurface:Detailed":
+        return (getattr(obj, "surface_type", None) or "").upper()
+    if obj.obj_type == "RoofCeiling:Detailed":
+        bc = (getattr(obj, "outside_boundary_condition", None) or "").upper()
+        return "ROOF" if bc == "OUTDOORS" else "CEILING"
+    return _IMPLIED_CLASS.get(obj.obj_type, "")
+
+
 def _collect_surfaces(doc: AnyIDFDocument, opts: MatchOptions) -> list[_Surf]:
     frames = _zone_frames(doc)
     result: list[_Surf] = []
-    for obj in doc["BuildingSurface:Detailed"]:
-        st = (getattr(obj, "surface_type", None) or "").upper()
-        if st not in opts.surface_classes:
-            continue
-        local = get_surface_coords(obj)
-        if local is None:
-            continue
-        zone = getattr(obj, "zone_name", None) or ""
-        zone_frame = frames.get(zone.upper(), _IDENTITY)
-        poly = zone_frame.poly_to_world(local)
-        result.append(
-            _Surf(
-                obj=obj,
-                normal=poly.normal,
-                verts=list(poly.vertices),
-                centroid=poly.centroid,
-                zone=zone,
-                surface_type=st,
-                zone_frame=zone_frame,
+    for obj_type in _SURFACE_OBJECT_TYPES:
+        for obj in doc[obj_type]:
+            st = _surface_class(obj)
+            if st not in opts.surface_classes:
+                continue
+            local = get_surface_coords(obj)
+            if local is None:
+                continue
+            zone = getattr(obj, "zone_name", None) or ""
+            zone_frame = frames.get(zone.upper(), _IDENTITY)
+            poly = zone_frame.poly_to_world(local)
+            result.append(
+                _Surf(
+                    obj=obj,
+                    normal=poly.normal,
+                    verts=list(poly.vertices),
+                    centroid=poly.centroid,
+                    zone=zone,
+                    surface_type=st,
+                    zone_frame=zone_frame,
+                )
             )
-        )
     return result
 
 
@@ -831,7 +871,7 @@ def _emit(
     # Pass 1: assign a name to every fragment and record it per region+side.
     names: dict[int, list[str]] = {}  # surf id -> fragment names (parallel to frags)
     region_names: dict[int, dict[int, str]] = {}  # region id -> {side: name}
-    used = {o.name for o in doc["BuildingSurface:Detailed"]}
+    used = {o.name for t in _SURFACE_OBJECT_TYPES for o in doc[t]}
     for p in projected:
         sid = id(p.surf.obj)
         if sid in conflicted:
@@ -881,7 +921,6 @@ def _emit_surface(
 ) -> None:
     surf = p.surf.obj
     orig_bc = _capture_bc(surf)
-    construction = getattr(surf, "construction_name", None) or ""
     detailed, _ = _collect_children(doc, surf.name)
 
     if len(frags) > 1:
@@ -889,7 +928,7 @@ def _emit_surface(
 
     for i, (frag, fname) in enumerate(zip(frags, frag_names, strict=True)):
         poly3d = _lift_fragment(frag.poly2d, p, frame)
-        target = surf if i == 0 else _add_surface(doc, fname, p.surf, construction)
+        target = surf if i == 0 else _add_surface(doc, fname, p.surf)
         if i != 0:
             report.fragments_created += 1
         set_surface_coords(target, p.surf.zone_frame.poly_to_local(poly3d))
@@ -939,17 +978,13 @@ def _apply_bc(
         target.wind_exposure = orig_bc.wind
 
 
-def _add_surface(doc: AnyIDFDocument, name: str, template: _Surf, construction: str) -> IDFObject:
-    return doc.add(
-        "BuildingSurface:Detailed",
-        name,
-        {
-            "surface_type": template.surface_type.title(),
-            "construction_name": construction,
-            "zone_name": template.zone,
-        },
-        validate=False,
-    )
+_GEOMETRY_FIELDS = frozenset({"vertices", "number_of_vertices"})
+
+
+def _add_surface(doc: AnyIDFDocument, name: str, template: _Surf) -> IDFObject:
+    """Add a new fragment of *template*: same object type, every non-geometry field copied."""
+    fields = {k: copy.deepcopy(v) for k, v in template.obj.data.items() if k not in _GEOMETRY_FIELDS}
+    return doc.add(template.obj.obj_type, name, fields, validate=False)
 
 
 def _rehome_windows(

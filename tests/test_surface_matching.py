@@ -504,3 +504,85 @@ class TestReportCounts:
         report = intersect_and_match(doc)
         assert report.pairs_matched == 1
         assert report.unmatched_exteriors == 3
+
+
+def _typed_surface(
+    doc: IDFDocument, obj_type: str, name: str, zone: str, verts: list[tuple[float, float, float]], **extra: object
+) -> IDFObject:
+    return doc.add(
+        obj_type,
+        name,
+        {
+            "zone_name": zone,
+            "construction_name": "",
+            "outside_boundary_condition": "Outdoors",
+            "sun_exposure": "SunExposed",
+            "wind_exposure": "WindExposed",
+            "number_of_vertices": len(verts),
+            "vertices": [
+                {"vertex_x_coordinate": x, "vertex_y_coordinate": y, "vertex_z_coordinate": z} for (x, y, z) in verts
+            ],
+            **extra,
+        },
+        validate=False,
+    )
+
+
+class TestOtherDetailedSurfaceTypes:
+    def test_wall_detailed_matches_building_surface(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "A", {})
+        doc.add("Zone", "B", {})
+        _typed_surface(doc, "Wall:Detailed", "A_E", "A", [(5, 0, 3), (5, 0, 0), (5, 10, 0), (5, 10, 3)])
+        _wall(doc, "B_W", "B", [(5, 10, 3), (5, 10, 0), (5, 0, 0), (5, 0, 3)])
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 1
+        a = doc.getobject("Wall:Detailed", "A_E")
+        assert a.outside_boundary_condition == "Surface"
+        assert a.outside_boundary_condition_object == "B_W"
+
+    def test_roofceiling_and_floor_detailed_match(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "Lo", {})
+        doc.add("Zone", "Up", {})
+        _typed_surface(doc, "RoofCeiling:Detailed", "c", "Lo", [(0, 0, 3), (5, 0, 3), (5, 5, 3), (0, 5, 3)])
+        _typed_surface(doc, "Floor:Detailed", "f", "Up", [(0, 0, 3), (0, 5, 3), (5, 5, 3), (5, 0, 3)])
+        assert intersect_and_match(doc).pairs_matched == 1
+        assert doc.getobject("Floor:Detailed", "f").outside_boundary_condition_object == "c"
+        assert intersect_and_match(doc, MatchOptions(surface_classes=("WALL",))).pairs_matched == 0
+
+    def test_split_wall_detailed_fragment_keeps_its_type(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        for z in ("A", "B", "C"):
+            doc.add("Zone", z, {})
+        _typed_surface(doc, "Wall:Detailed", "A_S", "A", [(0, 0, 3), (0, 0, 0), (10, 0, 0), (10, 0, 3)])
+        _wall(doc, "B_N", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        _wall(doc, "C_N", "C", [(10, 0, 3), (10, 0, 0), (5, 0, 0), (5, 0, 3)])
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 2
+        walls = list(doc["Wall:Detailed"])
+        assert len(walls) == 2
+        assert all(w.outside_boundary_condition == "Surface" for w in walls)
+        assert len(list(doc["BuildingSurface:Detailed"])) == 2
+
+
+class TestFragmentFields:
+    def test_split_fragments_keep_non_geometry_fields(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        for z in ("A", "B", "C"):
+            doc.add("Zone", z, {})
+        doc.add("Space", "A_sp", {"zone_name": "A"}, validate=False)
+        host = _wall(doc, "A_S", "A", [(0, 0, 3), (0, 0, 0), (10, 0, 0), (10, 0, 3)])
+        host.space_name = "A_sp"
+        host.view_factor_to_ground = 0.3
+        host.construction_name = "Ext Wall"
+        _wall(doc, "B_N", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        _wall(doc, "C_N", "C", [(10, 0, 3), (10, 0, 0), (5, 0, 0), (5, 0, 3)])
+        intersect_and_match(doc)
+        a_side = [s for s in doc["BuildingSurface:Detailed"] if s.zone_name == "A"]
+        assert len(a_side) == 2
+        for s in a_side:
+            assert s.space_name == "A_sp"
+            assert s.view_factor_to_ground == pytest.approx(0.3)
+            assert s.construction_name == "Ext Wall"
+            assert s.surface_type == "Wall"
