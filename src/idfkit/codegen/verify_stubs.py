@@ -40,6 +40,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import functools
+import weakref
 from collections.abc import Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -398,8 +399,27 @@ def _schema_fields(schema: EpJSONSchema, obj_type: str) -> dict[str, frozenset[s
 # The expectations below are read from the bundled schemas alone, never from the generator, so they
 # are cached for the process: a generator fault cannot reach them, and recomputing them for every
 # version on every call made up half of a call to verify().
-@functools.cache
+# What the schema helpers below derive, per schema and held only as long as the schema is: a
+# ``functools.cache`` keyed on the schema kept every schema it saw alive after
+# ``SchemaManager.clear_cache()``, all eighteen releases once the stubs were verified.
+_FIELDS_BY_SCHEMA: weakref.WeakKeyDictionary[
+    EpJSONSchema, dict[tuple[str, frozenset[str]], dict[str, frozenset[str]]]
+] = weakref.WeakKeyDictionary()
+_GROUP_BY_SCHEMA: weakref.WeakKeyDictionary[
+    EpJSONSchema, dict[tuple[str, frozenset[str]], tuple[str, dict[str, frozenset[str]]] | None]
+] = weakref.WeakKeyDictionary()
+
+
 def _schema_fields_reading(schema: EpJSONSchema, obj_type: str, always: frozenset[str]) -> dict[str, frozenset[str]]:
+    """``_schema_fields``, given the fields that read without ``None`` (*always*); cached per schema."""
+    per_schema = _FIELDS_BY_SCHEMA.setdefault(schema, {})
+    key = (obj_type, always)
+    if key not in per_schema:
+        per_schema[key] = _compute_schema_fields(schema, obj_type, always)
+    return per_schema[key]
+
+
+def _compute_schema_fields(schema: EpJSONSchema, obj_type: str, always: frozenset[str]) -> dict[str, frozenset[str]]:
     """``_schema_fields``, given the fields that read without ``None`` (*always*)."""
     from idfkit.schema import trailing_underscore_aliases
 
@@ -423,8 +443,18 @@ def _schema_group(schema: EpJSONSchema, obj_type: str) -> tuple[str, dict[str, f
     return _schema_group_reading(schema, obj_type, _REQUIRED_GROUP_READS.get(obj_type, frozenset()))
 
 
-@functools.cache
 def _schema_group_reading(
+    schema: EpJSONSchema, obj_type: str, always: frozenset[str]
+) -> tuple[str, dict[str, frozenset[str]]] | None:
+    """``_schema_group``, given the keys that read without ``None`` (*always*); cached per schema."""
+    per_schema = _GROUP_BY_SCHEMA.setdefault(schema, {})
+    key = (obj_type, always)
+    if key not in per_schema:
+        per_schema[key] = _compute_schema_group(schema, obj_type, always)
+    return per_schema[key]
+
+
+def _compute_schema_group(
     schema: EpJSONSchema, obj_type: str, always: frozenset[str]
 ) -> tuple[str, dict[str, frozenset[str]]] | None:
     """``_schema_group``, given the keys that read without ``None`` (*always*).
@@ -511,8 +541,23 @@ class _ExpectedCreation:
     name_conflict: bool = False
 
 
-@functools.cache
+# Keyed under the first schema, by weak references to all of them: a reference compares equal to
+# another of the same live schema and never to one made after that schema was collected.
+_CREATION_BY_SCHEMAS: weakref.WeakKeyDictionary[
+    EpJSONSchema, dict[tuple[tuple[weakref.ReferenceType[EpJSONSchema], ...], str], _ExpectedCreation]
+] = weakref.WeakKeyDictionary()
+
+
 def _expected_creation(schemas: tuple[EpJSONSchema, ...], obj_type: str) -> _ExpectedCreation:
+    """``_compute_expected_creation``, cached for as long as every one of *schemas* lives."""
+    per_schema = _CREATION_BY_SCHEMAS.setdefault(schemas[0], {})
+    key = (tuple(weakref.ref(schema) for schema in schemas), obj_type)
+    if key not in per_schema:
+        per_schema[key] = _compute_expected_creation(schemas, obj_type)
+    return per_schema[key]
+
+
+def _compute_expected_creation(schemas: tuple[EpJSONSchema, ...], obj_type: str) -> _ExpectedCreation:
     """The name, required fields and defaults *obj_type*'s creation must have to suit all *schemas*.
 
     A field is required when its schema lists it in ``required`` and gives it no default, as the

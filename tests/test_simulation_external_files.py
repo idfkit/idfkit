@@ -288,3 +288,29 @@ def test_derived_fields_exclude_labels_that_keep_their_case() -> None:
     assert "Lights" not in fields  # end_use_subcategory keeps its case but is not a file
     assert "Output:PreprocessorMessage" not in fields
     assert fields["Schedule:File"] == ("file_name",)
+
+
+def test_external_file_fields_does_not_keep_a_schema_alive() -> None:
+    """A schema read for its file fields is collectable once the schema manager lets go of it.
+
+    Uses the oldest bundled version so no shared fixture holds the same schema.
+    """
+    import gc
+    import weakref
+
+    from idfkit import new_document
+    from idfkit.schema import get_schema_manager
+    from idfkit.versions import ENERGYPLUS_VERSIONS
+
+    doc = new_document(version=ENERGYPLUS_VERSIONS[0])
+    schema = doc.schema
+    assert schema is not None
+    first = external_file_fields(schema)
+    assert external_file_fields(schema) is first  # still cached while the schema lives
+    ref = weakref.ref(schema)
+
+    del doc, schema
+    get_schema_manager().clear_cache()
+    gc.collect()
+
+    assert ref() is None, "external_file_fields kept the schema alive after clear_cache()"
