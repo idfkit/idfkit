@@ -709,6 +709,17 @@ class TestApplyToModelSelectionErrors:
             ddm.apply_to_model(model, cooling="0.4%", include_enthalpy=True)
         assert "SizingPeriod:DesignDay" not in model or len(model["SizingPeriod:DesignDay"]) == 0
 
+    def test_include_wind_without_any_wind_day_raises(self, tmp_path: Path) -> None:
+        """include_wind takes whichever wind days the DDY has; having none of them is an error."""
+        text = (_FIXTURES / "sample.ddy").read_text()
+        objects = text.split("SizingPeriod:DesignDay,")
+        no_wind = "SizingPeriod:DesignDay,".join(o for o in objects if "Wind" not in o.split(";")[0])
+        ddy = tmp_path / "no_wind.ddy"
+        ddy.write_text(no_wind)
+        with pytest.raises(MissingDesignDaysError) as exc_info:
+            DesignDayManager(ddy).apply_to_model(new_document(), include_wind=True)
+        assert DesignDayType.HTG_WIND_99_6 in exc_info.value.missing
+
     def test_all_adds_the_percentiles_present(self) -> None:
         """``cooling="all"`` takes every cooling percentile the DDY has (sample lacks 2%)."""
 
