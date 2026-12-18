@@ -52,8 +52,10 @@ from .geometry import (
     Polygon3D,
     Vector3D,
     calculate_surface_area,
+    polygon_contains_2d,
     polygon_difference_parts_2d,
     set_surface_coords,
+    triangulate_2d,
 )
 from .geometry_builders import (
     WALL_ORDER,
@@ -657,8 +659,8 @@ def _warn_single_zone(footprint: Sequence[tuple[float, float]], depth: float) ->
         f"inside the footprint {list(footprint)!r}; pass a smaller perimeter_depth to get core and perimeter zones",
         UserWarning,
         # The caller of create_block: _warn_single_zone, _split_core_perimeter_convex,
-        # _split_core_perimeter, ZonedBlock.build and create_block lie in between.
-        stacklevel=6,
+        # _split_core_perimeter, _realise, ZonedBlock.build and create_block lie in between.
+        stacklevel=7,
     )
 
 
@@ -994,18 +996,87 @@ def _find_adjacent_zone(
     return None
 
 
+def _split_at_t_junctions(zones: Sequence[ZoneFootprint], tol: float = 1e-6) -> list[ZoneFootprint]:
+    """Insert into each zone's edges the other zones' vertices lying on them.
+
+    Where a zone's side meets two neighbours (a T-junction), or two sides overlap only in part, the
+    side is cut at the neighbours' corners, so each piece is the exact reverse of a neighbour's edge
+    and becomes a matched interzone wall rather than an exterior one.
+    """
+    out: list[ZoneFootprint] = []
+    for zf in zones:
+        others = [p for other in zones if other is not zf for p in other.polygon]
+        ring: list[tuple[float, float]] = []
+        n = len(zf.polygon)
+        for i in range(n):
+            a, b = zf.polygon[i], zf.polygon[(i + 1) % n]
+            ring.append(a)
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length_sq = dx * dx + dy * dy
+            if length_sq <= tol * tol:
+                continue
+            cuts: list[tuple[float, tuple[float, float]]] = []
+            for p in others:
+                t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length_sq
+                if not 0.0 < t < 1.0:
+                    continue
+                if abs((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / math.sqrt(length_sq) > tol:
+                    continue
+                if math.hypot(p[0] - a[0], p[1] - a[1]) <= tol or math.hypot(p[0] - b[0], p[1] - b[1]) <= tol:
+                    continue
+                cuts.append((t, p))
+            for _, p in sorted(cuts):
+                if math.hypot(p[0] - ring[-1][0], p[1] - ring[-1][1]) > tol:
+                    ring.append(p)
+        out.append(ZoneFootprint(zf.name_suffix, ring))
+    return out
+
+
+def _warn_unless_tiling(footprint: Sequence[tuple[float, float]], zones: Sequence[ZoneFootprint]) -> None:
+    """Warn when CUSTOM zones leave part of the footprint uncovered, spill outside it, or overlap.
+
+    CUSTOM zoning builds the zones as given; the footprint itself is not extruded. Checked by area,
+    and by the centroids of each zone's triangles lying inside the footprint and inside no other zone.
+    """
+    fp_area = abs(_polygon_area_signed(list(footprint)))
+    zone_area = sum(abs(_polygon_area_signed(list(z.polygon))) for z in zones)
+    problems: list[str] = []
+    if abs(zone_area - fp_area) > 1e-6 * max(fp_area, 1.0):
+        problems.append(f"the zones cover {zone_area:.6g} m2 but the footprint is {fp_area:.6g} m2")
+    for zf in zones:
+        poly = zf.polygon
+        centroids = [
+            ((poly[i][0] + poly[j][0] + poly[k][0]) / 3.0, (poly[i][1] + poly[j][1] + poly[k][1]) / 3.0)
+            for i, j, k in triangulate_2d(poly)
+        ]
+        if not all(polygon_contains_2d(footprint, [c]) for c in centroids):
+            problems.append(f"zone {zf.name_suffix!r} extends outside the footprint")
+        for other in zones:
+            if other is not zf and any(polygon_contains_2d(other.polygon, [c]) for c in centroids):
+                problems.append(f"zone {zf.name_suffix!r} overlaps zone {other.name_suffix!r}")
+                break
+    if problems:
+        warnings.warn(
+            "CUSTOM zones do not tile the footprint (" + "; ".join(problems) + "). The zones are built as given "
+            "and the footprint itself is not used",
+            UserWarning,
+            stacklevel=5,  # the caller of create_block
+        )
+
+
 def _apply_air_boundaries(doc: AnyIDFDocument, created: list[IDFObject]) -> None:
     """Set ``Construction:AirBoundary`` on inter-zone walls.
 
-    Creates a single ``Construction:AirBoundary`` object if one doesn't
-    already exist, then assigns it to all ``Surface``-boundary walls.
+    Creates a ``Construction:AirBoundary`` named ``"Air Boundary"`` unless the
+    model already has one of that name, then assigns it to all
+    ``Surface``-boundary walls.  Other air boundaries in the model are left alone.
     """
     air_name = "Air Boundary"
     # Construction:AirBoundary exists from EnergyPlus 9.2 on, so through AnyIDFDocument it is a key
     # that may be missing. ZonedBlock.build refuses an older model before anything reaches here, so
     # narrowing to 9.2 and later only restates that guard where the type checker can see it.
     air = as_version(doc, since="9.2")
-    if not air["Construction:AirBoundary"]:
+    if air.getobject("Construction:AirBoundary", air_name) is None:
         doc.add("Construction:AirBoundary", air_name, validate=False)
 
     for obj in created:
@@ -1039,7 +1110,12 @@ class ZonedBlock:
         perimeter_depth: Perimeter zone depth (metres), used only
             when ``zoning`` is ``CORE_PERIMETER``.
         custom_zones: Per-floor named zone polygons, used only when
-            ``zoning`` is ``CUSTOM``.
+            ``zoning`` is ``CUSTOM`` (passing them with another scheme
+            raises ``ValueError``).  They should tile the footprint; a
+            ``UserWarning`` reports gaps, overlaps or spill-over, since the
+            zones, not the footprint, are what gets built.  A side shared
+            with several neighbours (a T-junction) is cut at their corners
+            so each piece becomes a matched interzone wall.
         air_boundary: Whether to use ``Construction:AirBoundary``
             between inter-zone walls.
         base_elevation: Elevation of the ground floor in metres.
@@ -1078,6 +1154,9 @@ class ZonedBlock:
         if self.zoning == ZoningScheme.CUSTOM and not self.custom_zones:
             msg = "custom_zones is required when zoning is CUSTOM"
             raise ValueError(msg)
+        if self.custom_zones and self.zoning != ZoningScheme.CUSTOM:
+            msg = f"custom_zones is only used when zoning is CUSTOM, got zoning={self.zoning.name}"
+            raise ValueError(msg)
         if self.base_elevation < 0:
             msg = f"base_elevation must be >= 0, got {self.base_elevation}"
             raise ValueError(msg)
@@ -1108,51 +1187,56 @@ class ZonedBlock:
                 EnergyPlus version has no ``Construction:AirBoundary``
                 (versions before 9.2).  Nothing is added to the document.
         """
-        # Check before creating any surface, so an unsupported version does
-        # not leave the document holding a half-built block.
-        # A schema-less document is judged by its version, as _apply_air_boundaries' as_version is.
-        has_air_boundary = (
-            "Construction:AirBoundary" in doc.schema if doc.schema is not None else doc.version >= (9, 2, 0)
+        return _realise(self, doc)
+
+
+def _realise(block: ZonedBlock, doc: AnyIDFDocument, *, check_tiling: bool = True) -> list[IDFObject]:
+    """Build *block* in *doc*; ``check_tiling=False`` skips the CUSTOM tiling warning (courtyards)."""
+    # Check before creating any surface, so an unsupported version does
+    # not leave the document holding a half-built block.
+    # A schema-less document is judged by its version, as _apply_air_boundaries' as_version is.
+    has_air_boundary = "Construction:AirBoundary" in doc.schema if doc.schema is not None else doc.version >= (9, 2, 0)
+    if block.air_boundary and not has_air_boundary:
+        version = version_string(doc.version)
+        msg = (
+            f"air_boundary=True needs Construction:AirBoundary, which EnergyPlus {version} does not have "
+            "(it was added in 9.2); build the block without air_boundary or use a 9.2+ document"
         )
-        if self.air_boundary and not has_air_boundary:
-            version = version_string(doc.version)
-            msg = (
-                f"air_boundary=True needs Construction:AirBoundary, which EnergyPlus {version} does not have "
-                "(it was added in 9.2); build the block without air_boundary or use a 9.2+ document"
+        raise ValueError(msg)
+
+    fp = list(block.footprint)
+
+    # Determine zone layout per floor
+    if block.zoning == ZoningScheme.CORE_PERIMETER:
+        zone_footprints = _split_core_perimeter(fp, block.perimeter_depth)
+    elif block.zoning == ZoningScheme.CUSTOM:
+        zone_footprints = _split_at_t_junctions(block.custom_zones or [ZoneFootprint("Whole", fp)])
+        if check_tiling:
+            _warn_unless_tiling(fp, zone_footprints)
+    else:  # BY_STOREY
+        zone_footprints = [ZoneFootprint("Whole", fp)]
+
+    # Build story specs
+    story_specs: list[_StorySpec] = []
+    for i in range(block.num_stories):
+        z_bot = block.base_elevation + i * block.floor_to_floor
+        z_top = block.base_elevation + (i + 1) * block.floor_to_floor
+        story_specs.append(_StorySpec(i + 1, z_bot, z_top, zone_footprints))
+
+    # Create surfaces for each story
+    created: list[IDFObject] = []
+    for spec in story_specs:
+        created.extend(
+            _build_story_surfaces(
+                doc,
+                block.name,
+                spec,
+                block.num_stories,
+                all_story_specs=story_specs,
+                air_boundary=block.air_boundary,
             )
-            raise ValueError(msg)
-
-        fp = list(self.footprint)
-
-        # Determine zone layout per floor
-        if self.zoning == ZoningScheme.CORE_PERIMETER:
-            zone_footprints = _split_core_perimeter(fp, self.perimeter_depth)
-        elif self.zoning == ZoningScheme.CUSTOM:
-            zone_footprints = self.custom_zones or [ZoneFootprint("Whole", fp)]
-        else:  # BY_STOREY
-            zone_footprints = [ZoneFootprint("Whole", fp)]
-
-        # Build story specs
-        story_specs: list[_StorySpec] = []
-        for i in range(self.num_stories):
-            z_bot = self.base_elevation + i * self.floor_to_floor
-            z_top = self.base_elevation + (i + 1) * self.floor_to_floor
-            story_specs.append(_StorySpec(i + 1, z_bot, z_top, zone_footprints))
-
-        # Create surfaces for each story
-        created: list[IDFObject] = []
-        for spec in story_specs:
-            created.extend(
-                _build_story_surfaces(
-                    doc,
-                    self.name,
-                    spec,
-                    self.num_stories,
-                    all_story_specs=story_specs,
-                    air_boundary=self.air_boundary,
-                )
-            )
-        return created
+        )
+    return created
 
 
 # ---------------------------------------------------------------------------
@@ -1195,7 +1279,9 @@ def create_block(
             Only used when ``zoning`` is ``CORE_PERIMETER``.
             Defaults to 4.57 m (ASHRAE 90.1 / DOE prototypes).
         custom_zones: Named zone polygons, required when ``zoning``
-            is ``CUSTOM``.
+            is ``CUSTOM`` and refused (``ValueError``) otherwise.  They
+            should tile *footprint*: CUSTOM builds the zones, not the
+            footprint, and warns when they leave gaps or overlap.
         air_boundary: If ``True``, apply ``Construction:AirBoundary``
             to all inter-zone walls (for open-plan spaces).
         base_elevation: Elevation of the ground floor in metres.
@@ -1342,12 +1428,73 @@ def create_courtyard_block(
         air_boundary=air_boundary,
         base_elevation=base_elevation,
     )
-    return block.build(doc)
+    # The parts tile the footprint minus its courtyards, which the tiling check cannot see.
+    return _realise(block, doc, check_tiling=False)
 
 
 # ---------------------------------------------------------------------------
 # link_blocks — automatic adjacency linking between stacked blocks
 # ---------------------------------------------------------------------------
+
+
+def _split_roofs_for_links(
+    doc: AnyIDFDocument, adjacencies: list[HorizontalAdjacency], modified: list[IDFObject]
+) -> dict[int, IDFObject]:
+    """Split each roof under all of its floors; return the ceiling piece for each adjacency (by id)."""
+    ceiling_for: dict[int, IDFObject] = {}
+    # Group the adjacencies by roof surface so each roof is split under all
+    # of its overlapping floors in one step.  Splitting one region at a time
+    # would cut the remainder around the first region before the others are
+    # known, and a later region could then straddle two remainder pieces.
+    by_roof: dict[int, list[HorizontalAdjacency]] = {}
+    for adj in adjacencies:
+        by_roof.setdefault(id(adj.roof_surface), []).append(adj)
+    for group in by_roof.values():
+        roof = group[0].roof_surface
+        ceilings, remaining = split_horizontal_surface_by_regions(doc, roof, [adj.intersection for adj in group])
+        if not remaining:
+            # The floors above cover the whole roof; the split pieces replace it.
+            doc.remove(roof)
+        for new_ceiling, adj in zip(ceilings, group, strict=True):
+            ceiling_for[id(adj)] = new_ceiling
+        modified.extend(remaining)
+    return ceiling_for
+
+
+def _split_floors_for_links(
+    doc: AnyIDFDocument, adjacencies: list[HorizontalAdjacency], modified: list[IDFObject]
+) -> dict[int, IDFObject]:
+    """Split each floor over all of its roofs; return the floor piece for each adjacency (by id).
+
+    Every ceiling piece then has a floor piece of its own, and the part of the floor over no roof
+    (an overhang) keeps its outdoor exposure.
+    """
+    floor_for: dict[int, IDFObject] = {}
+    by_floor: dict[int, list[HorizontalAdjacency]] = {}
+    for adj in adjacencies:
+        by_floor.setdefault(id(adj.floor_surface), []).append(adj)
+    for group in by_floor.values():
+        floor = group[0].floor_surface
+        if len(group) == 1 and group[0].intersection_area >= calculate_surface_area(floor) - 0.01:
+            floor_for[id(group[0])] = floor
+            continue
+        try:
+            pieces, remaining = split_horizontal_surface_by_regions(doc, floor, [adj.intersection for adj in group])
+        except ValueError:
+            warnings.warn(
+                f"link_blocks: floor {floor.name!r} lies over {len(group)} roof regions or overhangs its roof, "
+                "but could not be split (concave overlap); it was linked to one roof region only",
+                UserWarning,
+                stacklevel=3,
+            )
+            floor_for[id(group[-1])] = floor
+            continue
+        if not remaining:
+            doc.remove(floor)
+        for piece, adj in zip(pieces, group, strict=True):
+            floor_for[id(adj)] = piece
+        modified.extend(remaining)
+    return floor_for
 
 
 @overload
@@ -1436,53 +1583,8 @@ def link_blocks(
         return []
 
     modified: list[IDFObject] = []
-    ceiling_for: dict[int, IDFObject] = {}
-    floor_for: dict[int, IDFObject] = {}
-
-    # Group the adjacencies by roof surface so each roof is split under all
-    # of its overlapping floors in one step.  Splitting one region at a time
-    # would cut the remainder around the first region before the others are
-    # known, and a later region could then straddle two remainder pieces.
-    by_roof: dict[int, list[HorizontalAdjacency]] = {}
-    for adj in adjacencies:
-        by_roof.setdefault(id(adj.roof_surface), []).append(adj)
-    for group in by_roof.values():
-        roof = group[0].roof_surface
-        ceilings, remaining = split_horizontal_surface_by_regions(doc, roof, [adj.intersection for adj in group])
-        if not remaining:
-            # The floors above cover the whole roof; the split pieces replace it.
-            doc.remove(roof)
-        for new_ceiling, adj in zip(ceilings, group, strict=True):
-            ceiling_for[id(adj)] = new_ceiling
-        modified.extend(remaining)
-
-    # Split each floor the same way, so every ceiling piece has a floor piece of its own and the
-    # part of the floor over no roof (an overhang) keeps its outdoor exposure.
-    by_floor: dict[int, list[HorizontalAdjacency]] = {}
-    for adj in adjacencies:
-        by_floor.setdefault(id(adj.floor_surface), []).append(adj)
-    for group in by_floor.values():
-        floor = group[0].floor_surface
-        floor_area = calculate_surface_area(floor)
-        if len(group) == 1 and group[0].intersection_area >= floor_area - 0.01:
-            floor_for[id(group[0])] = floor
-            continue
-        try:
-            pieces, remaining = split_horizontal_surface_by_regions(doc, floor, [adj.intersection for adj in group])
-        except ValueError:
-            warnings.warn(
-                f"link_blocks: floor {floor.name!r} lies over {len(group)} roof regions or overhangs its roof, "
-                "but could not be split (concave overlap); it was linked to one roof region only",
-                UserWarning,
-                stacklevel=2,
-            )
-            floor_for[id(group[-1])] = floor
-            continue
-        if not remaining:
-            doc.remove(floor)
-        for piece, adj in zip(pieces, group, strict=True):
-            floor_for[id(adj)] = piece
-        modified.extend(remaining)
+    ceiling_for = _split_roofs_for_links(doc, adjacencies, modified)
+    floor_for = _split_floors_for_links(doc, adjacencies, modified)
 
     for adj in adjacencies:
         ceiling = ceiling_for[id(adj)]

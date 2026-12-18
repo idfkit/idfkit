@@ -73,9 +73,7 @@ create_block(
     zoning=ZoningScheme.CUSTOM,
     custom_zones=[
         ZoneFootprint(name_suffix="MeetingRoom", polygon=[(0, 0), (10, 0), (10, 10), (0, 10)]),
-        ZoneFootprint(
-            name_suffix="OpenPlan", polygon=[(10, 0), (50, 0), (50, 30), (10, 30), (10, 10), (0, 10), (0, 0)]
-        ),
+        ZoneFootprint(name_suffix="OpenPlan", polygon=[(10, 0), (50, 0), (50, 30), (0, 30), (0, 10), (10, 10)]),
     ],
 )
 # --8<-- [end:zoning-schemes]

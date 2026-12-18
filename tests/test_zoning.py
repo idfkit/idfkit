@@ -1680,3 +1680,81 @@ class TestCorePerimeterFallbackIsLoud:
         with pytest.warns(UserWarning, match="single zone"):
             create_block(doc, "Thin", footprint_rectangle(40, 9), 3.0, zoning=ZoningScheme.CORE_PERIMETER)
         assert len(doc["Zone"]) == 1
+
+
+# =========================================================================
+# CUSTOM zoning: T-junctions, misuse, tiling
+# =========================================================================
+
+
+class TestCustomZoningGaps:
+    _WEST = ZoneFootprint("West", [(0, 0), (10, 0), (10, 10), (0, 10)])
+    _EAST = ZoneFootprint("East", [(10, 0), (20, 0), (20, 10), (10, 10)])
+
+    def test_custom_zones_without_custom_zoning_raise(self) -> None:
+        doc = new_document()
+        with pytest.raises(ValueError, match="custom_zones"):
+            create_block(doc, "C", footprint_rectangle(20, 10), 3.0, custom_zones=[self._WEST, self._EAST])
+
+    def test_t_junction_walls_are_matched(self) -> None:
+        zones = [
+            self._WEST,
+            ZoneFootprint("EastS", [(10, 0), (20, 0), (20, 5), (10, 5)]),
+            ZoneFootprint("EastN", [(10, 5), (20, 5), (20, 10), (10, 10)]),
+        ]
+        doc = new_document()
+        create_block(doc, "T", footprint_rectangle(20, 10), 3.0, zoning=ZoningScheme.CUSTOM, custom_zones=zones)
+        on_x10 = []
+        for s in doc["BuildingSurface:Detailed"]:
+            poly = get_surface_coords(s)
+            if s.surface_type == "Wall" and poly is not None and {round(v.x, 6) for v in poly.vertices} == {10.0}:
+                on_x10.append(s)
+        assert on_x10
+        for s in on_x10:
+            assert s.outside_boundary_condition == "Surface", s.name
+            other = doc.getobject("BuildingSurface:Detailed", s.outside_boundary_condition_object)
+            assert other is not None
+            assert other.outside_boundary_condition_object == s.name
+            assert _close(calculate_surface_area(other), calculate_surface_area(s))
+
+    def test_zones_not_tiling_the_footprint_warn(self) -> None:
+        doc = new_document()
+        with pytest.warns(UserWarning, match="footprint"):
+            create_block(
+                doc,
+                "D",
+                footprint_rectangle(100, 100),
+                3.0,
+                zoning=ZoningScheme.CUSTOM,
+                custom_zones=[self._WEST, self._EAST],
+            )
+
+    def test_tiling_zones_do_not_warn(self) -> None:
+        import warnings
+
+        doc = new_document()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            create_block(
+                doc,
+                "D",
+                footprint_rectangle(20, 10),
+                3.0,
+                zoning=ZoningScheme.CUSTOM,
+                custom_zones=[self._WEST, self._EAST],
+            )
+
+
+class TestAirBoundaryWithOtherExisting:
+    def test_walls_never_point_at_a_missing_air_boundary(self) -> None:
+        doc = new_document()
+        doc.add("Construction:AirBoundary", "Open Plan AB", validate=False)
+        create_block(doc, "B", footprint_rectangle(30, 20), 3.0, zoning=ZoningScheme.CORE_PERIMETER, air_boundary=True)
+        names = {
+            s.construction_name
+            for s in doc["BuildingSurface:Detailed"]
+            if s.surface_type == "Wall" and s.outside_boundary_condition == "Surface"
+        }
+        assert names
+        for name in names:
+            assert doc.getobject("Construction:AirBoundary", name) is not None
