@@ -1031,7 +1031,7 @@ class MissingDesignDaysError(NoDesignDaysError):
         self.available: list[DesignDayType] = list(available)
         self.station_name = station_name
         self.ddy_path = ddy_path
-        self.nearby_suggestions = []
+        self.nearby_suggestions: list[str] = []
 
         source = f"'{station_name}'" if station_name else f"'{ddy_path}'" if ddy_path else "the DDY file"
         msg = (
@@ -1041,3 +1041,25 @@ class MissingDesignDaysError(NoDesignDaysError):
             "The model was not changed; request a percentile the file has."
         )
         IdfKitError.__init__(self, msg)
+
+    def __reduce__(
+        self,
+    ) -> tuple[
+        Callable[..., MissingDesignDaysError],
+        tuple[list[DesignDayType], list[DesignDayType], str | None, str | None],
+        dict[str, Any],
+    ]:
+        # The keyword-only arguments do not survive the default exception pickling, which calls
+        # the class with self.args, the message.
+        return (
+            _make_missing_design_days,
+            (self.missing, self.available, self.station_name, self.ddy_path),
+            {"nearby_suggestions": self.nearby_suggestions},
+        )
+
+
+def _make_missing_design_days(
+    missing: list[DesignDayType], available: list[DesignDayType], station_name: str | None, ddy_path: str | None
+) -> MissingDesignDaysError:
+    """Rebuild a pickled [MissingDesignDaysError][idfkit.exceptions.MissingDesignDaysError]."""
+    return MissingDesignDaysError(missing, available, station_name=station_name, ddy_path=ddy_path)

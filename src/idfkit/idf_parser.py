@@ -188,12 +188,14 @@ _CST_OBJECT_RE = re.compile(
     r"(?:![^\n]*\n?)"  # Alt 1: comment line (no capture group)
     r"|"
     r"("  # Alt 2: object (capture group 1)
-    r"[A-Za-z][A-Za-z0-9:_ \t-]*\s*"  #   Type name
-    # The first comma, then fields with inline comments, then the semicolon, as an unrolled loop.
-    # The earlier nested form backtracked exponentially on an unterminated tail, as `_OBJECT_PATTERN`
-    # did (idfkit#187). A comment not ending in a newline runs to the end of the text, so no `;` can
-    # follow it anyway. With no comma it is an object with no fields, ``Output:VariableDictionary;``.
-    r"(?:,[^;!]*(?:![^\n]*\n[^;!]*)*)?;"
+    # The type name, the first comma, then fields with inline comments, then the semicolon, as an
+    # unrolled loop. The earlier nested form backtracked exponentially on an unterminated tail, as
+    # `_OBJECT_PATTERN` did (idfkit#187). A comment not ending in a newline runs to the end of the
+    # text, so no `;` can follow it anyway.
+    r"(?:[A-Za-z][A-Za-z0-9:_ \t-]*\s*,[^;!]*(?:![^\n]*\n[^;!]*)*"
+    # Or an object with no fields, ``Output:VariableDictionary;``: a type with no space in it, as
+    # `_FIELDLESS_TYPE_PATTERN` reads one, so ``Zone Z0;`` (a type missing its comma) is no object.
+    r"|(?P<fieldless>[A-Za-z][A-Za-z0-9:_/\-]*)\s*);"
     r"[^\n]*"  #   Trailing inline comment on semicolon line
     r"[\r\n]*"  #   Trailing newlines
     r")",
@@ -201,7 +203,22 @@ _CST_OBJECT_RE = re.compile(
 
 # Extracts the type name from a CST object node: everything before the first
 # comma that is not inside a leading comment.
-_CST_TYPE_NAME_RE = re.compile(r"^(?:![^\n]*\n)*([^;!,\n]*)[,;]", re.MULTILINE)
+_CST_TYPE_NAME_RE = re.compile(r"^(?:![^\n]*\n)*([^;!,\n]*)([,;])", re.MULTILINE)
+
+
+def _excerpt(text: str, *, cut: bool = False) -> str:
+    """*text* as a finding quotes it: runs of whitespace as one space, cut after ``_UNTERMINATED_EXCERPT`` characters.
+
+    *cut* marks *text* as the head of a longer text, so the excerpt ends in ``...`` anyway. Text
+    that is only whitespace, such as a no-break space, would quote as nothing; its characters are
+    escaped instead (``\\xa0``), so the finding shows what it is about.
+    """
+    excerpt = " ".join(text.split())
+    if not excerpt and text.strip(" \t\r\n"):
+        excerpt = text.strip(" \t\r\n").encode("unicode_escape").decode("ascii")
+    if cut or len(excerpt) > _UNTERMINATED_EXCERPT:
+        excerpt = excerpt[:_UNTERMINATED_EXCERPT] + "..."
+    return excerpt
 
 
 def _fieldless_object(obj_type: str, pc: ParsingCache | None) -> IDFObject:
@@ -746,7 +763,9 @@ class IDFParser:
         end = content.rfind(b";") + 1
 
         # The end of the text read so far: what lies between it and the next match was not matched.
-        scanned = 0
+        # A UTF-8 byte-order mark left in the text by a codec that does not drop it (``latin-1``,
+        # ``cp1252``) is blank, as EnergyPlus 24.1.0 reads it.
+        scanned = len(_UTF8_BOM) if content.startswith(_UTF8_BOM) else 0
         for match in _OBJECT_PATTERN.finditer(content, 0, end):
             match_offset = match.start(1)
             if match_offset > scanned:
@@ -885,10 +904,13 @@ class IDFParser:
             doc._adopt(_fieldless_object(obj_type, pc))  # pyright: ignore[reportPrivateUsage]
             return
 
-        excerpt = " ".join(decoded.split())
-        if len(excerpt) > _UNTERMINATED_EXCERPT:
-            excerpt = excerpt[:_UNTERMINATED_EXCERPT] + "..."
-        message = f'Text outside any object: "{excerpt}" (missing "," after the object type?)'
+        excerpt = _excerpt(decoded)
+        if decoded.isspace():
+            # A no-break space (``\xa0``) or another space outside ASCII: EnergyPlus 24.1.0 does not
+            # read it as blank, but as the start of the next object's type, which it then refuses.
+            message = f'Text outside any object: "{excerpt}" (a space character EnergyPlus does not read as blank)'
+        else:
+            message = f'Text outside any object: "{excerpt}" (missing "," after the object type?)'
         if self._strict_parsing:
             self._raise_parse_error(content, offset, message)
         logger.warning("Skipping %s", message)
@@ -914,9 +936,7 @@ class IDFParser:
         obj_type = type_match.group(1).decode(encoding, errors="replace").strip() if type_match else None
         # Only a few bytes per quoted character are needed; the tail may be most of the file.
         head = stripped[: _UNTERMINATED_EXCERPT * 8].decode(encoding, errors="replace")
-        excerpt = " ".join(head.split())
-        if len(excerpt) > _UNTERMINATED_EXCERPT or len(stripped) > _UNTERMINATED_EXCERPT * 8:
-            excerpt = excerpt[:_UNTERMINATED_EXCERPT] + "..."
+        excerpt = _excerpt(head, cut=len(stripped) > _UNTERMINATED_EXCERPT * 8)
         message = f'Unterminated object near "{excerpt}" (missing ";")'
 
         if self._strict_parsing:
@@ -1455,6 +1475,12 @@ def _build_idf_cst(text: str) -> DocumentCST:
     for m in _CST_OBJECT_RE.finditer(text):
         if m.group(1) is None:
             continue  # Comment match — will be part of surrounding text node
+        if m.group("fieldless") is not None:
+            # The parser reads ``Type;`` as an object only when it stands alone between objects;
+            # the ``Z0;`` of ``Zone Z0;`` is the tail of text it skipped, which stays text here.
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            if text[max(pos, line_start) : m.start()].strip():
+                continue
         if m.start() > pos:
             nodes.append(CSTNode(text=text[pos : m.start()]))
         nodes.append(CSTNode(text=m.group(1)))
@@ -1541,4 +1567,7 @@ def _cst_node_type_name(node: CSTNode) -> str | None:
     if m is None:
         return None
     name = m.group(1).strip()
+    if m.group(2) == ";" and _FIELDLESS_TYPE_PATTERN.fullmatch(name.encode("ascii", "replace")) is None:
+        # ``Zone Z0;`` is text the parser skipped, not an object with no fields: see `_CST_OBJECT_RE`.
+        return None
     return name or None

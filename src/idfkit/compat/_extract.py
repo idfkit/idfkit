@@ -182,6 +182,26 @@ def _is_object_type(key: str, version: tuple[int, int, int]) -> bool:
     return get_schema(version).resolve_type_name(key) is not None
 
 
+@lru_cache(maxsize=4096)
+def _eppy_alias_key(keyword: str, obj_type: str, version: tuple[int, int, int]) -> str | None:
+    """The field ``newidfobject()`` reads *keyword* as through eppy's spellings, or ``None``.
+
+    The same lookup the method makes at run time: a key in idfkit's spelling that the type does
+    not have is tried as eppy's punctuation-free one (``ufactor`` is ``u_factor``,
+    ``vertex_1_xcoordinate`` is the first vertex's ``vertex_x_coordinate``). ``None`` when the
+    key is already a field of the type, or when no eppy spelling matches it either.
+    """
+    from .._eppy_names import resolve_eppy_key
+    from ..schema import get_schema
+
+    schema = get_schema(version)
+    canonical = schema.resolve_type_name(obj_type)
+    pc = schema.get_parsing_cache(canonical) if canonical is not None else None
+    if pc is None or keyword in pc.known_keys:
+        return None
+    return resolve_eppy_key(keyword, pc.eppy_aliases, pc.ext_field_names)
+
+
 def _call_name(node: ast.Call) -> str | None:
     func = node.func
     if isinstance(func, ast.Name):
@@ -542,8 +562,9 @@ class _LiteralVisitor(ast.NodeVisitor):
 
         Its keywords take eppy's spelling (``Specific_Heat``) as well as idfkit's; only those
         already in idfkit's spelling are checked as field names (``C006``), since eppy's
-        punctuation-free aliases are resolved at run time. It does not validate by default, so
-        its choice values are reported only as ``C002``.
+        punctuation-free aliases are resolved at run time. A lowercase keyword can be one of those
+        aliases too (``ufactor``): one the newest target resolves is not reported. It does not
+        validate by default, so its choice values are reported only as ``C002``.
         """
         if not node.args:
             return
@@ -574,6 +595,10 @@ class _LiteralVisitor(ast.NodeVisitor):
                 continue
             python_spelling = kw.arg.islower()
             field = kw.arg if python_spelling else _eppy_field(kw.arg)
+            if python_spelling and (alias := _eppy_alias_key(kw.arg, obj_type, self._version)) is not None:
+                # eppy's spelling in lowercase, which newidfobject() resolves as it runs.
+                field = alias
+                python_spelling = False
             if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
                 self.literals.append(
                     ExtractedLiteral(
@@ -599,6 +624,7 @@ class _LiteralVisitor(ast.NodeVisitor):
                         obj_type=obj_type,
                         receiver=receiver_text,
                         releases=releases,
+                        call="newidfobject",
                         in_idfkit_add=True,
                         keyword=True,
                     )

@@ -665,7 +665,9 @@ def _check_field_name(
     _report_add_literal(
         literal,
         f"Field '{literal.value}' is not a field of {_type_spelling(obj_type, scope)} in any target version",
-        "add() refuses it, with or without validate=False",
+        "newidfobject() refuses it"
+        if literal.call == "newidfobject"
+        else "add() refuses it, with or without validate=False",
         suggestion,
         filename,
         out,
