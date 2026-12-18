@@ -1024,12 +1024,12 @@ class TestResolveSurfacesNoneCoords:
                 ],
             },
         )
+        # With no base surface there is no zone frame to place it in, so it is not drawn and the
+        # scene reports it, rather than drawing it in the world frame without saying so.
         surfaces = _surfaces(doc)
-        shading = [s for s in surfaces if s.is_shading]
-        assert len(shading) == 1
-        # No transform - parent_obj is None
-        xs = [v.x for v in shading[0].polygon.vertices]
-        assert min(xs) == pytest.approx(0.0)
+        assert [s for s in surfaces if s.is_shading] == []
+        (unresolved,) = get_scene(doc).unresolved
+        assert (unresolved.name, unresolved.reason) == ("ZoneShade1", "base-surface-not-found")
 
 
 class TestResolveSurfacesFenestrationEdgeCases:

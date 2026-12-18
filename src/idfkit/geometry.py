@@ -944,16 +944,12 @@ def _zone_surfaces(doc: AnyIDFDocument, zone: str | IDFObject, *, caller: str = 
     for object_type in _ZONE_SURFACE_TYPES:
         if object_type not in doc:
             continue
-        found.extend(
-            s for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key
-        )
+        found.extend(s for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key)
     skipped: dict[str, int] = {}
     for object_type in _SIMPLE_ZONE_SURFACE_TYPES:
         if object_type not in doc:
             continue
-        count = sum(
-            1 for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key
-        )
+        count = sum(1 for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key)
         if count:
             skipped[object_type] = count
     if skipped:

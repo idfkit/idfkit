@@ -139,7 +139,7 @@ def counter_clockwise_footprint(
         >>> counter_clockwise_footprint([(0, 0), (0, 2), (3, 2), (3, 0)])
         [(0, 0), (3, 0), (3, 2), (0, 2)]
     """
-    fp = _drop_repeated_vertices([(float(x), float(y)) for x, y in footprint])
+    fp = _drop_repeated_vertices(list(footprint))
     if len(fp) < 3:
         msg = f"{what} must have at least 3 vertices, got {len(fp)} distinct"
         raise ValueError(msg)

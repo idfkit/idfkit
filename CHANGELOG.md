@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `create_block` and `ZonedBlock` raise `ValueError` for `custom_zones` without
+  `zoning=ZoningScheme.CUSTOM`, where they were ignored; pass the CUSTOM scheme (PR-TBD).
+- **Breaking:** `set_wwr(orientation=...)` selects walls by the direction they face in the world, applying
+  `Building.north_axis`, zone relative north and clockwise vertex entry, so a rotated model may glaze
+  other walls (PR-TBD).
+
+### Fixed
+
+- `set_wwr` made each window `wwr` times its wall's area and inside it on gable and triangular walls,
+  warning where none fits; it left non-exterior walls and doors alone and replaced simplified `Window`
+  objects instead of adding beside them (PR-TBD).
+- `link_blocks` split the upper floor too, so a floor over several roofs links reciprocally and an
+  overhang stays `Outdoors`; a fully covered roof is no longer left exposed, and overlaps it cannot link
+  warn (PR-TBD).
+- `CORE_PERIMETER` zoning warned when it fell back to one zone, and zoned footprints with a closing
+  vertex, repeated vertices or collinear vertices, which collapsed or made zero-area walls (PR-TBD).
+- `CUSTOM` zoning matched walls at T-junctions and warned when the zones do not tile the footprint;
+  `air_boundary=True` created its `"Air Boundary"` construction when another one existed (PR-TBD).
+- `get_scene` reported a `Shading:Zone:Detailed` whose base surface is missing as unresolved
+  (`base-surface-not-found`) instead of placing it in the world frame (PR-TBD).
+- Zone floor area, ceiling area, height and volume read `Wall:Detailed`, `Floor:Detailed` and
+  `RoofCeiling:Detailed`; an open shell's volume warns and is floor area times height (PR-TBD).
+- `rotate_building`, `scale_building` and `bounding_box` warned in `Relative` models whose zones have an
+  origin or relative north, which they do not transform (PR-TBD).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
