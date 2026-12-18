@@ -1135,10 +1135,10 @@ class TestDaylightSaving:
     def test_dst_starts_and_ends_on_whole_days(self) -> None:
         """EnergyPlus applies DST from the start date's first hour through the end date's last hour."""
         occ = _compact_named(_dst_doc(), "Occ")
-        assert values(occ, year=2024, start_date=(3, 9), end_date=(3, 9))[7] == 0.0
-        assert values(occ, year=2024, start_date=(3, 10), end_date=(3, 10))[7] == 1.0  # 2nd Sunday
-        assert values(occ, year=2024, start_date=(11, 3), end_date=(11, 3))[7] == 1.0  # 1st Sunday
-        assert values(occ, year=2024, start_date=(11, 4), end_date=(11, 4))[7] == 0.0
+        assert values(occ, year=2023, start_date=(3, 11), end_date=(3, 11))[7] == 0.0
+        assert values(occ, year=2023, start_date=(3, 12), end_date=(3, 12))[7] == 1.0  # 2nd Sunday
+        assert values(occ, year=2023, start_date=(11, 5), end_date=(11, 5))[7] == 1.0  # 1st Sunday
+        assert values(occ, year=2023, start_date=(11, 6), end_date=(11, 6))[7] == 0.0
 
     def test_last_hour_reads_the_next_days_first_hour(self) -> None:
         doc = _dst_doc()
@@ -1147,17 +1147,35 @@ class TestDaylightSaving:
             "Sat",
             ["Through: 12/31", "For: Saturday", "Until: 24:00", "5", "For: AllOtherDays", "Until: 24:00", "1"],
         )
+        week = values(_compact_named(doc, "Sat"), year=2024, start_date=(7, 5), end_date=(7, 6))
+        assert week[22] == 1.0
+        assert week[23] == 5.0  # Friday 23:00 standard is Saturday 00:00 daylight
+
+    def test_last_hour_of_the_run_keeps_its_own_day_type(self) -> None:
+        """On the last day of a run EnergyPlus 24.1.0 reads the next date with the last day's own day type.
+
+        Measured: a run ending on Friday Jul 7 2023 gave its last hour Friday's value, not Saturday's.
+        """
+        doc = _dst_doc()
+        _compact(
+            doc,
+            "Sat",
+            ["Through: 12/31", "For: Saturday", "Until: 24:00", "5", "For: AllOtherDays", "Until: 24:00", "1"],
+        )
         friday = values(_compact_named(doc, "Sat"), year=2024, start_date=(7, 5), end_date=(7, 5))
-        assert friday[22] == 1.0
-        assert friday[23] == 5.0  # Friday 23:00 standard is Saturday 00:00 daylight
+        assert friday[23] == 1.0
 
     def test_sub_hourly_timesteps_shift_by_an_hour(self) -> None:
         july = values(_compact_named(_dst_doc(), "Occ"), year=2024, timestep=4, start_date=(7, 1), end_date=(7, 1))
         assert july[4 * 7 - 1] == 0.0
         assert july[4 * 7] == 1.0
 
-    def test_southern_hemisphere_wraps_the_year(self) -> None:
-        """A DST period from October to April covers New Year; Dec 31 23:00 reads Jan 1 (a holiday)."""
+    def test_southern_hemisphere_year_end(self) -> None:
+        """Dec 31's last hour reads Jan 1 of the same year, with Dec 31's own day type.
+
+        Measured with EnergyPlus 24.1.0 (`south_2023` in test_energyplus_dst_parity.py): a holiday on
+        Jan 1 is not applied to Dec 31 23:00, while a `Through: 1/1` block is.
+        """
         doc = _dst_doc(start="10/6", end="4/7")
         doc.add("RunPeriodControl:SpecialDays", "NewYear", start_date="1/1", duration=1, special_day_type="Holiday")
         _compact(
@@ -1165,12 +1183,53 @@ class TestDaylightSaving:
             "Hol",
             ["Through: 12/31", "For: Holiday", "Until: 24:00", "9", "For: AllOtherDays", "Until: 24:00", "1"],
         )
-        sched = _compact_named(doc, "Hol")
-        dec31 = values(sched, year=2024, start_date=(12, 31), end_date=(12, 31))
-        assert dec31[22] == 1.0
-        assert dec31[23] == 9.0
-        assert evaluate(sched, datetime(2024, 12, 31, 23, 30)) == 9.0
+        _compact(
+            doc,
+            "Dated",
+            [
+                "Through: 1/1",
+                "For: AllDays",
+                "Until: 24:00",
+                "7",
+                "Through: 12/31",
+                "For: AllDays",
+                "Until: 24:00",
+                "1",
+            ],
+        )
+        hol = _compact_named(doc, "Hol")
+        dec31 = values(hol, year=2024, start_date=(12, 31), end_date=(12, 31))
+        assert dec31[22:] == [1.0, 1.0]
+        assert evaluate(hol, datetime(2024, 12, 31, 23, 30)) == 1.0
+        dated = _compact_named(doc, "Dated")
+        assert values(dated, year=2024, start_date=(12, 31), end_date=(12, 31))[22:] == [1.0, 7.0]
+        assert evaluate(dated, datetime(2024, 12, 31, 23, 30)) == 7.0
+        assert len(values(dated, year=2024)) == 8784
         assert values(_compact_named(doc, "Occ"), year=2024, start_date=(1, 15), end_date=(1, 15))[7] == 1.0
+
+    def test_feb_28_of_a_common_year_reads_feb_29(self) -> None:
+        """EnergyPlus's calendar has a Feb 29 every year: Feb 28's last hour reads it, with Mar 1's day type."""
+        doc = _dst_doc(start="10/6", end="4/7")
+        doc.add("RunPeriodControl:SpecialDays", "March", start_date="3/1", duration=1, special_day_type="Holiday")
+        _compact(
+            doc,
+            "Leap",
+            [
+                *("Through: 2/28", "For: AllDays", "Until: 24:00", "1"),
+                *("Through: 2/29", "For: Holiday", "Until: 24:00", "8", "For: AllOtherDays", "Until: 24:00", "6"),
+                *("Through: 12/31", "For: AllDays", "Until: 24:00", "2"),
+            ],
+        )
+        feb28 = values(_compact_named(doc, "Leap"), year=2023, start_date=(2, 28), end_date=(3, 1))
+        assert feb28[22:25] == [1.0, 8.0, 2.0]
+
+    @pytest.mark.parametrize("day_type", ["holiday", "customday1", "customday2"])
+    def test_special_day_type_overrides_are_shifted(self, day_type: str) -> None:
+        """A run whose every day is a Holiday (or custom day) is shifted like any other (EnergyPlus 24.1.0)."""
+        occ = _compact_named(_dst_doc(), "Occ")
+        july = values(occ, year=2024, start_date=(7, 1), end_date=(7, 1), day_type=day_type)
+        assert july[7] == 1.0
+        assert evaluate(occ, datetime(2024, 7, 1, 7, 30), day_type=day_type) == 1.0
 
     def test_evaluate_reads_one_hour_ahead(self) -> None:
         occ = _compact_named(_dst_doc(), "Occ")
@@ -1214,14 +1273,20 @@ class TestDaylightSaving:
 
 
 class TestDesignDaySpecialDays:
-    """RunPeriodControl:SpecialDays of a design-day type are not applied, and say so."""
+    """A RunPeriodControl:SpecialDays of a design-day type takes that day type's day schedule.
+
+    Measured with EnergyPlus 24.1.0: a SummerDesignDay special day gave `For: SummerDesignDay` values, and,
+    within daylight saving time, was shifted like any other day.
+    """
 
     @staticmethod
-    def _schedule() -> IDFObject:
+    def _schedule(dst: bool = False) -> IDFObject:
         doc = new_document(version=(24, 1, 0))
         doc.add(
             "RunPeriodControl:SpecialDays", "SDD", start_date="7/15", duration=1, special_day_type="SummerDesignDay"
         )
+        if dst:
+            doc.add("RunPeriodControl:DaylightSavingTime", start_date="3/1", end_date="11/1")
         _compact(
             doc,
             "C",
@@ -1229,15 +1294,17 @@ class TestDesignDaySpecialDays:
         )
         return _compact_named(doc, "C")
 
-    def test_values_warn_on_a_design_day_special_day(self) -> None:
-        with pytest.warns(UserWarning, match=r"'SDD'.*SummerDesignDay.*7/15|SummerDesignDay.*'SDD'"):
-            result = values(self._schedule(), year=2024, start_date=(7, 15), end_date=(7, 15))
-        assert result == [1.0] * 24
-
-    def test_evaluate_warns_on_a_design_day_special_day(self) -> None:
-        with pytest.warns(UserWarning, match="SummerDesignDay"):
-            evaluate(self._schedule(), datetime(2024, 7, 15, 12))
+    @pytest.mark.filterwarnings("error")
+    def test_values_apply_a_design_day_special_day(self) -> None:
+        result = values(self._schedule(), year=2024, start_date=(7, 14), end_date=(7, 16))
+        assert result == [1.0] * 24 + [9.0] * 24 + [1.0] * 24
 
     @pytest.mark.filterwarnings("error")
-    def test_no_warning_outside_the_special_day(self) -> None:
-        values(self._schedule(), year=2024, start_date=(7, 16), end_date=(7, 16))
+    def test_evaluate_applies_a_design_day_special_day(self) -> None:
+        assert evaluate(self._schedule(), datetime(2024, 7, 15, 12)) == 9.0
+        assert evaluate(self._schedule(), datetime(2024, 7, 16, 12)) == 1.0
+
+    def test_a_design_day_special_day_is_shifted_by_dst(self) -> None:
+        result = values(self._schedule(dst=True), year=2024, start_date=(7, 14), end_date=(7, 16))
+        assert result[23] == 9.0  # Jul 14 23:00 standard time reads Jul 15
+        assert result[24 + 23] == 1.0

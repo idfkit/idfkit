@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal
 from unittest.mock import MagicMock
 
 import pytest
 
+from idfkit import IDFDocument, new_document
+from idfkit.objects import IDFObject
+from idfkit.schedules.errors import MalformedScheduleError
+from idfkit.schedules.evaluate import values
 from idfkit.schedules.types import DayType, Interpolation
 from idfkit.schedules.year import (
     _find_week_for_date,
@@ -400,14 +405,14 @@ class TestEvaluateYear:
             evaluate_year(year_obj, datetime(2024, 6, 15, 12, 0), doc)
 
     def test_date_out_of_range(self) -> None:
-        """Date not covered by any range returns ("", None) which raises."""
+        """A year with uncovered days is refused, as EnergyPlus refuses it ("has missing days")."""
         year_obj = _make_year_obj([("WeekSched", "6", "1", "8", "31")])
         doc = MagicMock()
         doc.__getitem__.return_value = []
         doc.get_collection.return_value = []
 
-        with pytest.raises(ValueError, match="Week schedule not found"):
-            evaluate_year(year_obj, datetime(2024, 1, 15, 12, 0), doc)
+        with pytest.raises(MalformedScheduleError, match="missing days"):
+            evaluate_year(year_obj, datetime(2024, 6, 15, 12, 0), doc)
 
     def test_with_week_compact(self) -> None:
         """evaluate_year dispatches to evaluate_week_compact for Week:Compact."""
@@ -542,3 +547,79 @@ class TestEvaluateYear:
             interpolation=Interpolation.NO,
         )
         assert result == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Day coverage, measured with EnergyPlus 24.1.0 (runs in `tests/schedules/test_energyplus_dst_parity.py`
+# and one-off models: a Schedule:Year with a gap stops EnergyPlus with "has missing days in its schedule
+# pointers", one with overlapping ranges with "has overlapping days in its schedule pointers")
+# ---------------------------------------------------------------------------
+
+
+def _year_doc(*ranges: tuple[str, int, int, int, int]) -> tuple[IDFDocument[Literal[True]], IDFObject]:
+    doc = new_document(version=(24, 1, 0))
+    for week, value in (("WA", 1.0), ("WB", 2.0), ("WC", 3.0)):
+        doc.add("Schedule:Constant", f"D_{week}", hourly_value=value)
+        doc.add("Schedule:Week:Daily", week, {f"{day}_schedule_day_name": f"D_{week}" for day in _WEEK_DAILY_DAYS})
+    year = doc.add(
+        "Schedule:Year",
+        "Y",
+        schedule_weeks=[
+            {"schedule_week_name": w, "start_month": sm, "start_day": sd, "end_month": em, "end_day": ed}
+            for w, sm, sd, em, ed in ranges
+        ],
+    )
+    return doc, year
+
+
+_WEEK_DAILY_DAYS = (
+    "sunday",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "holiday",
+    "summerdesignday",
+    "winterdesignday",
+    "customday1",
+    "customday2",
+)
+
+
+class TestYearCoverage:
+    """Schedule:Year days are numbered on a leap-year calendar, as in EnergyPlus."""
+
+    def test_a_range_ending_feb_29_evaluates_in_a_common_year(self) -> None:
+        _, year = _year_doc(("WA", 1, 1, 2, 29), ("WB", 3, 1, 12, 31))
+        result = values(year, year=2025)
+        assert len(result) == 8760
+        assert result[24 * 58] == 1.0  # Feb 28
+        assert result[24 * 59] == 2.0  # Mar 1
+
+    def test_feb_29_left_out_gets_the_feb_28_week(self) -> None:
+        """EnergyPlus gives an uncovered Feb 29 the week of Feb 28, without a message."""
+        _, year = _year_doc(("WA", 1, 1, 2, 28), ("WB", 3, 1, 12, 31))
+        assert values(year, year=2024, start_date=(2, 29), end_date=(2, 29)) == [1.0] * 24
+
+    def test_a_range_naming_feb_29_keeps_it(self) -> None:
+        _, year = _year_doc(("WC", 2, 29, 2, 29), ("WA", 1, 1, 2, 28), ("WB", 3, 1, 12, 31))
+        assert values(year, year=2024, start_date=(2, 29), end_date=(2, 29)) == [3.0] * 24
+
+    def test_missing_days_are_refused(self) -> None:
+        _, year = _year_doc(("WA", 1, 1, 2, 20), ("WB", 3, 1, 12, 31))
+        with pytest.raises(MalformedScheduleError, match=r"missing days.*2/21"):
+            values(year, year=2024, start_date=(6, 1), end_date=(6, 1))
+
+    def test_overlapping_days_are_refused(self) -> None:
+        _, year = _year_doc(("WA", 1, 1, 6, 30), ("WB", 6, 1, 12, 31))
+        with pytest.raises(MalformedScheduleError, match=r"overlapping days.*6/1"):
+            values(year, year=2024, start_date=(1, 1), end_date=(1, 1))
+
+    def test_a_range_across_the_new_year(self) -> None:
+        _, year = _year_doc(("WA", 11, 1, 2, 29), ("WB", 3, 1, 10, 31))
+        result = values(year, year=2023)
+        assert result[0] == 1.0
+        assert result[24 * 100] == 2.0
+        assert result[-1] == 1.0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import date, datetime
 from typing import Literal
 from unittest.mock import MagicMock
@@ -11,7 +12,7 @@ import pytest
 from idfkit import new_document
 from idfkit.document import IDFDocument
 from idfkit.schedules import evaluate, values
-from idfkit.schedules.day_types import get_applicable_day_types
+from idfkit.schedules.day_types import DayTypeAssignment, get_applicable_day_types
 from idfkit.schedules.errors import MalformedScheduleError
 from idfkit.schedules.types import (
     DAY_TYPE_ALL_OTHER_DAYS,
@@ -815,3 +816,30 @@ class TestWeekCompactEnergyPlusDayTypes:
             evaluate(week, datetime(2024, 1, 8, 10), document=doc)
         with pytest.raises(MalformedScheduleError, match=match):
             values(week, year=2024, end_date=(1, 1), document=doc)
+
+    def test_assignment_is_checked_once_per_object_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The day-type assignment is worked out once, not at every timestep, and again after a change."""
+        from idfkit.schedules import week as week_module
+
+        calls: list[int] = []
+        real = week_module.assign_day_types
+
+        def counting(fields: Iterable[set[str] | frozenset[str]]) -> DayTypeAssignment:
+            calls.append(1)
+            return real(fields)
+
+        monkeypatch.setattr(week_module, "assign_day_types", counting)
+        doc = self._doc()
+        week = doc.add(
+            "Schedule:Week:Compact",
+            "W",
+            data=[
+                {"daytype_list": "Weekdays", "schedule_day_name": "On"},
+                {"daytype_list": "AllOtherDays", "schedule_day_name": "Half"},
+            ],
+        )
+        assert values(week, year=2024, end_date=(1, 7), timestep=4, document=doc)[0] == 1.0  # Monday
+        assert len(calls) == 1
+        week.name = "W2"  # a field write bumps the object's mutation_version
+        values(week, year=2024, end_date=(1, 1), document=doc)
+        assert len(calls) == 2

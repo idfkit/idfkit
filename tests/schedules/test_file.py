@@ -547,24 +547,36 @@ class TestMalformedScheduleFile:
             _read_schedule_file(_file_obj(**{"Column Number": 2}), _fs(text), Path("test.csv"))
 
     @pytest.mark.parametrize(
-        ("fields", "n_rows", "match"),
+        ("fields", "n_rows", "short_of"),
         [
-            pytest.param({"Minutes per Item": 60}, 48, r"48 rows.*8760", id="shorter-than-a-year"),
+            pytest.param({"Minutes per Item": 60}, 48, "8760", id="shorter-than-a-year"),
             pytest.param({"Minutes per Item": 30}, 8760, "17520", id="sub-hourly-needs-two-rows-per-hour"),
             pytest.param({"Number of Hours of Data": 8784}, 8760, "8784", id="declared-8784-hours"),
-            pytest.param({}, 0, "0 rows", id="empty-file"),
         ],
     )
-    def test_too_few_rows_raises(self, fields: dict[str, object], n_rows: int, match: str) -> None:
-        """A file shorter than ``Number of Hours of Data`` at ``Minutes per Item`` needs has no value for the rest."""
-        with pytest.raises(MalformedScheduleError, match=match):
-            evaluate_schedule_file(
+    def test_too_few_rows_warns(self, fields: dict[str, object], n_rows: int, short_of: str) -> None:
+        """EnergyPlus 24.1.0 only warns on a file shorter than ``Number of Hours of Data`` ("less than specified
+        hourly values read from file") and reads the rows it has: so does idfkit."""
+        with pytest.warns(UserWarning, match=f"{n_rows} rows.*{short_of}"):
+            result = evaluate_schedule_file(
                 _file_obj(**fields),
                 datetime(2023, 1, 1),
-                _fs("\n".join(["1.0"] * n_rows)),
+                _fs("\n".join(["1.5"] * n_rows)),
                 Path("/b"),
                 ScheduleFileCache(),
             )
+        assert result == 1.5
+
+    @pytest.mark.parametrize(("n_rows", "day"), [(48, datetime(2023, 1, 3)), (0, datetime(2023, 1, 1))])
+    def test_a_day_past_the_last_row_raises(self, n_rows: int, day: datetime) -> None:
+        """Past its last row EnergyPlus reads memory the file never filled (6.9e-310 in one 24.1.0 run)."""
+        with pytest.warns(UserWarning), pytest.raises(MalformedScheduleError, match="no data for 1/"):
+            evaluate_schedule_file(_file_obj(), day, _fs("\n".join(["1.0"] * n_rows)), Path("/b"), ScheduleFileCache())
+
+    def test_byte_order_mark_is_not_part_of_the_first_value(self) -> None:
+        """A UTF-8 file saved with a byte order mark: EnergyPlus 24.1.0 reads its first row as a number."""
+        result = _read_schedule_file(_file_obj(), _fs("\ufeff1.5\n2.0"), Path("test.csv"))
+        assert result == [1.5, 2.0]
 
     def test_minutes_per_item_must_divide_the_hour(self) -> None:
         """EnergyPlus refuses a ``Minutes per Item`` that does not divide 60."""
@@ -573,8 +585,8 @@ class TestMalformedScheduleFile:
             evaluate_schedule_file(obj, datetime(2023, 1, 1), _fs("1.0"), Path("/b"), ScheduleFileCache())
 
     def test_evaluate_raises_malformed(self) -> None:
-        """Through ``evaluate()`` a short file is a MalformedScheduleError."""
+        """Through ``evaluate()`` a day past the end of a short file is a MalformedScheduleError."""
         doc = new_document(version=(24, 1, 0))
         sched = doc.add("Schedule:File", "S", file_name="short.csv", column_number=1, rows_to_skip_at_top=0)
-        with pytest.raises(MalformedScheduleError):
+        with pytest.warns(UserWarning, match="2 rows"), pytest.raises(MalformedScheduleError):
             evaluate(sched, datetime(2023, 1, 1), fs=_fs("1.0\n2.0"), base_path="/b")
