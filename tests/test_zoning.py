@@ -1682,7 +1682,11 @@ class TestLinkBlocksReciprocal:
         roof = next(s for s in _horizontal_at(doc, 3.0) if s.zone_name == "Base Core")
         floor = next(s for s in _horizontal_at(doc, 3.0) if s.zone_name == "Tower")
         sky = doc.add(
-            "FenestrationSurface:Detailed", "Sky", surface_type="Window", building_surface_name=roof.name, validate=False
+            "FenestrationSurface:Detailed",
+            "Sky",
+            surface_type="Window",
+            building_surface_name=roof.name,
+            validate=False,
         )
 
         link_blocks(doc)
