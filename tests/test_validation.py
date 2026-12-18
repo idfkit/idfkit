@@ -11,7 +11,12 @@ import pytest
 
 from idfkit import IDFDocument, load_epjson, new_document, parse_idf
 from idfkit.document import AnyIDFDocument
-from idfkit.exceptions import ValidationFailedError, closest_names
+from idfkit.exceptions import (
+    EnergyPlusNotFoundError,
+    UnknownObjectTypeError,
+    ValidationFailedError,
+    closest_names,
+)
 from idfkit.objects import IDFCollection, IDFObject
 from idfkit.schema import get_schema
 from idfkit.validation import (
@@ -1314,7 +1319,6 @@ class TestEmptyGroupOnlyObjectInEnergyPlus:
         import subprocess
 
         from idfkit import load_idf, save_idf
-        from idfkit.exceptions import EnergyPlusNotFoundError
         from idfkit.simulation import find_energyplus
 
         try:
@@ -1913,3 +1917,151 @@ class TestRequiredName:
         assert "name" not in fields
         assert "thickness" in fields
         assert len(doc.materials) == 0
+
+
+# ---------------------------------------------------------------------------
+# Values inside extensible groups
+# ---------------------------------------------------------------------------
+
+
+class TestExtensibleGroupValues:
+    """The type, choice and range of each value inside an extensible group are checked like a field's."""
+
+    @staticmethod
+    def _equipment_list(doc: IDFDocument, group: dict[str, object]) -> IDFObject:
+        doc.add("Zone", "Z")
+        return doc.add(
+            "ZoneHVAC:EquipmentList",
+            "EL",
+            load_distribution_scheme="SequentialLoad",
+            equipment=[group],
+            validate=False,
+        )
+
+    def test_bad_choice_type_and_range_in_a_group_are_reported(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        self._equipment_list(
+            doc,
+            {
+                "zone_equipment_object_type": "Bogus:Type",
+                "zone_equipment_name": "x",
+                "zone_equipment_cooling_sequence": -1,
+                "zone_equipment_heating_or_no_load_sequence": "abc",
+            },
+        )
+
+        result = validate_document(doc, check_references=False)
+
+        found = {(e.field, e.code) for e in result.errors}
+        assert ("equipment[0].zone_equipment_object_type", "E004") in found
+        assert ("equipment[0].zone_equipment_cooling_sequence", "E005") in found
+        assert ("equipment[0].zone_equipment_heating_or_no_load_sequence", "E003") in found
+        assert not result.is_valid
+
+    def test_non_numeric_vertex_coordinate_is_reported(self, tmp_path: Path) -> None:
+        path = tmp_path / "vertex.idf"
+        path.write_text(
+            "Version,24.1;\nZone,Z;\nMaterial,M,Rough,0.1,1,1000,1000;\nConstruction,C,M;\n"
+            "BuildingSurface:Detailed,S1,Wall,C,Z,,Outdoors,,SunExposed,WindExposed,,,"
+            "0,0,3,0,0,0,10,0,zzz,10,0,3;\n"
+        )
+        doc = parse_idf(path)
+
+        result = validate_document(doc)
+
+        assert [(e.field, e.code) for e in result.errors] == [("vertices[2].vertex_z_coordinate", "E003")]
+
+    def test_valid_groups_raise_nothing(self, simple_doc: IDFDocument) -> None:
+        assert validate_document(simple_doc).errors == []
+
+    def test_add_refuses_a_bad_group_value(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "Z")
+        with pytest.raises(ValidationFailedError, match="zone_equipment_object_type"):
+            doc.add(
+                "ZoneHVAC:EquipmentList",
+                "EL",
+                load_distribution_scheme="SequentialLoad",
+                equipment=[{"zone_equipment_object_type": "Bogus:Type", "zone_equipment_name": "x"}],
+            )
+
+    def test_group_checks_follow_check_types_and_check_ranges(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        self._equipment_list(
+            doc,
+            {
+                "zone_equipment_object_type": "Bogus:Type",
+                "zone_equipment_name": "x",
+                "zone_equipment_cooling_sequence": -1,
+                "zone_equipment_heating_or_no_load_sequence": 1,
+            },
+        )
+
+        result = validate_document(doc, check_references=False, check_types=False, check_ranges=False)
+
+        assert result.errors == []
+
+
+# ---------------------------------------------------------------------------
+# Object types the schema requires in every model
+# ---------------------------------------------------------------------------
+
+
+class TestRequiredObjectTypes:
+    """EnergyPlus refuses a model without Building or GlobalGeometryRules (the schema's top-level ``required``)."""
+
+    def test_missing_required_objects_are_reported(self, tmp_path: Path) -> None:
+        path = tmp_path / "no_building.idf"
+        path.write_text("Version,24.1;\nZone,Z1;\n")
+        doc = parse_idf(path)
+
+        result = validate_document(doc)
+
+        missing = sorted(w.obj_type for w in result.warnings if w.code == "W007")
+        assert missing == ["Building", "GlobalGeometryRules"]
+
+    def test_present_required_objects_are_not_reported(self, simple_doc: IDFDocument) -> None:
+        assert not [w for w in validate_document(simple_doc).warnings if w.code == "W007"]
+
+    def test_not_reported_without_check_required(self, empty_doc: IDFDocument) -> None:
+        assert not [w for w in validate_document(empty_doc, check_required=False).warnings if w.code == "W007"]
+
+    def test_only_reported_for_the_types_asked_for(self, empty_doc: IDFDocument) -> None:
+        result = validate_document(empty_doc, object_types=["Zone"])
+        assert not [w for w in result.warnings if w.code == "W007"]
+        result = validate_document(empty_doc, object_types=["Building"])
+        assert [w.obj_type for w in result.warnings if w.code == "W007"] == ["Building"]
+
+
+# ---------------------------------------------------------------------------
+# object_types names
+# ---------------------------------------------------------------------------
+
+
+class TestObjectTypesArgument:
+    @staticmethod
+    def _doc_with_bad_material() -> IDFDocument:
+        doc = new_document(version=(24, 1, 0))
+        doc.add(
+            "Material",
+            "M1",
+            roughness="Bogus",
+            thickness=-1,
+            conductivity=1,
+            density=1,
+            specific_heat=1,
+            validate=False,
+        )
+        return doc
+
+    def test_object_types_are_matched_case_insensitively(self) -> None:
+        doc = self._doc_with_bad_material()
+        exact = validate_document(doc, object_types=["Material"]).total_issues
+        assert exact > 0
+        assert validate_document(doc, object_types=["material"]).total_issues == exact
+        assert validate_document(doc, object_types=["MATERIAL"]).total_issues == exact
+
+    def test_unknown_object_type_raises(self) -> None:
+        doc = self._doc_with_bad_material()
+        with pytest.raises(UnknownObjectTypeError, match="Did you mean 'Material'"):
+            validate_document(doc, object_types=["Materail"])

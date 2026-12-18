@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from idfkit import LATEST_VERSION, get_schema, load_epjson, load_idf, load_idf_with_diagnostics
+from idfkit import LATEST_VERSION, get_schema, load_epjson, load_idf, load_idf_with_diagnostics, write_idf
 from idfkit.epjson_parser import get_epjson_version, parse_epjson
 from idfkit.epjson_parser import load_epjson as raw_load_epjson
 from idfkit.exceptions import IDFParseError, ParseDiagnostic, VersionNotFoundError
@@ -363,28 +363,43 @@ class TestParserEdgeCases:
         assert len(doc) == 1  # Only a Version object, no other objects
         assert "Version" in doc
 
-    def test_epjson_with_non_dict_value(self, tmp_path: Path) -> None:
-        """Test that non-dict values in the object type are skipped."""
-        data = {
-            "Version": {"Version 1": {"version_identifier": "24.1"}},
-            "Zone": "not a dict",
-        }
+    @pytest.mark.parametrize(
+        ("zone_value", "obj_name"),
+        [
+            pytest.param("not a dict", None, id="string-type-value"),
+            pytest.param([{"name": "Z1"}], None, id="list-type-value"),
+            pytest.param({"Z1": {}, "Z2": "not a dict"}, "Z2", id="string-object"),
+            pytest.param({"Z1": {}, "Z3": None}, "Z3", id="null-object"),
+        ],
+    )
+    def test_epjson_with_non_dict_value_raises_in_strict_parsing(
+        self, tmp_path: Path, zone_value: object, obj_name: str | None
+    ) -> None:
+        """A type or object whose value is not a JSON object is not a model EnergyPlus reads."""
+        data = {"Version": {"Version 1": {"version_identifier": "24.1"}}, "Zone": zone_value}
         filepath = tmp_path / "bad.epJSON"
         filepath.write_text(json.dumps(data))
-        doc = parse_epjson(filepath)
-        # Zone should be skipped because its value is not a dict
-        assert len(doc["Zone"]) == 0
+        with pytest.raises(IDFParseError, match="Zone") as exc_info:
+            parse_epjson(filepath)
+        assert exc_info.value.diagnostics[0].obj_type == "Zone"
+        assert exc_info.value.diagnostics[0].obj_name == obj_name
 
-    def test_epjson_with_non_dict_object(self, tmp_path: Path) -> None:
-        """Test that non-dict individual objects are skipped."""
-        data = {
+    def test_epjson_with_non_dict_value_warns_without_strict_parsing(self, tmp_path: Path) -> None:
+        """Without strict parsing a non-object value is skipped, loudly."""
+        data: dict[str, object] = {
             "Version": {"Version 1": {"version_identifier": "24.1"}},
-            "Zone": {"Z1": "not a dict"},
+            "Zone": {"Z1": {}, "Z2": "not a dict"},
+            "Material": ["not a dict"],
         }
         filepath = tmp_path / "bad_obj.epJSON"
         filepath.write_text(json.dumps(data))
-        doc = parse_epjson(filepath)
-        assert len(doc["Zone"]) == 0
+        with pytest.warns(UserWarning) as record:
+            doc = parse_epjson(filepath, strict_parsing=False)
+        messages = [str(w.message) for w in record]
+        assert any("'Z2'" in m for m in messages)
+        assert any("'Material'" in m for m in messages)
+        assert [z.name for z in doc["Zone"]] == ["Z1"]
+        assert len(doc["Material"]) == 0
 
     def test_iter_idf_objects_strips_comments(self, tmp_path: Path) -> None:
         """iter_idf_objects should not produce phantom objects from comments."""
@@ -704,6 +719,13 @@ class TestEpJSONParserBranchCoverage:
 # ---------------------------------------------------------------------------
 
 
+def _write_idf(tmp_path: Path, body: str) -> Path:
+    """Write *body* as a Latin-1 IDF file under *tmp_path*."""
+    path = tmp_path / "model.idf"
+    path.write_text(body, encoding="latin-1")
+    return path
+
+
 class TestParseDiagnostics:
     """What a parse reports, on the path that raises and the path that returns.
 
@@ -712,12 +734,6 @@ class TestParseDiagnostics:
     was that Python's recoverable findings went to the logging module and nowhere else, so reaching
     them meant installing a handler before the parse, which is not one call.
     """
-
-    @staticmethod
-    def _write(tmp_path: Path, body: str) -> Path:
-        path = tmp_path / "diagnostics.idf"
-        path.write_text(body, encoding="latin-1")
-        return path
 
     RECOVERABLE = """Version,
   26.1;
@@ -734,7 +750,7 @@ Building,
 
     def test_still_raises_by_default(self, tmp_path: Path) -> None:
         """FR-014: the fatal path is untouched. This is what it did before feature 002."""
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
 
         with pytest.raises(IDFParseError) as caught:
             parse_idf(path)
@@ -743,7 +759,7 @@ Building,
         assert caught.value.diagnostics[0].obj_type == "NotARealObjectType"
 
     def test_the_raise_carries_a_code(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
 
         with pytest.raises(IDFParseError) as caught:
             parse_idf(path)
@@ -758,7 +774,7 @@ Building,
 
     def test_returning_path_hands_back_document_and_findings(self, tmp_path: Path) -> None:
         """SC-006: one call, no prior configuration, and the findings arrive with the document."""
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
 
         result = load_idf_with_diagnostics(str(path))
 
@@ -772,7 +788,7 @@ Building,
         The other language returns one finding per skip, positioned, so this does too.
         """
         body = "Version,\n  26.1;\n\nNotReal,\n  A;\n\nNotReal,\n  B;\n"
-        path = self._write(tmp_path, body)
+        path = _write_idf(tmp_path, body)
 
         result = load_idf_with_diagnostics(str(path))
 
@@ -780,7 +796,7 @@ Building,
         assert [d.line for d in result.diagnostics] == [4, 7]
 
     def test_every_returned_finding_carries_a_position(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
 
         result = load_idf_with_diagnostics(str(path))
 
@@ -789,7 +805,7 @@ Building,
 
     def test_returning_path_needs_no_prior_configuration(self, tmp_path: Path) -> None:
         """SC-006, stated as the reader meets it: import, call, read the findings."""
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
 
         result = load_idf_with_diagnostics(str(path))
 
@@ -805,7 +821,7 @@ Building,
         is not replaced and not narrowed: a caller who installed a handler sees exactly what they
         saw, whether or not anybody calls the returning path.
         """
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
 
         with caplog.at_level(logging.WARNING, logger="idfkit.idf_parser"):
             parse_idf(path, strict_parsing=False)
@@ -813,7 +829,7 @@ Building,
         assert any("Skipped 2 unknown object type(s)" in r.getMessage() for r in caplog.records)
 
     def test_logging_fires_on_the_returning_path_too(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
 
         with caplog.at_level(logging.WARNING, logger="idfkit.idf_parser"):
             result = load_idf_with_diagnostics(str(path))
@@ -825,7 +841,7 @@ Building,
         """Findings belong to one parse, not to the parser's whole life."""
         from idfkit.idf_parser import IDFParser
 
-        path = self._write(tmp_path, self.RECOVERABLE)
+        path = _write_idf(tmp_path, self.RECOVERABLE)
         parser = IDFParser(path, get_schema(LATEST_VERSION), strict_parsing=False)
 
         parser.parse()
@@ -846,12 +862,6 @@ class TestMissingSemicolonBetweenObjects:
     SWALLOWED = "Version, 24.1;\nZone, A, 0, 0, 0\nMaterial, M;\nZone, B;\n"
 
     @staticmethod
-    def _write(tmp_path: Path, body: str) -> Path:
-        path = tmp_path / "swallowed.idf"
-        path.write_text(body, encoding="latin-1")
-        return path
-
-    @staticmethod
     def _strict_findings(path: Path) -> tuple[ParseDiagnostic, ...]:
         """The findings a strict parse recorded without stopping."""
         from idfkit.idf_parser import IDFParser
@@ -863,7 +873,7 @@ class TestMissingSemicolonBetweenObjects:
     def test_strict_parse_loads_and_records_the_finding_at_the_value(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        path = self._write(tmp_path, self.SWALLOWED)
+        path = _write_idf(tmp_path, self.SWALLOWED)
 
         with caplog.at_level(logging.WARNING, logger="idfkit.idf_parser"):
             doc = load_idf(path)
@@ -885,14 +895,14 @@ class TestMissingSemicolonBetweenObjects:
     def test_with_comments_and_one_field_per_line(self, tmp_path: Path) -> None:
         body = "Version, 24.1;\nZone,\n  A,  !- Name\n  0  !- Direction\nMaterial:NoMass, M, Rough, 1;\n"
 
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, body)))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, body)))
 
         (diagnostic,) = result.diagnostics
         assert diagnostic.line == 4
         assert "before 'Material:NoMass'" in diagnostic.message
 
     def test_returning_path_reports(self, tmp_path: Path) -> None:
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, self.SWALLOWED)))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, self.SWALLOWED)))
 
         # One finding for one defect: the values read from the lost object are not also reported
         # as InvalidField, though they are not numbers.
@@ -904,12 +914,12 @@ class TestMissingSemicolonBetweenObjects:
             " 0,0,0, 1,0,0, 1,1,0, 0,1,0\nZone, A;\n"
         )
 
-        (diagnostic,) = self._strict_findings(self._write(tmp_path, body))
+        (diagnostic,) = self._strict_findings(_write_idf(tmp_path, body))
 
         assert "'vertex_z_coordinate (vertices item 4)'" in diagnostic.message
 
     def test_swallowed_name_reports_the_name_before_the_line_break(self, tmp_path: Path) -> None:
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, "Version, 24.1;\nZone, A\nMaterial, M;\n")))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, "Version, 24.1;\nZone, A\nMaterial, M;\n")))
 
         (diagnostic,) = result.diagnostics
         assert diagnostic.message.startswith("Field 'name' runs onto")
@@ -918,7 +928,7 @@ class TestMissingSemicolonBetweenObjects:
 
     def test_a_value_across_two_lines_loads_in_both_modes(self, tmp_path: Path) -> None:
         """``My`` then ``Zone,`` is one legal name; strict parsing must not refuse it."""
-        path = self._write(tmp_path, "Version, 24.1;\nZone,\n  My\n  Zone,\n  0.0;\n")
+        path = _write_idf(tmp_path, "Version, 24.1;\nZone,\n  My\n  Zone,\n  0.0;\n")
 
         assert len(load_idf(path)["Zone"]) == 1
         assert len(load_idf(path, strict_parsing=False)["Zone"]) == 1
@@ -932,7 +942,7 @@ class TestMissingSemicolonBetweenObjects:
         ],
     )
     def test_line_breaks_that_swallow_no_object_are_not_flagged(self, tmp_path: Path, body: str) -> None:
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, body)))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, body)))
 
         assert not [d for d in result.diagnostics if "missing ';'" in d.message]
 
@@ -947,14 +957,8 @@ class TestUnterminatedObject:
 
     TRUNCATED = "Version,\n  26.1;\n\nBuilding,\n  Conformance,\n  0;\n\nGlobalGeometryRules,\n  UpperLeft\n"
 
-    @staticmethod
-    def _write(tmp_path: Path, body: str) -> Path:
-        path = tmp_path / "unterminated.idf"
-        path.write_text(body, encoding="latin-1")
-        return path
-
     def test_strict_parse_raises(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, self.TRUNCATED)
+        path = _write_idf(tmp_path, self.TRUNCATED)
 
         with pytest.raises(IDFParseError, match="Unterminated object") as caught:
             parse_idf(path)
@@ -967,7 +971,7 @@ class TestUnterminatedObject:
         assert 'missing ";"' in diagnostic.message
 
     def test_returning_path_reports_and_keeps_the_rest(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        path = self._write(tmp_path, self.TRUNCATED)
+        path = _write_idf(tmp_path, self.TRUNCATED)
 
         with caplog.at_level(logging.WARNING, logger="idfkit.idf_parser"):
             result = load_idf_with_diagnostics(str(path))
@@ -978,7 +982,7 @@ class TestUnterminatedObject:
         assert any("unterminated" in r.getMessage().lower() for r in caplog.records)
 
     def test_issue_example(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, "Version, 24.1;\nZone, Z1, 0")
+        path = _write_idf(tmp_path, "Version, 24.1;\nZone, Z1, 0")
 
         with pytest.raises(IDFParseError) as caught:
             parse_idf(path)
@@ -987,7 +991,7 @@ class TestUnterminatedObject:
         assert caught.value.diagnostics[0].line == 2
 
     def test_tail_without_a_comma_has_no_type(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, "Version, 24.1;\nZone\n")
+        path = _write_idf(tmp_path, "Version, 24.1;\nZone\n")
 
         result = load_idf_with_diagnostics(str(path))
 
@@ -998,7 +1002,7 @@ class TestUnterminatedObject:
         ["", "\n", "   \n\t\n", "\n! a closing comment, with; punctuation\n", "\n!- no newline at end", "\x1a"],
     )
     def test_blank_or_comment_tail_is_not_an_error(self, tmp_path: Path, tail: str) -> None:
-        path = self._write(tmp_path, "Version, 24.1;\nZone, Z1;" + tail)
+        path = _write_idf(tmp_path, "Version, 24.1;\nZone, Z1;" + tail)
 
         doc = parse_idf(path)
 
@@ -1007,7 +1011,7 @@ class TestUnterminatedObject:
     def test_long_tail_does_not_backtrack(self, tmp_path: Path) -> None:
         """The old pattern backtracked exponentially: thirty characters took over one hundred seconds."""
         body = "Version, 24.1;\nZone,\n  Z1,\n" + "  0.0,\n" * 2000 + "  autocalculate\n"
-        path = self._write(tmp_path, body)
+        path = _write_idf(tmp_path, body)
 
         start = time.perf_counter()
         result = load_idf_with_diagnostics(str(path))
@@ -1027,7 +1031,7 @@ class TestUnterminatedObject:
         assert time.perf_counter() - start < 5
 
     def test_preserve_formatting_reports_the_tail(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, "Version, 24.1;\nZone,\n" + "  a,\n" * 50)
+        path = _write_idf(tmp_path, "Version, 24.1;\nZone,\n" + "  a,\n" * 50)
 
         start = time.perf_counter()
         result = load_idf_with_diagnostics(str(path), preserve_formatting=True)
@@ -1038,7 +1042,7 @@ class TestUnterminatedObject:
         assert "Unterminated" in result.diagnostics[0].message
 
     def test_iter_idf_objects_skips_the_tail(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        path = self._write(tmp_path, self.TRUNCATED)
+        path = _write_idf(tmp_path, self.TRUNCATED)
 
         with caplog.at_level(logging.WARNING, logger="idfkit.idf_parser"):
             types = [obj_type for obj_type, _, _ in iter_idf_objects(path)]
@@ -1056,7 +1060,7 @@ class TestUnterminatedObject:
         assert caught.value.diagnostics[0].obj_type == "Zone"
 
     def test_tail_type_is_read_like_an_object_type(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, "Version, 24.1;\nZone\n  Z1\n  , 0\n")
+        path = _write_idf(tmp_path, "Version, 24.1;\nZone\n  Z1\n  , 0\n")
 
         result = load_idf_with_diagnostics(str(path))
 
@@ -1071,12 +1075,6 @@ class TestInvalidFieldDiagnostic:
     no parser notices by counting: the caller gets a plausible document, one object short, with a
     type name where a number should be.
     """
-
-    @staticmethod
-    def _write(tmp_path: Path, body: str) -> Path:
-        path = tmp_path / "invalid_field.idf"
-        path.write_text(body, encoding="latin-1")
-        return path
 
     SWALLOWED = """Version,
   26.1;
@@ -1093,7 +1091,7 @@ Timestep,
 """
 
     def test_reports_the_wrong_kind_of_value(self, tmp_path: Path) -> None:
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, self.SWALLOWED)))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, self.SWALLOWED)))
 
         assert [(d.code, d.obj_type) for d in result.diagnostics] == [("InvalidField", "Building")]
 
@@ -1102,7 +1100,7 @@ Timestep,
 
         A finding on line 4 would be true and useless: the damage is seven lines further down.
         """
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, self.SWALLOWED)))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, self.SWALLOWED)))
 
         assert result.diagnostics[0].line == 11
         assert result.diagnostics[0].obj_name == "Conformance"
@@ -1113,13 +1111,13 @@ Timestep,
         Strict parsing is the default and a value of the wrong kind does not stop it, so a caller
         reading strictly gets exactly the document they got before.
         """
-        path = self._write(tmp_path, self.SWALLOWED)
+        path = _write_idf(tmp_path, self.SWALLOWED)
 
         assert parse_idf(path) is not None
 
     def test_a_typo_in_a_number_loads_as_read_and_is_reported(self, tmp_path: Path) -> None:
         """``0.1O`` loads as the str ``"0.1O"`` in both modes; the finding says where it is."""
-        path = self._write(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n")
+        path = _write_idf(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n")
 
         assert parse_idf(path)["Material"]["Brick"].thickness == "0.1O"
         assert parse_idf(path, strict_parsing=False)["Material"]["Brick"].thickness == "0.1O"
@@ -1130,14 +1128,14 @@ Timestep,
     def test_validation_reports_the_value_a_strict_load_kept(self, tmp_path: Path) -> None:
         from idfkit.validation import validate_document
 
-        doc = parse_idf(self._write(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n"))
+        doc = parse_idf(_write_idf(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n"))
 
         result = validate_document(doc)
 
         assert [e.field for e in result.errors if e.obj_type == "Material"] == ["thickness"]
 
     def test_a_field_that_also_takes_a_sentinel_still_reports_text(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, "Version,24.1;\nZone,Z,0,0,0,0,1,1,abc;\n")
+        path = _write_idf(tmp_path, "Version,24.1;\nZone,Z,0,0,0,0,1,1,abc;\n")
 
         (diagnostic,) = load_idf_with_diagnostics(str(path)).diagnostics
 
@@ -1147,7 +1145,7 @@ Timestep,
         """Only fixed fields are diagnosed on load, as in the TypeScript library: the example-file sweep
         holds the two to the same per-release counts. The value still loads as read, in strict mode too.
         """
-        path = self._write(tmp_path, "Version,24.1;\nShading:Site:Detailed,S,,4,0,0,0,1,0,0,1,1,0,0,1.O,0;\n")
+        path = _write_idf(tmp_path, "Version,24.1;\nShading:Site:Detailed,S,,4,0,0,0,1,0,0,1,1,0,0,1.O,0;\n")
 
         assert load_idf_with_diagnostics(str(path)).diagnostics == ()
         doc = parse_idf(path)
@@ -1160,7 +1158,7 @@ Timestep,
         from idfkit.weather.designday import DesignDayManager
         from idfkit.writers import save_idf
 
-        source = self._write(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n")
+        source = _write_idf(tmp_path, "Version,24.1;\nMaterial,Brick,Rough,0.1O,0.9,1920,790;\n")
         doc = parse_idf(source, strict_parsing=False)
         run_dir = tmp_path / "run"
         run_dir.mkdir()
@@ -1175,7 +1173,7 @@ Timestep,
 
     def test_a_parametric_expression_is_reported_and_loads_as_read(self, tmp_path: Path) -> None:
         """``=$name`` is not a number until ParametricPreprocessor runs, so it is a finding, and not fatal."""
-        path = self._write(tmp_path, "Version,24.1;\nMaterial,M,Rough,=$insDepth * 2,0.9,1920,790;\n")
+        path = _write_idf(tmp_path, "Version,24.1;\nMaterial,M,Rough,=$insDepth * 2,0.9,1920,790;\n")
 
         (diagnostic,) = load_idf_with_diagnostics(str(path)).diagnostics
 
@@ -1191,7 +1189,7 @@ Timestep,
         """
         body = "Version,\n  26.1;\n\nPlantLoop,\n  Loop,\n  Water,\n  ,\n  ,\n  ,\n  ,\n  ,\n  ,\n  Autosize;\n"
 
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, body)))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, body)))
 
         assert [d for d in result.diagnostics if d.code == "InvalidField"] == []
 
@@ -1199,7 +1197,7 @@ Timestep,
         # Real files write AUTOSIZE, autosize and AutoCalculate, all three.
         body = "Version,\n  26.1;\n\nPeople,\n  P,\n  Z,\n  Sched,\n  People,\n  1,\n  ,\n  ,\n  AUTOCALCULATE;\n"
 
-        result = load_idf_with_diagnostics(str(self._write(tmp_path, body)))
+        result = load_idf_with_diagnostics(str(_write_idf(tmp_path, body)))
 
         assert [d for d in result.diagnostics if d.code == "InvalidField"] == []
 
@@ -1222,3 +1220,207 @@ def test_parse_result_is_constructible_through_its_subscripted_alias() -> None:
 
     doc = new_document()
     assert ParseResult[IDFDocument](document=doc, diagnostics=()).document is doc
+
+
+class TestTextOutsideAnyObject:
+    """Text the object pattern cannot match used to be dropped without a word.
+
+    ``Type;`` is a legal object with every field left at its default, as EnergyPlus reads it.
+    Anything else between objects (a type missing its ``,``, a stray line) is lost content: it
+    raises with strict parsing and is reported otherwise.
+    """
+
+    def test_fieldless_object_is_parsed(self, tmp_path: Path) -> None:
+        path = _write_idf(tmp_path, "Version,24.1;\nOutput:VariableDictionary;\nZone,Z1;\n")
+
+        doc = parse_idf(path)
+
+        (obj,) = doc["Output:VariableDictionary"]
+        # Every field is unset, so EnergyPlus applies its defaults.
+        assert obj.data == {}
+        assert obj.name == ""
+        assert [z.name for z in doc["Zone"]] == ["Z1"]
+
+    def test_fieldless_object_at_the_end_and_in_any_case(self, tmp_path: Path) -> None:
+        path = _write_idf(tmp_path, "Version,24.1;\nZone,Z1;\noutput:sqlite\n  ;\n")
+
+        doc = parse_idf(path)
+
+        assert len(doc["Output:SQLite"]) == 1
+
+    def test_fieldless_object_round_trips_through_preserve_formatting(self, tmp_path: Path) -> None:
+        body = "Version,24.1;\n\nOutput:VariableDictionary;\n\nZone,Z1;\n"
+        path = _write_idf(tmp_path, body)
+
+        result = load_idf_with_diagnostics(path, preserve_formatting=True)
+
+        assert result.diagnostics == ()
+        assert len(result.document["Output:VariableDictionary"]) == 1
+        assert write_idf(result.document) == body
+
+    @pytest.mark.parametrize(
+        ("body", "line"),
+        [
+            pytest.param("Version,24.1;\nZone Z0;\nZone,Z1;\n", 2, id="type-missing-its-comma"),
+            pytest.param("Version,24.1;\nthis is garbage\nZone,Z1;\n", 2, id="stray-line"),
+            pytest.param("Version,24.1;\nZone,Z1;\n(junk)\nZone,Z2;\n", 3, id="junk-between-objects"),
+        ],
+    )
+    def test_strict_parse_raises(self, tmp_path: Path, body: str, line: int) -> None:
+        path = _write_idf(tmp_path, body)
+
+        with pytest.raises(IDFParseError) as caught:
+            parse_idf(path)
+
+        (diagnostic,) = caught.value.diagnostics
+        assert diagnostic.code == "ParseError"
+        assert diagnostic.line == line
+
+    def test_unknown_fieldless_type_is_an_unknown_type(self, tmp_path: Path) -> None:
+        path = _write_idf(tmp_path, "Version,24.1;\nZonee;\nZone,Z1;\n")
+
+        with pytest.raises(IDFParseError, match="Unknown object type 'Zonee'") as caught:
+            parse_idf(path)
+
+        assert caught.value.diagnostics[0].code == "UnknownObjectType"
+
+    def test_diagnostics_report_text_outside_any_object(self, tmp_path: Path) -> None:
+        path = _write_idf(tmp_path, "Version,24.1;\nOutput:VariableDictionary;\nZone Z0;\nZone,Z1;\n")
+
+        with pytest.warns(UserWarning, match="Zone Z0"):
+            result = load_idf_with_diagnostics(path)
+
+        assert [(d.code, d.line) for d in result.diagnostics] == [("ParseError", 3)]
+        assert "Zone Z0" in result.diagnostics[0].message
+        assert len(result.document["Output:VariableDictionary"]) == 1
+        assert [z.name for z in result.document["Zone"]] == ["Z1"]
+
+    def test_stray_semicolon_is_not_an_error(self, tmp_path: Path) -> None:
+        path = _write_idf(tmp_path, "Version,24.1;\n;\nZone,Z1;;\n")
+
+        doc = parse_idf(path)
+
+        assert [z.name for z in doc["Zone"]] == ["Z1"]
+
+
+_EPLUS_INPUT = Path(__file__).parent / "fixtures" / "energyplus_idf_input"
+
+
+def _energyplus_input_error_line(case: str) -> int | None:
+    """The line of the input error EnergyPlus 24.1.0 reported for *case*, or ``None`` (fixture README)."""
+    import re
+
+    found = re.search(rb"\*\* Severe  \*\* Line: (\d+)", (_EPLUS_INPUT / f"{case}.err").read_bytes())
+    return int(found.group(1)) if found else None
+
+
+class TestInputEnergyPlusReads:
+    """What EnergyPlus 24.1.0 reads as blank, idfkit reads as blank; what it refuses, idfkit refuses.
+
+    The verdicts come from the real runs kept in ``tests/fixtures/energyplus_idf_input``.
+    """
+
+    @pytest.mark.parametrize("encoding", [None, "utf-8", "latin-1", "cp1252"])
+    def test_byte_order_mark_is_blank_whatever_the_encoding(self, encoding: str | None) -> None:
+        assert _energyplus_input_error_line("bom") is None
+
+        doc = parse_idf(_EPLUS_INPUT / "bom.idf", encoding=encoding)
+
+        assert [z.name for z in doc["Zone"]] == ["Z1", "Z2"]
+
+    def test_byte_order_mark_round_trips_under_latin_1(self, tmp_path: Path) -> None:
+        result = load_idf_with_diagnostics(_EPLUS_INPUT / "bom.idf", encoding="latin-1", preserve_formatting=True)
+
+        assert result.diagnostics == ()
+        out = tmp_path / "out.idf"
+        out.write_bytes(write_idf(result.document).encode("latin-1"))
+        assert out.read_bytes() == (_EPLUS_INPUT / "bom.idf").read_bytes()
+
+    @pytest.mark.parametrize("case", ["nbsp_latin1", "nbsp_utf8"])
+    def test_no_break_space_between_objects_raises_where_energyplus_does(self, case: str) -> None:
+        with pytest.raises(IDFParseError) as caught:
+            parse_idf(_EPLUS_INPUT / f"{case}.idf")
+
+        (diagnostic,) = caught.value.diagnostics
+        assert diagnostic.line == _energyplus_input_error_line(case) == 3
+        # The excerpt names the invisible character rather than quoting nothing.
+        assert '""' not in diagnostic.message
+        assert "\\xa0" in diagnostic.message
+
+    def test_no_break_space_after_the_last_object_raises_where_energyplus_does(self) -> None:
+        with pytest.raises(IDFParseError) as caught:
+            parse_idf(_EPLUS_INPUT / "nbsp_eof.idf")
+
+        (diagnostic,) = caught.value.diagnostics
+        assert diagnostic.line == _energyplus_input_error_line("nbsp_eof") == 4
+        assert '""' not in diagnostic.message
+        assert "\\xa0" in diagnostic.message
+
+    def test_no_break_space_is_skipped_with_a_visible_excerpt_when_not_strict(self) -> None:
+        with pytest.warns(UserWarning, match=r"\\xa0"):
+            result = load_idf_with_diagnostics(_EPLUS_INPUT / "nbsp_utf8.idf")
+
+        assert [(d.code, d.line) for d in result.diagnostics] == [("ParseError", 3)]
+        assert [z.name for z in result.document["Zone"]] == ["Z1", "Z2"]
+
+    def test_type_missing_its_comma_raises_where_energyplus_does(self) -> None:
+        with pytest.raises(IDFParseError, match="Zone Z0") as caught:
+            parse_idf(_EPLUS_INPUT / "typo.idf")
+
+        assert caught.value.diagnostics[0].line == _energyplus_input_error_line("typo") == 2
+
+    def test_type_missing_its_comma_is_one_finding_with_preserve_formatting(self) -> None:
+        with pytest.warns(UserWarning, match="Zone Z0"):
+            result = load_idf_with_diagnostics(_EPLUS_INPUT / "typo.idf", preserve_formatting=True)
+
+        assert [(d.code, d.line) for d in result.diagnostics] == [("ParseError", 2)]
+        # The skipped text is kept verbatim, and an edit elsewhere still writes it back.
+        assert write_idf(result.document) == (_EPLUS_INPUT / "typo.idf").read_text(encoding="latin-1")
+        result.document["Zone"]["Z1"].x_origin = 5
+        assert write_idf(result.document).startswith("Version,24.1;\nZone Z0;\n")
+
+
+def _read_input_only(version: tuple[int, int, int]) -> list[str]:
+    """The EnergyPlus *version* options that read an input file and stop.
+
+    ``--convert-only`` arrived in EnergyPlus 9.3 ("Invalid option" before it), and 9.3.0 goes on to simulate
+    after converting, exiting 1 on a valid model. Before 9.4 a design-day run (``-D``) reads the input the same
+    way and reports the same input errors.
+    """
+    return ["--convert-only"] if version >= (9, 4, 0) else ["-D"]
+
+
+@pytest.mark.integration
+class TestInputFixturesAgainstEnergyPlus:
+    """Re-run the fixture inputs through an installed EnergyPlus: its verdicts must still be the recorded ones."""
+
+    @pytest.mark.parametrize("case", ["bom", "nbsp_latin1", "nbsp_utf8", "nbsp_eof", "typo"])
+    def test_energyplus_reports_the_recorded_input_error(self, tmp_path: Path, case: str) -> None:
+        import re
+        import subprocess
+
+        from idfkit.exceptions import EnergyPlusNotFoundError
+        from idfkit.simulation import find_energyplus
+
+        try:
+            energyplus = find_energyplus()
+        except EnergyPlusNotFoundError:
+            pytest.skip("EnergyPlus not installed")
+        if case != "typo" and energyplus.version < (9, 1, 0):
+            pytest.skip(
+                "EnergyPlus 8.9.0 and 9.0.1 read these bytes differently from 9.1.0+: a byte-order mark empties "
+                "the model (\"Object required to validate 'required' properties\") and a lone A0 is read as blank"
+            )
+        subprocess.run(  # noqa: S603 - the executable is the discovered EnergyPlus
+            [
+                str(energyplus.executable),
+                *_read_input_only(energyplus.version),
+                "--output-directory",
+                str(tmp_path),
+                str(_EPLUS_INPUT / f"{case}.idf"),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        found = re.search(rb"\*\* Severe  \*\* Line: (\d+)", (tmp_path / "eplusout.err").read_bytes())
+        assert (int(found.group(1)) if found else None) == _energyplus_input_error_line(case)

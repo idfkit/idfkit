@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, cast
 
 from ..exceptions import MigrationError
@@ -112,6 +113,32 @@ def verify_migration_output(
             to_version=to_v,
             completed_steps=completed_steps,
         )
+
+
+#: The ``Version`` object of an IDF text: at the start of the text or right after another object's ``;``.
+_STEP_VERSION_PATTERN = re.compile(r"(?:\A|;)\s*VERSION\s*,\s*(\d+)\.(\d+)", re.IGNORECASE)
+_COMMENT_PATTERN = re.compile(r"!.*")
+
+
+def step_version_error(idf_text: str, to_version: tuple[int, int, int]) -> str | None:
+    """Why the output of a transition step to *to_version* is not at that version, or ``None``.
+
+    A backend can exit 0 yet hand back its input unchanged, or text at another version. The final
+    re-parse is told the target version, so without this check such a run would load the old
+    objects under the new version's schema and report success. Only the major and minor
+    components are compared: the Transition programs write ``Version, 9.1;`` for 9.1.0.
+    """
+    match = _STEP_VERSION_PATTERN.search(_COMMENT_PATTERN.sub("", idf_text))
+    target = f"{to_version[0]}.{to_version[1]}"
+    if match is None:
+        return f"Transition step output has no Version object; expected Version {target}."
+    emitted = (int(match.group(1)), int(match.group(2)))
+    if emitted != to_version[:2]:
+        return (
+            f"Transition step emitted Version {emitted[0]}.{emitted[1]} instead of {target}; "
+            "the backend reported success without migrating the model."
+        )
+    return None
 
 
 def _schema_field_names(schema: EpJSONSchema, obj_type: str) -> set[str] | None:

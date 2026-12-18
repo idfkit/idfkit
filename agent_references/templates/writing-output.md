@@ -58,6 +58,8 @@ epJSON formatting is controlled by `indent`, as `json.dumps` takes it (default 2
 
 IDF has no quoting: `,` and `;` end a value and `!` starts a comment. `write_idf`/`save_idf` raise `ValueError` naming the object and field when a name or value holds one, such as `doc.add("Zone", "Office, North")` or an epJSON zone named `A,B`, rather than writing a file that no longer reads back. Rename the object, or save as epJSON, which can hold them.
 
+epJSON keys each object by its name, so two objects of one type sharing a name cannot both be written: `write_epjson`/`save_epjson` raise `DuplicateObjectError` rather than keep only the last. Two objects with a blank optional name (two `SurfaceProperty:HeatTransferAlgorithm:Construction` written `, ,`) are the case that arises; name them first. Types with no Name field at all (`Output:Variable`) get generated keys and are unaffected.
+
 Neither format can hold NaN or infinity. `write_idf`/`save_idf` and `write_epjson`/`save_epjson` raise `ValueError` naming the object and field (`Material 'Brick' field 'thickness' is nan`), rather than writing `nan` into an IDF or `NaN` into an epJSON file, which EnergyPlus refuses or misreads far from the cause. Assignment and `add()` already refuse them, so this catches only a value written straight into `obj.data`.
 
 ## Lossless round-trips (IDF only)

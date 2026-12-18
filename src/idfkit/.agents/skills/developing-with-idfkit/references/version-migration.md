@@ -107,6 +107,8 @@ A seven-step chain (22.1 → 22.2 → 23.1 → 23.2 → 24.1 → 24.2 → 25.1 �
 
 Each step also renames output variables and meters (`Output:Variable`, `Output:Meter`, EMS sensors) from the `Report Variables <from> to <to>.csv` table next to the binary, so `Other Equipment FuelOil#1 Rate` becomes `Other Equipment FuelOilNo1 Rate` on 9.3 → 9.4. When an install lacks that table the binary skips the renames and still succeeds; idfkit logs a warning on the `idfkit.migration` logger, and the step's `stdout` says `... not found`.
 
+Each step's output must be at that step's target: a step whose IDF has no `Version` object, or one at another version (a backend that exits 0 but hands back its input unchanged), raises `MigrationError` naming the step, with `completed_steps` holding the steps before it. Object types a migration dropped are listed in `report.diff.removed_object_types` and in `report.summary()`.
+
 ## What `MigrationReport` contains
 
 ```python

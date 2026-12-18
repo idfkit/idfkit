@@ -1,0 +1,6 @@
+Program Version,EnergyPlus, Version 24.1.0-9d7789a3ac, YMD=2026.12.18 14:55,
+   ** Severe  ** Line: 2 Index: 7 - "Zone Z0" is not a valid Object Type.
+   ** Severe  ** <root> - Missing required property 'Building'.
+   ** Severe  ** <root> - Missing required property 'GlobalGeometryRules'.
+   **  Fatal  ** Errors occurred on processing input file. Preceding condition(s) cause termination.
+   ...Summary of Errors that led to program termination:

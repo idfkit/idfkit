@@ -53,7 +53,7 @@ zone.x_orign  # returns None at run time; pyright still reports the name
 
 ## Strict parsing (the default)
 
-`strict_parsing=True` makes the IDF tokenizer fail fast on malformed objects (missing semicolons, truncated lines, unbalanced quotes) by raising `IDFParseError`. An object missing its `;` before the next object (`Zone, A, 0, 0, 0` then `Material, M;`) is loaded as read, with the next type inside a field, in either mode: a value across two lines is legal IDF. The load logs a warning, and `load_idf_with_diagnostics()` returns a `ParseError` diagnostic at the value's line, `missing ';' ... before 'Material'?`. Text in a numeric field (`Material,Brick,Rough,0.1O,...`, or `abc` in a Zone's `ceiling_height`) does not fail the load either: the value is kept as the `str` it reads, `validate_document()` reports it, and `load_idf_with_diagnostics(path)` returns it as an `InvalidField` diagnostic at the field's line and column, `Field 'thickness' expects a number, got '0.1O'`. Only fixed fields are checked: a value in an extensible group (a vertex coordinate) loads as read with no finding. `Autosize`/`Autocalculate` (any case) are not findings; a ParametricPreprocessor expression (`=$insDepth`) is one, as it is not a number until that preprocessor runs. A fatal error still raises with its position:
+`strict_parsing=True` makes the IDF tokenizer fail fast on malformed objects (missing semicolons, truncated lines, unbalanced quotes) by raising `IDFParseError`. An object missing its `;` before the next object (`Zone, A, 0, 0, 0` then `Material, M;`) is loaded as read, with the next type inside a field, in either mode: a value across two lines is legal IDF. The load logs a warning, and `load_idf_with_diagnostics()` returns a `ParseError` diagnostic at the value's line, `missing ';' ... before 'Material'?`. Text in a numeric field (`Material,Brick,Rough,0.1O,...`, or `abc` in a Zone's `ceiling_height`) does not fail the load either: the value is kept as the `str` it reads, `validate_document()` reports it, and `load_idf_with_diagnostics(path)` returns it as an `InvalidField` diagnostic at the field's line and column, `Field 'thickness' expects a number, got '0.1O'`. Only fixed fields are checked at load: a value in an extensible group (a vertex coordinate) loads as read with no parse finding, and `validate_document()` reports it (`E003`, `vertices[2].vertex_z_coordinate`). `Autosize`/`Autocalculate` (any case) are not findings; a ParametricPreprocessor expression (`=$insDepth`) is one, as it is not a number until that preprocessor runs. A fatal error still raises with its position:
 
 ```python
 from idfkit.exceptions import IDFParseError
@@ -64,6 +64,12 @@ except IDFParseError as e:
     for d in e.diagnostics:
         print(d.line, d.column, d.message)
 ```
+
+An object written with no fields (`Output:VariableDictionary;`) is loaded as an object of that type with every field unset, as EnergyPlus reads it. Any other text between objects is content EnergyPlus refuses and the load would lose: a type missing its `,` (`Zone Z0;`) or a stray line raises `IDFParseError` (code `ParseError`, at its line); with `strict_parsing=False` it is skipped with a `UserWarning`, and `load_idf_with_diagnostics()` returns it as a `ParseError` diagnostic. A lone `;` is passed over.
+
+In epJSON, a type whose value is not a JSON object (`"Zone": [...]`, `"Zone": "Z1"`) or an object whose fields are not one (`"Zone": {"Z2": "oops"}`) raises `IDFParseError`; with `strict_parsing=False` it is skipped with a `UserWarning`.
+
+A file whose `Version` is newer than every bundled schema (`27.1` while the newest is 26.2) is read with the newest schema and warns `UserWarning` naming the schema used, since objects or fields added later are unknown to it.
 
 An object type the schema does not have (`Zonee`) raises `IDFParseError` with the code `UnknownObjectType` from both `load_idf` and `load_epjson`; the epJSON message adds `Did you mean 'Zone'?`. With `strict_parsing=False`, `load_epjson` skips that type and logs a warning.
 

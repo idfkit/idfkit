@@ -111,7 +111,10 @@ def load_idf(
             ``"major.minor"`` or a version tuple. The document is typed as the union of the
             range's releases.
         before: The release that range stops before, the same way.
-        strict_parsing: If True, fail fast on malformed IDF objects (default: True)
+        strict_parsing: If True, fail fast on malformed IDF objects (default: True). Text between objects
+            that is not an object (``Zone Z0;``, a stray line) raises too; with ``False`` it is
+            skipped with a ``UserWarning`` and a diagnostic. ``Type;`` is read as an object of
+            that type with every field unset.
         strict: When ``True``, accessing or setting an unknown field name on any
             IDFObject raises [InvalidFieldError][idfkit.exceptions.InvalidFieldError] instead
             of returning ``None``, and assigning a value the schema refuses raises

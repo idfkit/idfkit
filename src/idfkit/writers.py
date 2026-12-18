@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from ._caller import first_caller_outside_idfkit
 from ._finite import non_finite_fields, non_finite_message
 from ._idf_encoding import source_encoding, source_newline
-from .exceptions import FormattingLossWarning
+from .exceptions import DuplicateObjectError, FormattingLossWarning
 from .objects import is_blank_slot
 
 __all__ = [
@@ -525,6 +525,9 @@ def write_epjson(
             a path is passed where [save_epjson][idfkit.writers.save_epjson] takes one.
         ValueError: A number is NaN or infinity, which JSON cannot express; the
             message names the object and field.
+        idfkit.exceptions.DuplicateObjectError: Two objects of one type share a
+            Name, as two objects with a blank optional Name do. epJSON keys each
+            object by its Name, so one would overwrite the other; name them first.
 
     Examples:
         Serialize the model to epJSON for use with EnergyPlus v9.3+:
@@ -594,6 +597,8 @@ def save_epjson(
             *indent* is not an indent.
         ValueError: If *path* ends in ``.idf`` or ``.imf``, which EnergyPlus reads as IDF:
             use [save_idf][idfkit.writers.save_idf] for those.
+        idfkit.exceptions.DuplicateObjectError: Two objects of one type share a
+            Name (two blank optional Names), which epJSON cannot key apart.
 
     Examples:
         Write to disk:
@@ -1256,6 +1261,10 @@ class EpJSONWriter:
                     # Generate unique key for nameless objects (e.g. Output:Variable)
                     nameless_counter += 1
                     key = f"{obj_type} {nameless_counter}"
+                if key in result[obj_type]:
+                    # Only blank Names can collide here (the document refuses other duplicates).
+                    # epJSON keys objects by name, so writing both would keep only the last one.
+                    raise DuplicateObjectError(obj_type, key)
                 result[obj_type][key] = obj_data
 
         return result
