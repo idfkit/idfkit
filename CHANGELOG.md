@@ -9,14 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `polygon_intersection_parts_2d()` returned every separate piece of the overlap of two polygons,
+  convex or concave (PR-TBD).
+- Schedule `values()` and `evaluate()` applied `RunPeriodControl:DaylightSavingTime`, reading a
+  schedule an hour ahead on DST days as EnergyPlus does; `daylight_saving=False` gives clock values
+  (PR-TBD).
+
 ### Changed
 
-- **Breaking:** `IDFDocument.run()` raised `SimulationError` when EnergyPlus failed, as eppy's
-  `run()` does, instead of returning a result with `success=False`; call `simulate()` to keep the
-  result (PR-TBD).
-- **Breaking:** eppy's `get_referenced_object()` followed only the field's object-list, returning
-  `None` instead of a same-named object of another type; `getrange()` raised `InvalidFieldError` for
-  a field the type lacks instead of returning `{}` (PR-TBD).
 - **Breaking:** `polygon_intersection_2d()` raised `ValueError` when the overlap falls apart into
   several pieces, instead of one ring glued by a bridge edge; use `polygon_intersection_parts_2d()`
   for those (PR-TBD).
@@ -25,10 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fragment with no partner subsurface (PR-TBD).
 - `view_floor_plan(z_cut=...)` drew a section of only the zones that height cuts, instead of every
   storey's floor (PR-TBD).
-- **Breaking:** `DesignDayManager.apply_to_model()` and `apply_ashrae_sizing()` raise
-  `MissingDesignDaysError` (a `NoDesignDaysError`) when the DDY lacks a requested design day, and
-  `ValueError` for an unknown percentile, before changing the model; they used to remove the model's
-  design days and add only those found (PR-TBD).
+- **Breaking:** `create_block` and `ZonedBlock` raise `ValueError` for `custom_zones` without
+  `zoning=ZoningScheme.CUSTOM`, where they were ignored; pass the CUSTOM scheme (PR-TBD).
+- **Breaking:** `set_wwr(orientation=...)` selects walls by the direction they face in the world, applying
+  `Building.north_axis`, zone relative north and clockwise vertex entry, so a rotated model may glaze
+  other walls (PR-TBD).
 - **Breaking:** `load_idf` raised `IDFParseError` on text between objects that is not one (`Zone Z0;`,
   a stray line) instead of dropping it, and read `Type;` as a fieldless object; with
   `strict_parsing=False` it warned and `load_idf_with_diagnostics` reported it (PR-TBD).
@@ -38,28 +39,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `UnknownObjectTypeError` for an unknown one instead of checking nothing (PR-TBD).
 - **Breaking:** `add()` refused a bad type, choice or range inside an extensible group, as it refuses
   one in a field; pass `validate=False` to store it (PR-TBD).
-- **Breaking:** `create_block` and `ZonedBlock` raise `ValueError` for `custom_zones` without
-  `zoning=ZoningScheme.CUSTOM`, where they were ignored; pass the CUSTOM scheme (PR-TBD).
-- **Breaking:** `set_wwr(orientation=...)` selects walls by the direction they face in the world, applying
-  `Building.north_axis`, zone relative north and clockwise vertex entry, so a rotated model may glaze
-  other walls (PR-TBD).
 - **Breaking:** schedule evaluation raises `MalformedScheduleError` on input EnergyPlus refuses: a
   Schedule:File that is short or has a non-numeric cell, an incomplete Day:Interval or Day:List, a
   Week:Compact with unassigned or duplicate day types (PR-TBD).
+- **Breaking:** `DesignDayManager.apply_to_model()` and `apply_ashrae_sizing()` raise
+  `MissingDesignDaysError` (a `NoDesignDaysError`) when the DDY lacks a requested design day, and
+  `ValueError` for an unknown percentile, before changing the model; they used to remove the model's
+  design days and add only those found (PR-TBD).
+- **Breaking:** `IDFDocument.run()` raised `SimulationError` when EnergyPlus failed, as eppy's
+  `run()` does, instead of returning a result with `success=False`; call `simulate()` to keep the
+  result (PR-TBD).
+- **Breaking:** eppy's `get_referenced_object()` followed only the field's object-list, returning
+  `None` instead of a same-named object of another type; `getrange()` raised `InvalidFieldError` for
+  a field the type lacks instead of returning `{}` (PR-TBD).
 
 ### Fixed
 
-- `HTMLResult` read the `Report:` and `For:` labels of EnergyPlus's real `eplustbl.htm`, so
-  `for_string` was filled and `tablesbyreport()` grouped tables by their actual report (PR-TBD).
-- `CSVResult` stored `0.0` for blank cells, filling the Daily and Monthly columns of an hourly CSV
-  with zeros; blanks are skipped and `CSVColumn.timestamps` dates each value (PR-TBD).
-- The simulation cache key ignored the EnergyPlus build and `output_prefix`, so a hit could return
-  another build's results or files named for another prefix (PR-TBD).
-- `result.errors` for a run with no `.err` file read as a clean report; it now sets
-  `err_file_missing`, and `warmup_converged` reads EnergyPlus's real non-convergence warning
-  (PR-TBD).
-- `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
-  and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy (PR-TBD).
 - `intersect_and_match()` compared surfaces in world coordinates, so zone origins and rotations
   under `Relative` geometry no longer paired the wrong walls; it also matched `Wall:Detailed`,
   `Floor:Detailed`, `RoofCeiling:Detailed` and concave (L- or U-shaped) surfaces (PR-TBD).
@@ -70,22 +65,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (PR-TBD).
 - `view_model`, `view_exploded`, `view_normals` and `view_floor_plan` warned, naming them, about
   objects they could not draw instead of omitting them silently (PR-TBD).
-- Thermal calculations ignored low-e coatings, gas mixtures, custom gases, green-roof soil and C-/F-factor
-  constructions and gave SHGC 1.0 for spectral glazing; they computed these (so glazing U-values shifted),
-  returned `None` for spectral glazing and warned when they skipped a layer (PR-TBD).
-- `gas_gap_resistance()` accepted a `GasProperties` or the new `GasMixture`, and `typical_gap_r_value()`
-  computed gaps outside its 6–15 mm table instead of clamping them (PR-TBD).
-- `StationIndex.nearest(max_distance_km=...)` missed stations across the ±180° meridian and some near
-  the poles (PR-TBD).
-- `migrate()` and `async_migrate()` raised `MigrationError` when a step's output was not at its target
-  version (e.g. returned unchanged), instead of reporting success (PR-TBD).
-- `write_epjson` raised `DuplicateObjectError` for two objects of one type sharing a blank name instead
-  of keeping only the last (PR-TBD).
-- `validate_document` reported a bad type, choice or range inside extensible groups (`E003`–`E008`,
-  `vertices[2].vertex_z_coordinate`) and warned (`W007`) about a missing `Building` or
-  `GlobalGeometryRules` (PR-TBD).
-- A file whose version is newer than every bundled schema warned that the newest schema was used
-  (PR-TBD).
 - `set_wwr` made each window `wwr` times its wall's area and inside it on gable and triangular walls,
   warning where none fits; it left non-exterior walls and doors alone and replaced simplified `Window`
   objects instead of adding beside them (PR-TBD).
@@ -102,12 +81,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RoofCeiling:Detailed`; an open shell's volume warns and is floor area times height (PR-TBD).
 - `rotate_building`, `scale_building` and `bounding_box` warned in `Relative` models whose zones have an
   origin or relative north, which they do not transform (PR-TBD).
+- `migrate()` and `async_migrate()` raised `MigrationError` when a step's output was not at its target
+  version (e.g. returned unchanged), instead of reporting success (PR-TBD).
+- `write_epjson` raised `DuplicateObjectError` for two objects of one type sharing a blank name instead
+  of keeping only the last (PR-TBD).
+- `validate_document` reported a bad type, choice or range inside extensible groups (`E003`–`E008`,
+  `vertices[2].vertex_z_coordinate`) and warned (`W007`) about a missing `Building` or
+  `GlobalGeometryRules` (PR-TBD).
+- A file whose version is newer than every bundled schema warned that the newest schema was used
+  (PR-TBD).
 - `Schedule:Compact` and `Schedule:Week:Compact` matched day types as EnergyPlus does (`Weekday`,
   `For:Weekdays`, any case); duplicate or unknown `For:` fields and garbled `Until:` fields became
   `compact_problems` (`E011`), and unassigned day types warn (PR-TBD).
 - Schedule evaluation warned when blank Schedule:File rows were skipped and when a design-day
   `RunPeriodControl:SpecialDays` was not applied; the agent reference no longer claimed
   `ScheduleTypeLimits` resolution (PR-TBD).
+- Thermal calculations ignored low-e coatings, gas mixtures, custom gases, green-roof soil and C-/F-factor
+  constructions and gave SHGC 1.0 for spectral glazing; they computed these (so glazing U-values shifted),
+  returned `None` for spectral glazing and warned when they skipped a layer (PR-TBD).
+- `gas_gap_resistance()` accepted a `GasProperties` or the new `GasMixture`, and `typical_gap_r_value()`
+  computed gaps outside its 6–15 mm table instead of clamping them (PR-TBD).
+- `StationIndex.nearest(max_distance_km=...)` missed stations across the ±180° meridian and some near
+  the poles (PR-TBD).
+- `HTMLResult` read the `Report:` and `For:` labels of EnergyPlus's real `eplustbl.htm`, so
+  `for_string` was filled and `tablesbyreport()` grouped tables by their actual report (PR-TBD).
+- `CSVResult` stored `0.0` for blank cells, filling the Daily and Monthly columns of an hourly CSV
+  with zeros; blanks are skipped and `CSVColumn.timestamps` dates each value (PR-TBD).
+- The simulation cache key ignored the EnergyPlus build and `output_prefix`, so a hit could return
+  another build's results or files named for another prefix (PR-TBD).
+- `result.errors` for a run with no `.err` file read as a clean report; it now sets
+  `err_file_missing`, and `warmup_converged` reads EnergyPlus's real non-convergence warning
+  (PR-TBD).
+- `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
+  and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy (PR-TBD).
 
 ## [1.4.0] - 2026-12-17
 
