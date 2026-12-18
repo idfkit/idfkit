@@ -42,7 +42,12 @@ __all__ = [
 # Regex patterns for parsing Schedule:Compact fields. EnergyPlus reads a keyword with or without its
 # colon, and with space before it: ``Through 12/31``, ``Through : 12/31``, ``For AllDays`` and
 # ``Until 24:00`` all appear in its example files. The keyword must be followed by a colon or a space.
-_THROUGH_PATTERN = re.compile(r"^through(?:\s*:\s*|\s+)(\d{1,2})[/\-](\d{1,2})$", re.IGNORECASE)
+_THROUGH_PATTERN = re.compile(r"^through(?:\s*:\s*|\s+)(.+)$", re.IGNORECASE)
+# The date forms EnergyPlus 24.1 reads after ``Through:``: ``10/31``, ``10-31``, ``10:31`` and ``10 31``,
+# ``Oct 31``, ``31 Oct`` and ``October 31``. It refuses ``12.31`` ("Invalid \"Through:\" date").
+_NUMERIC_DATE = re.compile(r"^(\d{1,2})\s*[/\-:\s]\s*(\d{1,2})$")
+_MONTH_DAY = re.compile(r"^([a-z]+)\s+(\d{1,2})$", re.IGNORECASE)
+_DAY_MONTH = re.compile(r"^(\d{1,2})\s+([a-z]+)$", re.IGNORECASE)
 _FOR_PATTERN = re.compile(r"^for(?:\s*:\s*|\s+)(.+)$", re.IGNORECASE)
 _UNTIL_PATTERN = re.compile(r"^until(?:\s*:\s*|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?$", re.IGNORECASE)
 _INTERPOLATE_PATTERN = re.compile(r"^interpolate(?:\s*:\s*|\s+)(yes|no|average|linear)$", re.IGNORECASE)
@@ -84,10 +89,46 @@ def _process_through(state: _ParseState, match: re.Match[str]) -> None:
             state.current_period.day_rules.append(state.current_rule)
         state.periods.append(state.current_period)
 
-    month = int(match.group(1))
-    day = int(match.group(2))
-    state.current_period = CompactPeriod(end_month=month, end_day=day, day_rules=[])
+    end = _through_date(match.group(1).strip())
+    if end is None:
+        state.problems.append(f"field {state.field_index + 1} {match.group(0)!r} is not a date EnergyPlus reads")
+        state.current_period = None
+        state.current_rule = None
+        return
+    state.current_period = CompactPeriod(end_month=end[0], end_day=end[1], day_rules=[])
     state.current_rule = None
+
+
+def _through_date(text: str) -> tuple[int, int] | None:
+    """The ``(month, day)`` a ``Through:`` date names, in any form EnergyPlus reads, or None."""
+    if numeric := _NUMERIC_DATE.match(text):
+        month, day = int(numeric.group(1)), int(numeric.group(2))
+    elif named := _MONTH_DAY.match(text):
+        month, day = _month_number(named.group(1)), int(named.group(2))
+    elif named := _DAY_MONTH.match(text):
+        month, day = _month_number(named.group(2)), int(named.group(1))
+    else:
+        return None
+    try:
+        date(2000, month, day)  # EnergyPlus's schedule calendar is a leap year: 2/29 is a date
+    except ValueError:
+        return None
+    return month, day
+
+
+def _month_number(name: str) -> int:
+    """1-12 for a month name or its three-letter abbreviation, 0 for anything else."""
+    folded = name.lower()
+    for number, full in enumerate(_FULL_MONTHS, start=1):
+        if len(folded) >= 3 and full.startswith(folded):
+            return number
+    return 0
+
+
+_FULL_MONTHS = (
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+)  # fmt: skip
 
 
 def _process_for(state: _ParseState, match: re.Match[str]) -> None:

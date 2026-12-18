@@ -986,3 +986,27 @@ class TestEnergyPlusDayTypeMatching:
         sched = _make_compact("Through: 12/31", "For: Funday", "Until: 24:00", "1")
         with pytest.raises(MalformedScheduleError):
             evaluate(sched, self.MONDAY)
+
+
+class TestThroughDateForms:
+    """Every ``Through:`` spelling EnergyPlus 24.1 ran reads as the date it read.
+
+    Measured: 1ZoneUncontrolled runs with ``Through: 4/30 ... 1.0`` then ``Through: <form> ... 2.0`` ran
+    with no error for ``10:31`` (2.0 from 5/1 through 10/31), ``12 31``, ``Dec 31``, ``31 Dec`` and
+    ``December 31``, and refused ``12.31`` ("Invalid "Through:" date").
+    """
+
+    @pytest.mark.parametrize("form", ["10/31", "10-31", "10:31", "10 31", "Oct 31", "31 Oct", "October 31"])
+    def test_energyplus_date_forms_read_as_october_31(self, form: str) -> None:
+        sched = _make_compact(
+            "Through: 4/30", "For: AllDays", "Until: 24:00", "1.0",
+            f"Through: {form}", "For: AllDays", "Until: 24:00", "2.0",
+            "Through: 12/31", "For: AllDays", "Until: 24:00", "3.0",
+        )  # fmt: skip
+        assert compact_problems(sched) == []
+        assert evaluate(sched, datetime(2023, 10, 31, 12)) == 2.0
+        assert evaluate(sched, datetime(2023, 11, 1, 12)) == 3.0
+
+    def test_a_date_energyplus_refuses_is_a_problem(self) -> None:
+        sched = _make_compact("Through: 12.31", "For: AllDays", "Until: 24:00", "1.0")
+        assert any("12.31" in problem for problem in compact_problems(sched))
