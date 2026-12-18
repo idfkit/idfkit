@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
     from .objects import IDFObject
     from .simulation.result import SimulationResult
+    from .weather.designday import DesignDayType
 
 __all__ = [
     "DanglingReferenceError",
@@ -24,6 +25,7 @@ __all__ = [
     "IdfKitError",
     "InvalidFieldError",
     "MigrationError",
+    "MissingDesignDaysError",
     "MissingRequiredFieldError",
     "NoDesignDaysError",
     "ObjectNotFoundError",
@@ -1000,3 +1002,64 @@ class NoDesignDaysError(IdfKitError):
                 msg += f"\n  - {suggestion}"
 
         super().__init__(msg)
+
+
+class MissingDesignDaysError(NoDesignDaysError):
+    """Raised when a DDY file lacks design days that were explicitly requested.
+
+    [DesignDayManager.apply_to_model][idfkit.weather.designday.DesignDayManager.apply_to_model]
+    raises it before it changes the model, so existing design days are kept. It subclasses
+    [NoDesignDaysError][idfkit.exceptions.NoDesignDaysError], so code that falls back to a nearby
+    station on that error handles both.
+
+    Attributes:
+        missing: The requested design day types the DDY file does not contain. For a group
+            request (``"both"``, ``"all"``, ``include_wind``) of which nothing was found, every
+            member of the group.
+        available: The design day types the DDY file does contain.
+    """
+
+    def __init__(
+        self,
+        missing: Sequence[DesignDayType],
+        available: Sequence[DesignDayType],
+        *,
+        station_name: str | None = None,
+        ddy_path: str | None = None,
+    ) -> None:
+        self.missing: list[DesignDayType] = list(missing)
+        self.available: list[DesignDayType] = list(available)
+        self.station_name = station_name
+        self.ddy_path = ddy_path
+        self.nearby_suggestions: list[str] = []
+
+        source = f"'{station_name}'" if station_name else f"'{ddy_path}'" if ddy_path else "the DDY file"
+        msg = (
+            f"The DDY file for {source} lacks requested design days: "
+            f"{', '.join(t.value for t in self.missing)}. "
+            f"Available: {', '.join(t.value for t in self.available) or 'none'}. "
+            "The model was not changed; request a percentile the file has."
+        )
+        IdfKitError.__init__(self, msg)
+
+    def __reduce__(
+        self,
+    ) -> tuple[
+        Callable[..., MissingDesignDaysError],
+        tuple[list[DesignDayType], list[DesignDayType], str | None, str | None],
+        dict[str, Any],
+    ]:
+        # The keyword-only arguments do not survive the default exception pickling, which calls
+        # the class with self.args, the message.
+        return (
+            _make_missing_design_days,
+            (self.missing, self.available, self.station_name, self.ddy_path),
+            {"nearby_suggestions": self.nearby_suggestions},
+        )
+
+
+def _make_missing_design_days(
+    missing: list[DesignDayType], available: list[DesignDayType], station_name: str | None, ddy_path: str | None
+) -> MissingDesignDaysError:
+    """Rebuild a pickled [MissingDesignDaysError][idfkit.exceptions.MissingDesignDaysError]."""
+    return MissingDesignDaysError(missing, available, station_name=station_name, ddy_path=ddy_path)

@@ -6,10 +6,14 @@ import re
 import stat
 import sys
 from pathlib import Path
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from idfkit import new_document
+from idfkit.document import IDFDocument
+from idfkit.exceptions import MissingDesignDaysError, NoDesignDaysError
 from idfkit.weather.designday import (
     DesignDayManager,
     DesignDayType,
@@ -262,8 +266,6 @@ class TestDesignDayManager:
 class TestApplyToModel:
     @pytest.fixture()
     def model(self) -> object:
-        from idfkit import new_document
-
         return new_document()
 
     def test_apply_default(self, model: object) -> None:
@@ -400,8 +402,6 @@ class TestNoDesignDaysError:
         ddm.raise_if_empty()
 
     def test_raise_if_empty_raises_for_empty_ddy(self) -> None:
-        from idfkit.exceptions import NoDesignDaysError
-
         ddm = DesignDayManager(_FIXTURES / "empty.ddy")
         with pytest.raises(NoDesignDaysError) as exc_info:
             ddm.raise_if_empty()
@@ -412,8 +412,6 @@ class TestNoDesignDaysError:
         assert "empty.ddy" in error.ddy_path
 
     def test_error_includes_station_name_from_location(self) -> None:
-        from idfkit.exceptions import NoDesignDaysError
-
         ddm = DesignDayManager(_FIXTURES / "empty.ddy")
         with pytest.raises(NoDesignDaysError) as exc_info:
             ddm.raise_if_empty()
@@ -423,7 +421,6 @@ class TestNoDesignDaysError:
 
     def test_station_name_from_station_object(self, tmp_path: Path) -> None:
         """When no Site:Location, station name comes from WeatherStation (lines 245-246)."""
-        from idfkit.exceptions import NoDesignDaysError
 
         ddy = tmp_path / "bare.ddy"
         ddy.write_text("\n Version,\n    25.2;\n")
@@ -437,7 +434,6 @@ class TestNoDesignDaysError:
 
     def test_nearby_suggestions_with_station(self, tmp_path: Path) -> None:
         """When station is set, nearby suggestions are looked up (lines 250-267)."""
-        from idfkit.exceptions import NoDesignDaysError
         from idfkit.weather.index import StationIndex
         from idfkit.weather.station import SpatialResult
 
@@ -467,7 +463,6 @@ class TestNoDesignDaysError:
 
     def test_nearby_suggestions_handles_load_failure(self, tmp_path: Path) -> None:
         """If StationIndex.load() fails, nearby suggestions are empty (line 266)."""
-        from idfkit.exceptions import NoDesignDaysError
 
         ddy = tmp_path / "bare.ddy"
         ddy.write_text("\n Version,\n    25.2;\n")
@@ -482,8 +477,6 @@ class TestNoDesignDaysError:
         assert exc_info.value.nearby_suggestions == []
 
     def test_nearby_suggestions_empty_when_no_station(self) -> None:
-        from idfkit.exceptions import NoDesignDaysError
-
         ddm = DesignDayManager(_FIXTURES / "empty.ddy")
         with pytest.raises(NoDesignDaysError) as exc_info:
             ddm.raise_if_empty()
@@ -492,8 +485,6 @@ class TestNoDesignDaysError:
         assert error.nearby_suggestions == []
 
     def test_error_message_includes_ddy_path(self) -> None:
-        from idfkit.exceptions import NoDesignDaysError
-
         ddm = DesignDayManager(_FIXTURES / "empty.ddy")
         with pytest.raises(NoDesignDaysError) as exc_info:
             ddm.raise_if_empty()
@@ -505,7 +496,6 @@ class TestNoDesignDaysError:
 class TestApplyAshraeSizing:
     def test_general_preset(self) -> None:
         """apply_ashrae_sizing with general preset (lines 438-442)."""
-        from idfkit import new_document
 
         model = new_document()
         station = _make_station()
@@ -522,7 +512,6 @@ class TestApplyAshraeSizing:
 
     def test_90_1_preset(self) -> None:
         """apply_ashrae_sizing with 90.1 preset (lines 440-441)."""
-        from idfkit import new_document
 
         model = new_document()
         station = _make_station()
@@ -539,8 +528,6 @@ class TestApplyAshraeSizing:
 
     def test_raises_for_empty_ddy(self, tmp_path: Path) -> None:
         """apply_ashrae_sizing raises NoDesignDaysError for empty DDY."""
-        from idfkit import new_document
-        from idfkit.exceptions import NoDesignDaysError
 
         model = new_document()
         station = _make_station()
@@ -678,3 +665,69 @@ class TestSanitizeDdyFileEditsInPlace:
             sanitize_ddy_file(path)
 
         assert not any("Sanitized" in r.message for r in caplog.records)
+
+
+class TestApplyToModelSelectionErrors:
+    """A selection the DDY cannot satisfy raises and leaves the model untouched."""
+
+    @staticmethod
+    def _model_with_existing_days() -> tuple[IDFDocument[Literal[True]], list[str]]:
+        model = new_document()
+        DesignDayManager(_FIXTURES / "sample.ddy").apply_to_model(model, heating="both", cooling="all")
+        return model, [d.name for d in model["SizingPeriod:DesignDay"]]
+
+    @pytest.mark.parametrize(
+        ("kwargs", "param"),
+        [({"cooling": "5%"}, "cooling"), ({"heating": "98%"}, "heating"), ({"cooling": "1"}, "cooling")],
+    )
+    def test_unrecognised_percentile_raises_value_error(self, kwargs: dict[str, str], param: str) -> None:
+        model, before = self._model_with_existing_days()
+        ddm = DesignDayManager(_FIXTURES / "sample.ddy")
+        with pytest.raises(ValueError, match=param):
+            ddm.apply_to_model(model, **kwargs)  # pyright: ignore[reportArgumentType]
+        assert [d.name for d in model["SizingPeriod:DesignDay"]] == before
+
+    def test_missing_requested_percentile_raises_and_keeps_existing_days(self) -> None:
+        model, before = self._model_with_existing_days()
+        ddm = DesignDayManager(_FIXTURES / "sample.ddy")
+        with pytest.raises(MissingDesignDaysError) as exc_info:
+            ddm.apply_to_model(model, heating="99.6%", cooling="2%", include_wet_bulb=True)
+        err = exc_info.value
+        assert isinstance(err, NoDesignDaysError)
+        assert DesignDayType.COOLING_DB_2 in err.missing
+        assert DesignDayType.COOLING_WB_2 in err.missing
+        assert DesignDayType.HEATING_99_6 not in err.missing
+        assert "cooling_db_2" in str(err)
+        assert [d.name for d in model["SizingPeriod:DesignDay"]] == before
+
+    def test_missing_optional_category_raises(self) -> None:
+        """include_* asks for a category; none of it in the DDY is an error, not a silent skip."""
+
+        model = new_document()
+        ddm = DesignDayManager(_FIXTURES / "sample.ddy")
+        with pytest.raises(MissingDesignDaysError):
+            ddm.apply_to_model(model, cooling="0.4%", include_enthalpy=True)
+        assert "SizingPeriod:DesignDay" not in model or len(model["SizingPeriod:DesignDay"]) == 0
+
+    def test_all_adds_the_percentiles_present(self) -> None:
+        """``cooling="all"`` takes every cooling percentile the DDY has (sample lacks 2%)."""
+
+        model = new_document()
+        names = DesignDayManager(_FIXTURES / "sample.ddy").apply_to_model(model, cooling="all")
+        assert len(names) == 3  # heating 99.6% + cooling .4% + 1%
+
+    def test_apply_ashrae_sizing_90_1_raises_when_wet_bulb_day_missing(self, tmp_path: Path) -> None:
+        text = (_FIXTURES / "sample.ddy").read_text()
+        blocks = re.split(r"(?=\n\s*SizingPeriod:DesignDay,)", text)
+        ddy = tmp_path / "no_wb.ddy"
+        ddy.write_text("".join(b for b in blocks if "Condns WB=>MDB" not in b))
+        mock_downloader = MagicMock()
+        mock_downloader.get_ddy.return_value = ddy
+        model = new_document()
+        with (
+            patch("idfkit.weather.download.WeatherDownloader", return_value=mock_downloader),
+            pytest.raises(MissingDesignDaysError) as exc_info,
+        ):
+            apply_ashrae_sizing(model, _make_station(), standard="90.1")
+        assert exc_info.value.missing == [DesignDayType.COOLING_WB_1]
+        assert "SizingPeriod:DesignDay" not in model or len(model["SizingPeriod:DesignDay"]) == 0

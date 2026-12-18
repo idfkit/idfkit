@@ -62,7 +62,8 @@ from idfkit.thermal import (
 
 from idfkit.thermal.gas import (
     GasType,  # Literal["Air", "Argon", "Krypton", "Xenon"]
-    GasProperties,
+    GasProperties,  # one gas's temperature-dependent coefficients
+    GasMixture,  # mole-fraction mixture of gases
     get_gas_properties,
     gas_gap_resistance,
     typical_gap_r_value,
@@ -79,7 +80,7 @@ for layer in layers:
 
 
 # --8<-- [start:r-u-value]
-# Opaque wall: includes interior + exterior film resistances by default (NFRC)
+# Opaque wall: adds ASHRAE vertical-wall films (exterior 0.03 + interior 0.12) by default
 r = calculate_r_value(wall)
 r_no_films = calculate_r_value(wall, include_films=False)
 
@@ -118,9 +119,35 @@ r_gap = gas_gap_resistance(
     delta_t=15.0,
 )
 
-# Quick lookup of "typical" R-value (used by simplified glazing)
+# Quick clear-glass R-value: gas_gap_resistance, interpolated between 6, 9, 12 and 15 mm
 r = typical_gap_r_value("Argon", thickness_mm=12.0)
+
+# Low-e: pass the emissivities of the two faces bounding the gap
+r_low_e = gas_gap_resistance("Argon", 0.012, emissivity_1=0.04, emissivity_2=0.84)
 # --8<-- [end:gas-gap]
+
+
+# --8<-- [start:gas-mixture]
+from idfkit.thermal.gas import GasMixture, GasProperties, gas_gap_resistance, get_gas_properties
+
+mix = GasMixture.from_fractions({"Argon": 0.9, "Air": 0.1})  # sum to 1 within 0.01, used as given
+r_mix = gas_gap_resistance(mix, thickness=0.0127)
+
+argon = get_gas_properties("Argon")  # a GasProperties; build your own for a custom gas
+custom = GasProperties(
+    conductivity_a=argon.conductivity_a,
+    conductivity_b=argon.conductivity_b,
+    conductivity_c=0.0,
+    viscosity_a=argon.viscosity_a,
+    viscosity_b=argon.viscosity_b,
+    viscosity_c=0.0,
+    specific_heat_a=521.93,
+    specific_heat_b=0.0,
+    specific_heat_c=0.0,
+    molecular_weight=39.948,
+)
+r_custom = gas_gap_resistance(custom, thickness=0.0127)
+# --8<-- [end:gas-mixture]
 
 
 # --8<-- [start:worked-example]
