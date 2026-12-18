@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ._finite import NON_FINITE_DETAIL, non_finite_fields
 from ._surface_types import is_fenestration_door
-from .exceptions import closest_names
+from .exceptions import UnknownObjectTypeError, closest_name, closest_names
 from .objects import IDFObject, is_blank_slot
 
 __all__ = [
@@ -158,6 +158,7 @@ def validate_document(  # noqa: C901
     check_singletons: bool = True,
     object_types: list[str] | None = None,
     check_geometry: bool = True,
+    check_required_objects: bool = False,
 ) -> ValidationResult:
     """
     Validate an IDF document against schema.
@@ -173,14 +174,24 @@ def validate_document(  # noqa: C901
         check_types: Check field types
         check_ranges: Check numeric ranges
         check_singletons: Check singleton (maxProperties) constraints
-        object_types: Only validate these types (None = all)
+        object_types: Only validate these types (None = all). Names are matched
+            case-insensitively, as EnergyPlus matches them; a name the schema does not have
+            raises [UnknownObjectTypeError][idfkit.exceptions.UnknownObjectTypeError].
         check_geometry: Warn about a floor whose vertices make it face up, or a roof or
             ceiling that faces down (``W005``): the surface is upside down, as a clockwise
             footprint extruded into an inside-out zone is, and EnergyPlus runs it with
             only a warning and a wrong zone volume
+        check_required_objects: Warn about an object type every model must hold, ``Building``
+            or ``GlobalGeometryRules``, that the document lacks (``W007``). Off by default: a model
+            under construction or a fragment validates, and the default findings stay those of the
+            idfkit-conformance corpus. EnergyPlus refuses to run a model without them.
 
     Returns:
         ValidationResult with all issues found
+
+    Raises:
+        UnknownObjectTypeError: A name in *object_types* is not an object type of the schema
+            (nor one the document holds).
 
     Examples:
         Validate a model before running a simulation:
@@ -221,8 +232,13 @@ def validate_document(  # noqa: C901
         return ValidationResult(errors, warnings, info)
 
     # Determine which object types to validate
-    types_to_check = object_types or list(doc.collections.keys())
+    types_to_check = (
+        [_resolve_object_type(doc, schema, t) for t in object_types] if object_types else list(doc.collections.keys())
+    )
     logger.debug("Validating %d object type(s)", len(types_to_check))
+
+    if check_required_objects:
+        warnings.extend(_missing_required_types(doc, schema, None if not object_types else types_to_check))
 
     # Check singleton (maxProperties) constraints
     if check_singletons:
@@ -303,6 +319,51 @@ def validate_document(  # noqa: C901
         len(info),
     )
     return result
+
+
+def _resolve_object_type(doc: AnyIDFDocument, schema: EpJSONSchema, obj_type: str) -> str:
+    """The schema's spelling of *obj_type*, matched case-insensitively, as EnergyPlus matches it.
+
+    A type the schema lacks but *doc* holds is kept as given, so its objects are reported unknown (``W002``).
+
+    Raises:
+        UnknownObjectTypeError: Neither the schema nor *doc* has such a type. Validating nothing
+            for a misspelt type would report a model valid that was never checked.
+    """
+    resolved = schema.resolve_type_name(obj_type)
+    if resolved is None and obj_type in doc.collections:
+        return obj_type
+    if resolved is None:
+        raise UnknownObjectTypeError(obj_type, schema.version, closest_name(obj_type, schema.object_types))
+    return resolved
+
+
+def _missing_required_types(
+    doc: AnyIDFDocument, schema: EpJSONSchema, types_to_check: list[str] | None
+) -> list[ValidationError]:
+    """``W007`` for each type the schema requires in every model (``Building``, ``GlobalGeometryRules``) that *doc* lacks.
+
+    A warning rather than an error, although EnergyPlus refuses such a model: a document is often
+    validated while it is being built, or as a fragment to merge into a full model, and an empty
+    document has always validated. With *types_to_check*, only the types it names are reported.
+    """
+    findings: list[ValidationError] = []
+    for obj_type in schema.required_object_types:
+        if types_to_check is not None and obj_type not in types_to_check:
+            continue
+        if obj_type in doc.collections and len(doc.collections[obj_type]) > 0:
+            continue
+        findings.append(
+            ValidationError(
+                severity=Severity.WARNING,
+                obj_type=obj_type,
+                obj_name="",
+                field=None,
+                message=f"Required object '{obj_type}' is missing; EnergyPlus refuses to run a model without one",
+                code="W007",
+            )
+        )
+    return findings
 
 
 #: Schedule types whose values ``_schedule_values`` reads, for the type-limits check (``E012``).
@@ -692,6 +753,16 @@ def _validate_object(  # noqa: C901
                 )
         if rules.group_required is not None:
             errors.extend(_missing_group_keys(obj, *rules.group_required))
+
+    # Check the values inside extensible groups, which the per-field loop below sees only as a list
+    group_fields = rules.group_fields
+    if group_fields is not None and (check_types or check_ranges):
+        wrapper, group_rules = group_fields
+        errors.extend(
+            _group_value_errors(
+                obj, wrapper, group_rules, data.get(wrapper), check_types=check_types, check_ranges=check_ranges
+            )
+        )
 
     # Check field types and ranges
     for field_name, value in data.items():
@@ -1382,6 +1453,8 @@ class _ObjectRules:
             default, in each of its groups, or None when the type has no group or its groups require
             nothing.
         name_required: Whether the schema marks the type's Name ``is_required``.
+        group_fields: The extensible wrapper key and a compiled rule per key of its groups, or None
+            when the type has no extensible group.
     """
 
     fields: dict[str, _FieldRule]
@@ -1389,6 +1462,7 @@ class _ObjectRules:
     contributing: tuple[str, ...]
     group_required: tuple[str, tuple[str, ...]] | None = None
     name_required: bool = False
+    group_fields: tuple[str, dict[str, _FieldRule]] | None = None
 
 
 # Compiled object-type rules, keyed by schema version then object type.
@@ -1420,6 +1494,7 @@ def _object_rules(schema: EpJSONSchema, obj_type: str) -> _ObjectRules | None:
         contributing=tuple(name for name, spec in properties.items() if spec and spec.get("reference")),
         group_required=_group_required(schema, obj_type, properties),
         name_required=_name_required(schema, obj_type),
+        group_fields=_group_fields(schema, obj_type, properties),
     )
     by_type[obj_type] = rules
     return rules
@@ -1449,6 +1524,56 @@ def _group_required(
     keys: dict[str, Any] = items.get("properties", {})
     required = tuple(key for key in items.get("required", []) if "default" not in keys.get(key, {}))
     return (wrapper, required) if required else None
+
+
+def _group_fields(
+    schema: EpJSONSchema, obj_type: str, properties: dict[str, Any]
+) -> tuple[str, dict[str, _FieldRule]] | None:
+    """The wrapper key of *obj_type*'s extensible group and a compiled rule per key of its groups."""
+    pc = schema.get_parsing_cache(obj_type)
+    wrapper = pc.ext_wrapper_key if pc is not None else None
+    if not wrapper:
+        return None
+    items: dict[str, Any] = properties.get(wrapper, {}).get("items", {})
+    keys: dict[str, Any] = items.get("properties", {})
+    rules = {key: _compile_field_rule(spec) for key, spec in keys.items() if spec}
+    return (wrapper, rules) if rules else None
+
+
+def _group_value_errors(
+    obj: IDFObject,
+    wrapper: str,
+    rules: dict[str, _FieldRule],
+    groups: Any,
+    *,
+    check_types: bool,
+    check_ranges: bool,
+) -> list[ValidationError]:
+    """``E003`` to ``E008`` for each value inside *obj*'s extensible groups, named ``wrapper[i].key``.
+
+    The same type, choice and range checks a field's value gets. A key the group's schema does not
+    have, a blank slot and a NaN (reported by the field's own non-finite check) are passed over.
+    """
+    if not isinstance(groups, list):
+        return []
+    errors: list[ValidationError] = []
+    for index, group in enumerate(cast("list[Any]", groups)):
+        if not isinstance(group, dict):
+            continue
+        for key, value in cast("dict[str, Any]", group).items():
+            rule = rules.get(key)
+            if rule is None or value is None or value == "":
+                continue
+            if type(value) in rule.accepts_outright:
+                continue
+            if type(value) is str and value.lower() in rule.accepts_folded:
+                continue
+            error = rule.first_error(
+                obj, f"{wrapper}[{index}].{key}", value, check_types=check_types, check_ranges=check_ranges
+            )
+            if error is not None:
+                errors.append(error)
+    return errors
 
 
 # Reference lists that no field anywhere in a schema contributes to, keyed by schema version.

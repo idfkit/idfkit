@@ -24,7 +24,7 @@ from ._reparse import parse_migrated_idf, unmigrated_copy
 from ._typing import StrictT
 from .async_subprocess_backend import AsyncSubprocessMigrator
 from .chain import check_chain_binaries, normalize_target, plan_migration_chain, resolve_source_version
-from .diff import document_diff, verify_migration_output
+from .diff import document_diff, step_version_error, verify_migration_output
 from .progress import MigrationProgress
 from .report import MigrationDiff, MigrationReport, MigrationStep
 
@@ -123,7 +123,8 @@ async def async_migrate(
             model whose version names no supported release.
         TypeError: If *target_version* is a type that names no single release.
         ValueError: If the target is older than ``model.version``.
-        idfkit.exceptions.MigrationError: On any transition-step failure; the
+        idfkit.exceptions.MigrationError: On any transition-step failure,
+            including a step whose output is not at its target version; the
             exception's ``completed_steps`` records the prefix that succeeded. A
             step with no transition binary is reported before any step runs.
         idfkit.exceptions.EnergyPlusNotFoundError: If *migrator* is ``None``
@@ -313,6 +314,26 @@ async def _run_steps_async(
             ) from exc
 
         elapsed = time.monotonic() - start
+        version_error = step_version_error(step_result.idf_text, b)
+        if version_error is not None:
+            steps.append(
+                MigrationStep(
+                    from_version=a,
+                    to_version=b,
+                    success=False,
+                    binary=_infer_binary(migrator, a, b),
+                    stdout=step_result.stdout,
+                    stderr=step_result.stderr,
+                    audit_text=step_result.audit_text,
+                    runtime_seconds=elapsed,
+                )
+            )
+            raise MigrationError(
+                version_error,
+                from_version=a,
+                to_version=b,
+                completed_steps=tuple(completed_pairs),
+            )
         steps.append(
             MigrationStep(
                 from_version=a,

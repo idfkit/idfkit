@@ -16,11 +16,13 @@ import logging
 import mmap
 import re
 import time
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, cast
 
+from ._caller import first_caller_outside_idfkit
 from .cst import CSTNode, DocumentCST
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import (
@@ -144,6 +146,10 @@ _OBJECT_PATTERN = re.compile(
     re.DOTALL,
 )
 
+#: An object with no fields, ``Output:VariableDictionary;``, as it stands between two objects once its
+#: ``;`` is split off: an object type and nothing else.
+_FIELDLESS_TYPE_PATTERN = re.compile(rb"[A-Za-z][A-Za-z0-9:_/\-]*")
+
 #: What may follow the last terminated object without it being an unterminated one. ``\x1a`` is the
 #: DOS end-of-file marker that some legacy editors appended.
 _TRAILING_BLANK = b" \t\r\n\x0b\x0c\x1a"
@@ -182,11 +188,14 @@ _CST_OBJECT_RE = re.compile(
     r"(?:![^\n]*\n?)"  # Alt 1: comment line (no capture group)
     r"|"
     r"("  # Alt 2: object (capture group 1)
-    r"[A-Za-z][A-Za-z0-9:_ \t-]*\s*,"  #   Type name + first comma
-    # Fields with inline comments, then the semicolon, as an unrolled loop. The earlier nested form
-    # backtracked exponentially on an unterminated tail, as `_OBJECT_PATTERN` did (idfkit#187). A
-    # comment not ending in a newline runs to the end of the text, so no `;` can follow it anyway.
-    r"[^;!]*(?:![^\n]*\n[^;!]*)*;"
+    # The type name, the first comma, then fields with inline comments, then the semicolon, as an
+    # unrolled loop. The earlier nested form backtracked exponentially on an unterminated tail, as
+    # `_OBJECT_PATTERN` did (idfkit#187). A comment not ending in a newline runs to the end of the
+    # text, so no `;` can follow it anyway.
+    r"(?:[A-Za-z][A-Za-z0-9:_ \t-]*\s*,[^;!]*(?:![^\n]*\n[^;!]*)*"
+    # Or an object with no fields, ``Output:VariableDictionary;``: a type with no space in it, as
+    # `_FIELDLESS_TYPE_PATTERN` reads one, so ``Zone Z0;`` (a type missing its comma) is no object.
+    r"|(?P<fieldless>[A-Za-z][A-Za-z0-9:_/\-]*)\s*);"
     r"[^\n]*"  #   Trailing inline comment on semicolon line
     r"[\r\n]*"  #   Trailing newlines
     r")",
@@ -194,7 +203,40 @@ _CST_OBJECT_RE = re.compile(
 
 # Extracts the type name from a CST object node: everything before the first
 # comma that is not inside a leading comment.
-_CST_TYPE_NAME_RE = re.compile(r"^(?:![^\n]*\n)*([^;!,\n]*),", re.MULTILINE)
+_CST_TYPE_NAME_RE = re.compile(r"^(?:![^\n]*\n)*([^;!,\n]*)([,;])", re.MULTILINE)
+
+
+def _excerpt(text: str, *, cut: bool = False) -> str:
+    """*text* as a finding quotes it: runs of whitespace as one space, cut after ``_UNTERMINATED_EXCERPT`` characters.
+
+    *cut* marks *text* as the head of a longer text, so the excerpt ends in ``...`` anyway. Text
+    that is only whitespace, such as a no-break space, would quote as nothing; its characters are
+    escaped instead (``\\xa0``), so the finding shows what it is about.
+    """
+    excerpt = " ".join(text.split())
+    if not excerpt and text.strip(" \t\r\n"):
+        excerpt = text.strip(" \t\r\n").encode("unicode_escape").decode("ascii")
+    if cut or len(excerpt) > _UNTERMINATED_EXCERPT:
+        excerpt = excerpt[:_UNTERMINATED_EXCERPT] + "..."
+    return excerpt
+
+
+def _fieldless_object(obj_type: str, pc: ParsingCache | None) -> IDFObject:
+    """An object of *obj_type* written with no fields (``Type;``): a blank name, every field unset."""
+    if pc is None:
+        return IDFObject(obj_type=obj_type, name="", data={})
+    return IDFObject(
+        obj_type=obj_type,
+        name="",
+        data={},
+        schema=pc.obj_schema,
+        field_order=list(pc.field_names) if pc.has_name else list(pc.all_field_names),
+        ref_fields=pc.ref_fields,
+        extensibles=frozenset(pc.ext_field_names),
+        wrapper_key=pc.ext_wrapper_key,
+        ext_inner_names=tuple(pc.ext_inner_props.keys()),
+        aliases=pc.field_aliases,
+    )
 
 
 def _coerce_value_fast(field_type: str | None, value: str) -> Any:
@@ -399,7 +441,10 @@ def parse_idf(
             are valid UTF-8, and as latin-1 otherwise. A leading UTF-8 byte-order mark is dropped.
             The document remembers the encoding, and [save_idf][idfkit.writers.save_idf] writes it
             back unless told otherwise.
-        strict_parsing: If True, fail fast on malformed objects (default: True)
+        strict_parsing: If True, fail fast on malformed objects (default: True). Text between objects
+            that is not an object (``Zone Z0;``, a stray line) raises too; with ``False`` it is
+            skipped with a ``UserWarning`` and a diagnostic. ``Type;`` is read as an object of
+            that type with every field unset.
         strict: When ``True``, accessing or setting an unknown field name on any
             IDFObject raises [InvalidFieldError][idfkit.exceptions.InvalidFieldError] instead
             of returning ``None``, and assigning a value the schema refuses raises
@@ -717,8 +762,17 @@ class IDFParser:
         # keeps the scanner off the unterminated tail, which is reported on its own below.
         end = content.rfind(b";") + 1
 
+        # The end of the text read so far: what lies between it and the next match was not matched.
+        # A UTF-8 byte-order mark left in the text by a codec that does not drop it (``latin-1``,
+        # ``cp1252``) is blank, as EnergyPlus 24.1.0 reads it.
+        scanned = len(_UTF8_BOM) if content.startswith(_UTF8_BOM) else 0
         for match in _OBJECT_PATTERN.finditer(content, 0, end):
             match_offset = match.start(1)
+            if match_offset > scanned:
+                self._parse_unmatched(
+                    content, scanned, match_offset, doc, schema, type_cache, canonical_cache, skipped_types
+                )
+            scanned = match.end()
             obj_type: str | None = None
             obj_name: str | None = None
 
@@ -765,12 +819,103 @@ class IDFParser:
                     offset=match_offset,
                 )
 
+        if end > scanned:
+            self._parse_unmatched(content, scanned, end, doc, schema, type_cache, canonical_cache, skipped_types)
+
         if skipped_types:
             logger.warning(
                 "Skipped %d unknown object type(s): %s", len(skipped_types), ", ".join(sorted(skipped_types))
             )
 
         self._check_unterminated_tail(content, end, encoding)
+
+    def _parse_unmatched(
+        self,
+        content: bytes,
+        start: int,
+        stop: int,
+        doc: AnyIDFDocument,
+        schema: EpJSONSchema | None,
+        type_cache: dict[str, ParsingCache | None],
+        canonical_cache: dict[str, str],
+        skipped_types: set[str],
+    ) -> None:
+        """Read the text between two objects, which the object pattern did not match.
+
+        It is almost always blank. A ``Type;`` there is an object with no fields, every one at its
+        default, which EnergyPlus reads (``Output:VariableDictionary;``); it is added to *doc*. A
+        ``Type;`` naming no object type is an unknown type. Any other text (``Zone Z0;``, a stray
+        line) is content the parse would lose: it raises with strict parsing, and is otherwise
+        skipped with a warning and a ``ParseError`` diagnostic. A lone ``;`` loses nothing and is
+        passed over. *content* has had its comments stripped already.
+        """
+        if not content[start:stop].strip(_TRAILING_BLANK):
+            return
+        pos = start
+        while pos < stop:
+            semicolon = content.find(b";", pos, stop)
+            segment_end = stop if semicolon < 0 else semicolon
+            segment = content[pos:segment_end]
+            stripped = segment.strip(_TRAILING_BLANK)
+            if stripped:
+                offset = pos + len(segment) - len(segment.lstrip(_TRAILING_BLANK))
+                self._parse_unmatched_segment(
+                    content,
+                    offset,
+                    stripped,
+                    terminated=semicolon >= 0,
+                    doc=doc,
+                    schema=schema,
+                    type_cache=type_cache,
+                    canonical_cache=canonical_cache,
+                    skipped_types=skipped_types,
+                )
+            pos = segment_end + 1
+
+    def _parse_unmatched_segment(
+        self,
+        content: bytes,
+        offset: int,
+        text: bytes,
+        *,
+        terminated: bool,
+        doc: AnyIDFDocument,
+        schema: EpJSONSchema | None,
+        type_cache: dict[str, ParsingCache | None],
+        canonical_cache: dict[str, str],
+        skipped_types: set[str],
+    ) -> None:
+        """Handle one non-blank piece of unmatched text starting at *offset*: see `_parse_unmatched`."""
+        encoding = self._encoding
+        decoded = text.decode(encoding, errors="replace")
+        if terminated and _FIELDLESS_TYPE_PATTERN.fullmatch(text) is not None:
+            pc, should_skip, obj_type = self._resolve_type_cache(
+                content=content,
+                schema=schema,
+                type_cache=type_cache,
+                canonical_cache=canonical_cache,
+                skipped_types=skipped_types,
+                obj_type=decoded,
+                obj_name=None,
+                match_offset=offset,
+            )
+            if should_skip:
+                return
+            doc._adopt(_fieldless_object(obj_type, pc))  # pyright: ignore[reportPrivateUsage]
+            return
+
+        excerpt = _excerpt(decoded)
+        if decoded.isspace():
+            # A no-break space (``\xa0``) or another space outside ASCII: EnergyPlus 24.1.0 does not
+            # read it as blank, but as the start of the next object's type, which it then refuses.
+            message = f'Text outside any object: "{excerpt}" (a space character EnergyPlus does not read as blank)'
+        else:
+            message = f'Text outside any object: "{excerpt}" (missing "," after the object type?)'
+        if self._strict_parsing:
+            self._raise_parse_error(content, offset, message)
+        logger.warning("Skipping %s", message)
+        warnings.warn(f"{message} in {self._filepath}; skipped", UserWarning, stacklevel=first_caller_outside_idfkit())
+        self._record(message, code="ParseError", content=content, offset=offset)
 
     def _check_unterminated_tail(self, content: bytes, end: int, encoding: str) -> None:
         """Report text after the last ``;`` that is not blank, which is an object missing its ``;``.
@@ -791,9 +936,7 @@ class IDFParser:
         obj_type = type_match.group(1).decode(encoding, errors="replace").strip() if type_match else None
         # Only a few bytes per quoted character are needed; the tail may be most of the file.
         head = stripped[: _UNTERMINATED_EXCERPT * 8].decode(encoding, errors="replace")
-        excerpt = " ".join(head.split())
-        if len(excerpt) > _UNTERMINATED_EXCERPT or len(stripped) > _UNTERMINATED_EXCERPT * 8:
-            excerpt = excerpt[:_UNTERMINATED_EXCERPT] + "..."
+        excerpt = _excerpt(head, cut=len(stripped) > _UNTERMINATED_EXCERPT * 8)
         message = f'Unterminated object near "{excerpt}" (missing ";")'
 
         if self._strict_parsing:
@@ -1332,6 +1475,12 @@ def _build_idf_cst(text: str) -> DocumentCST:
     for m in _CST_OBJECT_RE.finditer(text):
         if m.group(1) is None:
             continue  # Comment match — will be part of surrounding text node
+        if m.group("fieldless") is not None:
+            # The parser reads ``Type;`` as an object only when it stands alone between objects;
+            # the ``Z0;`` of ``Zone Z0;`` is the tail of text it skipped, which stays text here.
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            if text[max(pos, line_start) : m.start()].strip():
+                continue
         if m.start() > pos:
             nodes.append(CSTNode(text=text[pos : m.start()]))
         nodes.append(CSTNode(text=m.group(1)))
@@ -1418,4 +1567,7 @@ def _cst_node_type_name(node: CSTNode) -> str | None:
     if m is None:
         return None
     name = m.group(1).strip()
+    if m.group(2) == ";" and _FIELDLESS_TYPE_PATTERN.fullmatch(name.encode("ascii", "replace")) is None:
+        # ``Zone Z0;`` is text the parser skipped, not an object with no fields: see `_CST_OBJECT_RE`.
+        return None
     return name or None
