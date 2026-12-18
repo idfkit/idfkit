@@ -68,8 +68,8 @@ view_model(doc, config=cfg).show()
 # --8<-- [start:floor-plans]
 from idfkit.visualization import view_floor_plan, view_exploded
 
-# Single-story plan
-view_floor_plan(doc, z_cut=0.5).show()  # cuts at Z=0.5 m
+# Ground-storey section of a multi-storey model
+view_floor_plan(doc, z_cut=0.5).show()  # section at Z=0.5 m: only the storey it cuts
 
 # Per-zone exploded view
 view_exploded(doc, separation=2.0).show()  # each zone offset by 2 m

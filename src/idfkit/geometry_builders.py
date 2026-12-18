@@ -17,13 +17,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ._surface_types import VERTEX_SURFACE_TYPES, is_fenestration_door
+from ._zones import warn_if_zones_placed
 from .geometry import (
     Polygon3D,
     Vector3D,
     get_surface_coords,
     polygon_area_2d,
     polygon_difference_parts_2d,
-    polygon_intersection_2d,
+    polygon_intersection_parts_2d,
     set_surface_coords,
 )
 
@@ -94,6 +95,18 @@ def get_geometry_convention(doc: AnyIDFDocument) -> tuple[str, bool]:
 # ---------------------------------------------------------------------------
 
 
+def _drop_repeated_vertices(fp: list[tuple[float, float]], tol: float = 1e-9) -> list[tuple[float, float]]:
+    """Drop vertices that repeat their predecessor, including a closing vertex repeating the first."""
+    out: list[tuple[float, float]] = []
+    for p in fp:
+        if out and abs(p[0] - out[-1][0]) <= tol and abs(p[1] - out[-1][1]) <= tol:
+            continue
+        out.append(p)
+    while len(out) > 1 and abs(out[-1][0] - out[0][0]) <= tol and abs(out[-1][1] - out[0][1]) <= tol:
+        out.pop()
+    return out
+
+
 def counter_clockwise_footprint(
     footprint: Sequence[tuple[float, float]], what: str = "Footprint"
 ) -> list[tuple[float, float]]:
@@ -103,6 +116,10 @@ def counter_clockwise_footprint(
     a clockwise one gives walls facing into the building, a floor facing up
     and a roof facing down, which EnergyPlus simulates (with warnings) as an
     inside-out zone of negative volume.  The first vertex is kept first.
+
+    A vertex repeating the one before it is dropped, and so is a last vertex
+    repeating the first (a closed ring, as GeoJSON and shapely write it):
+    each would otherwise extrude into a wall of zero area.
 
     Args:
         footprint: 2-D polygon as ``(x, y)`` tuples, in either order.
@@ -119,9 +136,9 @@ def counter_clockwise_footprint(
         >>> counter_clockwise_footprint([(0, 0), (0, 2), (3, 2), (3, 0)])
         [(0, 0), (3, 0), (3, 2), (0, 2)]
     """
-    fp = list(footprint)
+    fp = _drop_repeated_vertices(list(footprint))
     if len(fp) < 3:
-        msg = f"{what} must have at least 3 vertices, got {len(fp)}"
+        msg = f"{what} must have at least 3 vertices, got {len(fp)} distinct"
         raise ValueError(msg)
     area = polygon_area_2d(fp)
     if abs(area) < 1e-9:
@@ -300,10 +317,17 @@ def bounding_box(doc: AnyIDFDocument) -> tuple[tuple[float, float], tuple[float,
         are either coplanar with (windows) or outside (shading) the
         thermal envelope.
 
+    The vertices are read as stated: in a ``Relative`` model whose zones
+    have a non-zero origin or relative north they are not where the zones
+    are, so a ``UserWarning`` is raised; call
+    [translate_to_world][idfkit.geometry.translate_to_world] first, or use
+    [get_scene][idfkit.scene.get_scene] bounds.
+
     Returns:
         ``((min_x, min_y), (max_x, max_y))`` or ``None`` if no
         surfaces with valid coordinates exist.
     """
+    warn_if_zones_placed(doc, "bounding_box")
     min_x = float("inf")
     min_y = float("inf")
     max_x = float("-inf")
@@ -340,7 +364,13 @@ def scale_building(
             (e.g. ``(2.0, 1.0, 1.0)`` doubles X only).
         anchor: Point to scale around.  If ``None``, the origin
             ``(0, 0, 0)`` is used.
+
+    Only vertices change.  In a ``Relative`` model whose zones have a
+    non-zero origin or relative north, the zone origins are not scaled, so a
+    ``UserWarning`` is raised: call
+    [translate_to_world][idfkit.geometry.translate_to_world] first.
     """
+    warn_if_zones_placed(doc, "scale_building")
     if isinstance(factor, tuple):
         fx, fy, fz = factor
     else:
@@ -425,7 +455,7 @@ def _extract_horizontal_footprint(
         return None
     z = z_values[0]
     fp = [(v.x, v.y) for v in coords.vertices]
-    # Normalise to CCW winding so polygon_intersection_2d works correctly.
+    # Normalise to CCW winding, the winding every 2-D helper here returns.
     if polygon_area_2d(fp) < 0:
         fp.reverse()
     return z, fp
@@ -463,7 +493,9 @@ def detect_horizontal_adjacencies(
     surfaces with ``Outdoors`` boundary condition and horizontal Floor
     surfaces with ``Outdoors`` boundary condition at the same elevation.
 
-    For each overlapping pair the 2-D polygon intersection is computed.
+    For each overlapping pair the 2-D polygon intersection is computed.  Two
+    concave footprints can overlap in several separate pieces; each piece is
+    reported as its own adjacency for the same pair.
 
     Args:
         doc: The document to scan.
@@ -481,21 +513,20 @@ def detect_horizontal_adjacencies(
             continue
         for roof_srf, roof_fp in roof_list:
             for floor_srf, floor_fp in floor_list:
-                inter = polygon_intersection_2d(roof_fp, floor_fp)
-                if inter is None:
-                    continue
-                area = abs(polygon_area_2d(inter))
-                if area < 0.01:
-                    continue
-                adjacencies.append(
-                    HorizontalAdjacency(
-                        roof_surface=roof_srf,
-                        floor_surface=floor_srf,
-                        z=z_key,
-                        intersection=inter,
-                        intersection_area=area,
+                # Concave footprints can overlap in several separate pieces: one record per piece.
+                for inter in polygon_intersection_parts_2d(roof_fp, floor_fp):
+                    area = abs(polygon_area_2d(inter))
+                    if area < 0.01:
+                        continue
+                    adjacencies.append(
+                        HorizontalAdjacency(
+                            roof_surface=roof_srf,
+                            floor_surface=floor_srf,
+                            z=z_key,
+                            intersection=inter,
+                            intersection_area=area,
+                        )
                     )
-                )
     return adjacencies
 
 
@@ -556,8 +587,8 @@ def split_horizontal_surface_by_regions(
     Args:
         doc: The document containing the surface.
         surface: Horizontal surface to split (floor, ceiling, or roof).
-        regions: 2-D polygons to split at.  Each must overlap the surface
-            and be convex or have a convex overlap with it.
+        regions: 2-D polygons to split at, convex or not.  Each must
+            overlap the surface in one piece.
 
     Returns:
         ``(region_surfaces, remaining_surfaces)``.  *region_surfaces*
@@ -567,8 +598,11 @@ def split_horizontal_surface_by_regions(
         original surface is then left unchanged.
 
     Raises:
-        ValueError: If the surface has no coordinates or a region does not
-            overlap it.
+        ValueError: If the surface has no coordinates, or a region does not
+            overlap it or overlaps it in several separate pieces (a bar laid
+            across the notch of a U-shaped roof).  Pass each piece of
+            [polygon_intersection_parts_2d][idfkit.geometry.polygon_intersection_parts_2d]
+            as its own region instead.  Nothing is added to *doc*.
     """
     result = _extract_horizontal_footprint(surface)
     if result is None:
@@ -579,11 +613,17 @@ def split_horizontal_surface_by_regions(
 
     inters: list[list[tuple[float, float]]] = []
     for region in regions:
-        inter = polygon_intersection_2d(footprint, list(region))
-        if inter is None:
+        parts = polygon_intersection_parts_2d(footprint, list(region))
+        if not parts:
             msg = f"Region does not overlap surface '{surface.name}'"
             raise ValueError(msg)
-        inters.append(inter)
+        if len(parts) > 1:
+            msg = (
+                f"Region overlaps surface '{surface.name}' in {len(parts)} separate pieces, which one surface "
+                "cannot describe; pass each piece of polygon_intersection_parts_2d(footprint, region) as its own region"
+            )
+            raise ValueError(msg)
+        inters.append(parts[0])
 
     # Determine surface type for winding
     st = (getattr(surface, "surface_type", "") or "").upper()
@@ -637,6 +677,11 @@ def split_horizontal_surface(
         ``(new_region_surface, remaining_surface)``.
         *remaining_surface* is ``None`` if the region covers the entire
         surface (i.e. no remaining area).
+
+    Raises:
+        ValueError: If the surface has no coordinates, or the region does not
+            overlap it or overlaps it in several separate pieces.  Nothing is
+            added to *doc*.
     """
     region_surfaces, remaining = split_horizontal_surface_by_regions(doc, surface, [region])
     return region_surfaces[0], (remaining[0] if remaining else None)

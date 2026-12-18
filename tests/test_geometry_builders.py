@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
-from idfkit import new_document
-from idfkit.geometry import Polygon3D, Vector3D, get_surface_coords, set_surface_coords, set_wwr
+from idfkit import IDFDocument, new_document
+from idfkit.geometry import (
+    Polygon3D,
+    Vector3D,
+    calculate_surface_area,
+    get_surface_coords,
+    polygon_intersection_parts_2d,
+    rotate_building,
+    set_surface_coords,
+    set_wwr,
+)
 from idfkit.geometry_builders import (
     add_shading_block,
     bounding_box,
@@ -722,6 +733,22 @@ class TestSplitHorizontalSurfaceCoverageEdges:
         with pytest.raises(ValueError, match="overlap"):
             split_horizontal_surface(doc, roof, [(50, 50), (60, 50), (60, 60), (50, 60)])
 
+    def test_overlap_in_several_pieces_raises_and_leaves_the_model_alone(self) -> None:
+        """A bar across the notch of a U overlaps it twice; each piece has to be passed as its own region."""
+        u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        bar = [(0, 5), (10, 5), (10, 8), (0, 8)]
+        doc = new_document()
+        create_block(doc, "U", u_shape, 3.5, num_stories=1)
+        roof = doc.getobject("BuildingSurface:Detailed", "U Roof")
+        assert roof is not None
+        before = len(doc["BuildingSurface:Detailed"])
+        with pytest.raises(ValueError, match="2 separate pieces"):
+            split_horizontal_surface(doc, roof, bar)
+        assert len(doc["BuildingSurface:Detailed"]) == before
+        pieces = polygon_intersection_parts_2d(u_shape, bar)
+        region_surfaces, _ = split_horizontal_surface_by_regions(doc, roof, pieces)
+        assert [calculate_surface_area(s) for s in region_surfaces] == pytest.approx([9.0, 9.0])
+
     def test_region_covers_full_surface_returns_none_remaining(self) -> None:
         """When region equals the full surface footprint, no remaining surface (lines 459-460)."""
         doc = new_document()
@@ -796,6 +823,19 @@ class TestCounterClockwiseFootprint:
         with pytest.raises(ValueError, match="at least 3 vertices"):
             counter_clockwise_footprint([(0, 0), (1, 1)])
 
+    def test_closing_vertex_is_dropped(self) -> None:
+        """A closed ring (GeoJSON / shapely style) repeats its first vertex; that would make a 0-area wall."""
+        closed = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
+        assert counter_clockwise_footprint(closed) == [(0, 0), (10, 0), (10, 10), (0, 10)]
+
+    def test_consecutive_duplicate_vertices_are_dropped(self) -> None:
+        assert counter_clockwise_footprint([(0, 0), (10, 0), (10, 0), (10, 10), (0, 10)]) == [
+            (0, 0),
+            (10, 0),
+            (10, 10),
+            (0, 10),
+        ]
+
     def test_collinear_vertices_raise(self) -> None:
         with pytest.raises(ValueError, match="zero area"):
             counter_clockwise_footprint([(0, 0), (1, 1), (2, 2)])
@@ -813,3 +853,61 @@ class TestCounterClockwiseFootprint:
         top = polys[-1]
         assert top is not None
         assert abs(top.tilt) < 1e-6
+
+
+class TestDetectHorizontalAdjacenciesDisconnected:
+    def test_disconnected_overlap_reported_per_piece(self) -> None:
+        """A floor across a U-shaped roof's notch overlaps it twice: one adjacency per simple piece."""
+        doc = new_document()
+        roof = doc.add(
+            "BuildingSurface:Detailed",
+            "URoof",
+            surface_type="Roof",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+        u_shape = [(0, 0), (10, 0), (10, 10), (7, 10), (7, 3), (3, 3), (3, 10), (0, 10)]
+        set_surface_coords(roof, Polygon3D([Vector3D(x, y, 3) for x, y in u_shape]))
+        floor_srf = doc.add(
+            "BuildingSurface:Detailed",
+            "Bar",
+            surface_type="Floor",
+            outside_boundary_condition="Outdoors",
+            validate=False,
+        )
+        rect = [(0, 5), (0, 8), (10, 8), (10, 5)]
+        set_surface_coords(floor_srf, Polygon3D([Vector3D(x, y, 3) for x, y in rect]))
+        adjs = detect_horizontal_adjacencies(doc)
+        assert [round(a.intersection_area, 6) for a in adjs] == [9.0, 9.0]
+        assert all(len(a.intersection) == 4 for a in adjs)
+
+
+class TestTransformsWarnOnZoneOrigins:
+    """In a Relative model, zone origins place each zone; the building transforms move vertices only."""
+
+    @staticmethod
+    def _two_zone_relative_doc() -> IDFDocument:
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
+        create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
+        create_block(doc, "B", footprint_rectangle(10, 10), 3.0)
+        doc.getobject("Zone", "B").x_origin = 10.0
+        return doc
+
+    @pytest.mark.parametrize(
+        "transform",
+        [lambda doc: rotate_building(doc, 90), lambda doc: scale_building(doc, 2.0), bounding_box],
+        ids=["rotate_building", "scale_building", "bounding_box"],
+    )
+    def test_transform_warns(self, transform: Callable[[IDFDocument], object]) -> None:
+        doc = self._two_zone_relative_doc()
+        with pytest.warns(UserWarning, match="translate_to_world"):
+            transform(doc)
+
+    @pytest.mark.filterwarnings("error")
+    def test_world_model_does_not_warn(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
+        rotate_building(doc, 90)
+        scale_building(doc, 2.0)
+        bounding_box(doc)
