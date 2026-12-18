@@ -19,9 +19,16 @@ if TYPE_CHECKING:
 
 __all__ = [
     "extract_special_days",
+    "get_daylight_saving_days",
     "get_holidays",
+    "get_special_day_types",
     "get_special_days_by_type",
 ]
+
+#: The ``Special Day Type`` values EnergyPlus accepts, keyed by their lower-case spelling.
+_SPECIAL_DAY_TYPES = {
+    kind.lower(): kind for kind in ("Holiday", "CustomDay1", "CustomDay2", "SummerDesignDay", "WinterDesignDay")
+}
 
 # Month name to number mapping (case-insensitive)
 _MONTH_NAMES = {
@@ -81,6 +88,10 @@ def _parse_date_spec(spec: str, year: int) -> date:
     - "3rd Monday in January" - nth weekday in month
     - "Last Monday in May" - last weekday in month
 
+    A weekday rule is resolved as EnergyPlus 24.1.0 resolves it: in a leap year, as if the year had no
+    Feb 29 (on a common year starting on the same weekday), so that from March on the date is a day
+    later than the calendar's ("Last Monday in May" 2024 is May 28). Measured on a 2024 run.
+
     Args:
         spec: Date specification string.
         year: Year to use for the date.
@@ -116,6 +127,9 @@ def _parse_date_spec(spec: str, year: int) -> date:
             if month_name in _MONTH_NAMES:
                 return date(year, _MONTH_NAMES[month_name], day)
 
+    # Weekday rules: EnergyPlus resolves them on a common year that starts on the same weekday.
+    rule_year = _common_year_like(year)
+
     # Try "nth weekday in Month" format
     nth_match = re.match(
         r"^(\d+)(?:st|nd|rd|th)?\s+(\w+)\s+in\s+(\w+)$",
@@ -130,7 +144,8 @@ def _parse_date_spec(spec: str, year: int) -> date:
         if weekday_name in _WEEKDAY_NAMES and month_name in _MONTH_NAMES:
             weekday = _WEEKDAY_NAMES[weekday_name]
             month = _MONTH_NAMES[month_name]
-            return _nth_weekday_of_month(year, month, weekday, n)
+            found = _nth_weekday_of_month(rule_year, month, weekday, n)
+            return date(year, found.month, found.day)
 
     # Try "Last weekday in Month" format
     last_match = re.match(
@@ -145,10 +160,19 @@ def _parse_date_spec(spec: str, year: int) -> date:
         if weekday_name in _WEEKDAY_NAMES and month_name in _MONTH_NAMES:
             weekday = _WEEKDAY_NAMES[weekday_name]
             month = _MONTH_NAMES[month_name]
-            return _last_weekday_of_month(year, month, weekday)
+            found = _last_weekday_of_month(rule_year, month, weekday)
+            return date(year, found.month, found.day)
 
     msg = f"Cannot parse date specification: {spec!r}"
     raise ValueError(msg)
+
+
+def _common_year_like(year: int) -> int:
+    """*year*, or for a leap year a common year whose Jan 1 falls on the same weekday."""
+    if not calendar.isleap(year):
+        return year
+    weekday = date(year, 1, 1).weekday()
+    return next(y for y in range(year + 1, year + 12) if not calendar.isleap(y) and date(y, 1, 1).weekday() == weekday)
 
 
 def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
@@ -255,6 +279,31 @@ def extract_special_days(doc: AnyIDFDocument, year: int) -> list[SpecialDay]:
     return special_days
 
 
+def get_special_day_types(doc: AnyIDFDocument, year: int) -> dict[date, str]:
+    """The special day type of each date the document's ``RunPeriodControl:SpecialDays`` cover in *year*.
+
+    As in EnergyPlus, a later definition overwrites the dates an earlier one gave (EnergyPlus warns "Special
+    Day definition ... is overwriting previously entered special day period"), and the day type is read
+    without regard to case (``holiday`` is a Holiday).
+
+    Args:
+        doc: The IDF document.
+        year: Year to get the dates for.
+
+    Returns:
+        ``{date: day type}``, the day type spelled ``Holiday``, ``CustomDay1``, ``CustomDay2``,
+        ``SummerDesignDay`` or ``WinterDesignDay``. A day type EnergyPlus does not know is left out.
+    """
+    types: dict[date, str] = {}
+    for sd in extract_special_days(doc, year):
+        kind = _SPECIAL_DAY_TYPES.get(sd.day_type.strip().lower())
+        if kind is None:
+            continue
+        for i in range(sd.duration):
+            types[sd.start_date + timedelta(days=i)] = kind
+    return types
+
+
 def get_holidays(doc: AnyIDFDocument, year: int) -> set[date]:
     """Get all dates marked as Holiday for a given year.
 
@@ -263,17 +312,10 @@ def get_holidays(doc: AnyIDFDocument, year: int) -> set[date]:
         year: Year to get holidays for.
 
     Returns:
-        Set of dates that are holidays.
+        Set of dates that are holidays, after later special days overwrite earlier ones (see
+        [get_special_day_types][idfkit.schedules.holidays.get_special_day_types]).
     """
-    holidays: set[date] = set()
-    special_days = extract_special_days(doc, year)
-
-    for sd in special_days:
-        if sd.day_type == "Holiday":
-            for i in range(sd.duration):
-                holidays.add(sd.start_date + timedelta(days=i))
-
-    return holidays
+    return get_special_days_by_type(doc, year, "Holiday")
 
 
 def get_special_days_by_type(doc: AnyIDFDocument, year: int, day_type: str) -> set[date]:
@@ -282,17 +324,54 @@ def get_special_days_by_type(doc: AnyIDFDocument, year: int, day_type: str) -> s
     Args:
         doc: The IDF document.
         year: Year to get dates for.
-        day_type: The day type to filter by ("Holiday", "CustomDay1", "CustomDay2").
+        day_type: The day type to filter by ("Holiday", "CustomDay1", "CustomDay2", "SummerDesignDay",
+            "WinterDesignDay"), in any case.
 
     Returns:
-        Set of dates matching the day type.
+        Set of dates matching the day type, after later special days overwrite earlier ones (see
+        [get_special_day_types][idfkit.schedules.holidays.get_special_day_types]).
     """
-    dates: set[date] = set()
-    special_days = extract_special_days(doc, year)
+    wanted = _SPECIAL_DAY_TYPES.get(day_type.strip().lower(), day_type)
+    return {d for d, kind in get_special_day_types(doc, year).items() if kind == wanted}
 
-    for sd in special_days:
-        if sd.day_type == day_type:
-            for i in range(sd.duration):
-                dates.add(sd.start_date + timedelta(days=i))
 
-    return dates
+def get_daylight_saving_days(doc: AnyIDFDocument, year: int) -> set[date]:
+    """Get the dates a ``RunPeriodControl:DaylightSavingTime`` object puts in daylight saving time.
+
+    EnergyPlus applies daylight saving time to whole days, from the start date through the end date;
+    a start after the end (a southern-hemisphere period) wraps across the new year. During those days
+    it reads schedules one hour ahead of standard time.
+
+    Args:
+        doc: The IDF document.
+        year: Year to get the dates for.
+
+    Returns:
+        The dates in daylight saving time; empty when the document has no such object, or when its
+        dates cannot be parsed (with a warning).
+    """
+    collection = doc["RunPeriodControl:DaylightSavingTime"]
+    if len(collection) == 0:
+        return set()
+    obj = next(iter(collection))
+    start_spec, end_spec = obj.get("Start Date"), obj.get("End Date")
+    try:
+        start = _parse_date_spec(str(start_spec or ""), year)
+        end = _parse_date_spec(str(end_spec or ""), year)
+    except ValueError:
+        warnings.warn(
+            f"Ignoring RunPeriodControl:DaylightSavingTime: cannot parse its dates {start_spec!r} and {end_spec!r}; "
+            "schedule values are given in standard time without the daylight saving shift",
+            UserWarning,
+            stacklevel=2,
+        )
+        return set()
+    days: set[date] = set()
+    # A start after the end is a southern-hemisphere period, which wraps across the new year.
+    spans = [(start, end)] if start <= end else [(date(year, 1, 1), end), (start, date(year, 12, 31))]
+    for first, last in spans:
+        d = first
+        while d <= last:
+            days.add(d)
+            d += timedelta(days=1)
+    return days

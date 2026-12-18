@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import warnings
 from datetime import date
+from typing import Literal
 from unittest.mock import MagicMock
 
 import pytest
 
+from idfkit import IDFDocument, new_document
 from idfkit.schedules.holidays import (
     _last_weekday_of_month,
     _nth_weekday_of_month,
     _parse_date_spec,
     extract_special_days,
+    get_daylight_saving_days,
     get_holidays,
+    get_special_day_types,
     get_special_days_by_type,
 )
 
@@ -48,15 +52,35 @@ class TestParseDateSpec:
 
     def test_nth_weekday(self) -> None:
         """Test nth weekday in month format."""
-        # 4th Thursday in November 2024 = November 28
-        assert _parse_date_spec("4th Thursday in November", 2024) == date(2024, 11, 28)
+        # 4th Thursday in November 2023 = November 23
+        assert _parse_date_spec("4th Thursday in November", 2023) == date(2023, 11, 23)
         # 3rd Monday in January 2024 = January 15 (MLK Day)
         assert _parse_date_spec("3rd Monday in January", 2024) == date(2024, 1, 15)
 
     def test_last_weekday(self) -> None:
         """Test last weekday in month format."""
-        # Last Monday in May 2024 = May 27 (Memorial Day)
-        assert _parse_date_spec("Last Monday in May", 2024) == date(2024, 5, 27)
+        # Last Monday in May 2023 = May 29 (Memorial Day)
+        assert _parse_date_spec("Last Monday in May", 2023) == date(2023, 5, 29)
+
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            ("1st Monday in February", date(2024, 2, 5)),
+            ("1st Friday in March", date(2024, 3, 2)),
+            ("Last Monday in May", date(2024, 5, 28)),
+            ("4th Thursday in November", date(2024, 11, 22)),
+            ("1st Sunday in April", date(2024, 4, 1)),
+            ("Last Sunday in September", date(2024, 9, 30)),
+        ],
+    )
+    def test_leap_year_rules_after_february_as_energyplus_reads_them(self, spec: str, expected: date) -> None:
+        """EnergyPlus 24.1.0 finds a weekday rule's date as if a leap year had no Feb 29.
+
+        Measured on a 2024 run with a Feb 29 in its weather: "Last Monday in May" was a holiday on Tuesday
+        May 28, "1st Sunday in April" ended daylight saving time on Monday Apr 1. Before March the dates
+        are the calendar's.
+        """
+        assert _parse_date_spec(spec, 2024) == expected
 
     def test_invalid(self) -> None:
         """Test invalid format."""
@@ -442,3 +466,62 @@ class TestGetHolidaysZeroDuration:
         assert date(2024, 6, 15) not in holidays
         assert date(2024, 12, 25) in holidays
         assert len(holidays) == 1
+
+
+class TestGetDaylightSavingDays:
+    """Dates covered by RunPeriodControl:DaylightSavingTime."""
+
+    def test_nth_and_last_weekday_specs(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add(
+            "RunPeriodControl:DaylightSavingTime", start_date="Last Sunday in March", end_date="Last Sunday in October"
+        )
+        days = get_daylight_saving_days(doc, 2023)
+        assert min(days) == date(2023, 3, 26)
+        assert max(days) == date(2023, 10, 29)
+        assert len(days) == (date(2023, 10, 29) - date(2023, 3, 26)).days + 1
+
+    def test_no_object_no_days(self) -> None:
+        assert get_daylight_saving_days(new_document(version=(24, 1, 0)), 2024) == set()
+
+    def test_unparseable_dates_warn(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("RunPeriodControl:DaylightSavingTime", start_date="sometime", end_date="later")
+        with pytest.warns(UserWarning, match="DaylightSavingTime"):
+            assert get_daylight_saving_days(doc, 2024) == set()
+
+
+class TestSpecialDayTypes:
+    """Which special day a date is, measured with EnergyPlus 24.1.0 (see `tests/schedules/test_energyplus_dst_parity.py`).
+
+    EnergyPlus warns "Special Day definition ... is overwriting previously entered special day period" and
+    the later definition wins; ``holiday`` and ``customday2`` are read as Holiday and CustomDay2.
+    """
+
+    @staticmethod
+    def _doc() -> IDFDocument[Literal[True]]:
+        doc = new_document(version=(24, 1, 0))
+        for name, start, duration, kind in (
+            ("Overwritten", "7/4", 1, "CustomDay1"),
+            ("Week", "7/1", 7, "Holiday"),
+            ("Custom2", "7/10", 3, "CustomDay2"),
+            ("Lower", "7/11", 1, "holiday"),
+            ("Summer", "7/20", 1, "SummerDesignDay"),
+        ):
+            doc.add("RunPeriodControl:SpecialDays", name, start_date=start, duration=duration, special_day_type=kind)
+        return doc
+
+    def test_a_later_definition_overwrites_an_earlier_one(self) -> None:
+        doc = self._doc()
+        assert get_special_day_types(doc, 2023)[date(2023, 7, 4)] == "Holiday"
+        assert date(2023, 7, 4) in get_holidays(doc, 2023)
+        assert get_special_days_by_type(doc, 2023, "CustomDay1") == set()
+        assert get_special_days_by_type(doc, 2023, "CustomDay2") == {date(2023, 7, 10), date(2023, 7, 12)}
+
+    def test_day_types_are_case_insensitive(self) -> None:
+        doc = self._doc()
+        assert get_special_day_types(doc, 2023)[date(2023, 7, 11)] == "Holiday"
+        assert get_special_days_by_type(doc, 2023, "holiday") == get_holidays(doc, 2023)
+
+    def test_design_day_types(self) -> None:
+        assert get_special_day_types(self._doc(), 2023)[date(2023, 7, 20)] == "SummerDesignDay"
