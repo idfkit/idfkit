@@ -1209,8 +1209,13 @@ def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> fl
         TypeError: If *zone_name* is an object of another type than ``Zone``.
     """
     surfaces = _zone_surfaces(doc, zone_name, caller="calculate_zone_volume")
+    # EnergyPlus reverses every ring of a ``Clockwise`` model on input, before it turns over a
+    # floor or roof entered upside down; doing only the second would leave the walls facing in.
+    clockwise = _OrientationFrame.of(doc).clockwise
     faces = [
-        (c, _surface_kind(s)) for s in surfaces if (c := get_surface_coords(s)) is not None and c.num_vertices >= 3
+        (Polygon3D(list(reversed(c.vertices))) if clockwise else c, _surface_kind(s))
+        for s in surfaces
+        if (c := get_surface_coords(s)) is not None and c.num_vertices >= 3
     ]
     if not faces:
         return 0.0
