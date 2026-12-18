@@ -55,6 +55,7 @@ from .geometry import (
     Vector3D,
     _point_segment_distance,  # pyright: ignore[reportPrivateUsage]
     calculate_surface_area,
+    get_surface_coords,
     polygon_contains_2d,
     polygon_difference_parts_2d,
     set_surface_coords,
@@ -1437,6 +1438,20 @@ def create_courtyard_block(
 # ---------------------------------------------------------------------------
 
 
+def _in_place_of_first(doc: AnyIDFDocument, surface: IDFObject, pieces: list[IDFObject]) -> list[IDFObject]:
+    """*pieces*, with *surface* taking the place of the first: it gets that piece's vertices and the piece goes.
+
+    *surface* was cut wholly into *pieces*, which are new copies of it. Removing it instead would
+    leave whatever names it (a skylight, a shading surface's base) naming nothing.
+    """
+    first = get_surface_coords(pieces[0])
+    if first is None:  # pragma: no cover - every piece was just built from vertices
+        return pieces
+    set_surface_coords(surface, first)
+    doc.remove(pieces[0])
+    return [surface, *pieces[1:]]
+
+
 def _split_roofs_for_links(
     doc: AnyIDFDocument, adjacencies: list[HorizontalAdjacency], modified: list[IDFObject]
 ) -> dict[int, IDFObject]:
@@ -1453,8 +1468,8 @@ def _split_roofs_for_links(
         roof = group[0].roof_surface
         ceilings, remaining = split_horizontal_surface_by_regions(doc, roof, [adj.intersection for adj in group])
         if not remaining:
-            # The floors above cover the whole roof; the split pieces replace it.
-            doc.remove(roof)
+            # The floors above cover the whole roof: it becomes the first of its pieces.
+            ceilings = _in_place_of_first(doc, roof, ceilings)
         for new_ceiling, adj in zip(ceilings, group, strict=True):
             ceiling_for[id(adj)] = new_ceiling
         modified.extend(remaining)
@@ -1482,7 +1497,7 @@ def _split_floors_for_links(
         # in one piece and the split cannot refuse it.
         pieces, remaining = split_horizontal_surface_by_regions(doc, floor, [adj.intersection for adj in group])
         if not remaining:
-            doc.remove(floor)
+            pieces = _in_place_of_first(doc, floor, pieces)
         for piece, adj in zip(pieces, group, strict=True):
             floor_for[id(adj)] = piece
         modified.extend(remaining)
@@ -1513,8 +1528,8 @@ def link_blocks(
     perimeter podium) becomes one floor piece per roof, so every link is
     reciprocal and of equal area.  The part of a roof or floor that overlaps
     nothing (an exposed podium roof, a cantilevered floor) stays
-    ``Outdoors``.  A roof or floor covered entirely by its split pieces is
-    removed.  Two concave footprints that overlap in several separate
+    ``Outdoors``.  A roof or floor covered entirely by its split pieces
+    becomes the first of them, so a subsurface on it keeps its parent.  Two concave footprints that overlap in several separate
     pieces are linked once per piece.  Named blocks that link nothing raise
     a ``UserWarning``.
 
