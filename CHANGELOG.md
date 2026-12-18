@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `result.errors` for a run with no `.err` file read as a clean report; it now sets
   `err_file_missing`, and `warmup_converged` is false when EnergyPlus reports a Severe
   `CheckWarmupConvergence` error (PR-TBD).
+- `expand_objects()` returned EnergyPlus 8.9–9.4 models unexpanded and `simulate()` skipped their
+  Slab and Basement preprocessors, because those releases' schemas record no IDD group (PR-TBD).
+- Schedule evaluation raised on a `Schedule:Year` read at EnergyPlus 8.9–22.1, whose months and days
+  parse as `1.0`, and on a `Schedule:File` before 22.1, which has no daylight-saving field (PR-TBD).
 - `IDFDocument.get_zone_surfaces()` kept up to 32 schemas alive in a cache, so
   `SchemaManager.clear_cache()` could not free them (PR-TBD).
 - `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
