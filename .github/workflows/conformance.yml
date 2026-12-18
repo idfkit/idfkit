@@ -38,7 +38,7 @@ jobs:
       governance: ${{ steps.pin.outputs.governance }}
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Read the pinned levels
         id: pin
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up the environment
         # 3.11 is the floor the corpus runner needs: it reads case files with tomllib, which is
@@ -75,7 +75,7 @@ jobs:
           python-version: "3.11"
 
       - name: Check out the conformance corpus at the pinned level
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: idfkit/idfkit-conformance
           ref: ${{ needs.levels.outputs.conformance }}
@@ -135,7 +135,7 @@ jobs:
     # advisory. If this job blocks you, land the rename, not a workaround.
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up the environment
         # 3.11 for tomllib, which both gate scripts need to read the pin and the artefacts.
@@ -144,7 +144,7 @@ jobs:
           python-version: "3.11"
 
       - name: Check out the conformance corpus at the pinned governance level
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: idfkit/idfkit-conformance
           ref: ${{ needs.levels.outputs.governance }}
@@ -165,7 +165,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up the environment
         uses: ./.github/actions/setup-python-env
@@ -173,7 +173,7 @@ jobs:
           python-version: "3.11"
 
       - name: Check out the conformance corpus at the pinned governance level
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: idfkit/idfkit-conformance
           ref: ${{ needs.levels.outputs.governance }}
