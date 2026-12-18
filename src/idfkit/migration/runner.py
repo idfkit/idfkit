@@ -20,7 +20,7 @@ from . import cache as migration_cache
 from ._reparse import parse_migrated_idf, unmigrated_copy
 from ._typing import StrictT
 from .chain import check_chain_binaries, normalize_target, plan_migration_chain, resolve_source_version
-from .diff import document_diff, verify_migration_output
+from .diff import document_diff, step_version_error, verify_migration_output
 from .progress import MigrationProgress
 from .report import MigrationDiff, MigrationReport, MigrationStep
 from .subprocess_backend import SubprocessMigrator
@@ -152,7 +152,10 @@ def migrate(
             or is neither a version nor a type.
         ValueError: If *target_version* is older than ``model.version``
             (backward migration is not supported).
-        idfkit.exceptions.MigrationError: If any transition step fails. The
+        idfkit.exceptions.MigrationError: If any transition step fails,
+            including a step that reports success but whose output carries no
+            ``Version`` object or one other than the step's target (a backend
+            that hands back its input unchanged). The
             exception's ``completed_steps`` attribute records the prefix of
             steps that succeeded; inspect it to recover partial progress.
             A step the migrator has no transition binary for is reported
@@ -352,6 +355,26 @@ def _run_steps(
             ) from exc
 
         elapsed = time.monotonic() - start
+        version_error = step_version_error(step_result.idf_text, b)
+        if version_error is not None:
+            steps.append(
+                MigrationStep(
+                    from_version=a,
+                    to_version=b,
+                    success=False,
+                    binary=_infer_binary(migrator, a, b),
+                    stdout=step_result.stdout,
+                    stderr=step_result.stderr,
+                    audit_text=step_result.audit_text,
+                    runtime_seconds=elapsed,
+                )
+            )
+            raise MigrationError(
+                version_error,
+                from_version=a,
+                to_version=b,
+                completed_steps=tuple(completed_pairs),
+            )
         steps.append(
             MigrationStep(
                 from_version=a,

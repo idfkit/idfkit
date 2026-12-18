@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from idfkit import LATEST_VERSION, get_schema, load_epjson, load_idf, load_idf_with_diagnostics
+from idfkit import LATEST_VERSION, get_schema, load_epjson, load_idf, load_idf_with_diagnostics, write_idf
 from idfkit.epjson_parser import get_epjson_version, parse_epjson
 from idfkit.epjson_parser import load_epjson as raw_load_epjson
 from idfkit.exceptions import IDFParseError, ParseDiagnostic, VersionNotFoundError
@@ -363,28 +363,43 @@ class TestParserEdgeCases:
         assert len(doc) == 1  # Only a Version object, no other objects
         assert "Version" in doc
 
-    def test_epjson_with_non_dict_value(self, tmp_path: Path) -> None:
-        """Test that non-dict values in the object type are skipped."""
-        data = {
-            "Version": {"Version 1": {"version_identifier": "24.1"}},
-            "Zone": "not a dict",
-        }
+    @pytest.mark.parametrize(
+        ("zone_value", "obj_name"),
+        [
+            pytest.param("not a dict", None, id="string-type-value"),
+            pytest.param([{"name": "Z1"}], None, id="list-type-value"),
+            pytest.param({"Z1": {}, "Z2": "not a dict"}, "Z2", id="string-object"),
+            pytest.param({"Z1": {}, "Z3": None}, "Z3", id="null-object"),
+        ],
+    )
+    def test_epjson_with_non_dict_value_raises_in_strict_parsing(
+        self, tmp_path: Path, zone_value: object, obj_name: str | None
+    ) -> None:
+        """A type or object whose value is not a JSON object is not a model EnergyPlus reads."""
+        data = {"Version": {"Version 1": {"version_identifier": "24.1"}}, "Zone": zone_value}
         filepath = tmp_path / "bad.epJSON"
         filepath.write_text(json.dumps(data))
-        doc = parse_epjson(filepath)
-        # Zone should be skipped because its value is not a dict
-        assert len(doc["Zone"]) == 0
+        with pytest.raises(IDFParseError, match="Zone") as exc_info:
+            parse_epjson(filepath)
+        assert exc_info.value.diagnostics[0].obj_type == "Zone"
+        assert exc_info.value.diagnostics[0].obj_name == obj_name
 
-    def test_epjson_with_non_dict_object(self, tmp_path: Path) -> None:
-        """Test that non-dict individual objects are skipped."""
-        data = {
+    def test_epjson_with_non_dict_value_warns_without_strict_parsing(self, tmp_path: Path) -> None:
+        """Without strict parsing a non-object value is skipped, loudly."""
+        data: dict[str, object] = {
             "Version": {"Version 1": {"version_identifier": "24.1"}},
-            "Zone": {"Z1": "not a dict"},
+            "Zone": {"Z1": {}, "Z2": "not a dict"},
+            "Material": ["not a dict"],
         }
         filepath = tmp_path / "bad_obj.epJSON"
         filepath.write_text(json.dumps(data))
-        doc = parse_epjson(filepath)
-        assert len(doc["Zone"]) == 0
+        with pytest.warns(UserWarning) as record:
+            doc = parse_epjson(filepath, strict_parsing=False)
+        messages = [str(w.message) for w in record]
+        assert any("'Z2'" in m for m in messages)
+        assert any("'Material'" in m for m in messages)
+        assert [z.name for z in doc["Zone"]] == ["Z1"]
+        assert len(doc["Material"]) == 0
 
     def test_iter_idf_objects_strips_comments(self, tmp_path: Path) -> None:
         """iter_idf_objects should not produce phantom objects from comments."""
@@ -1222,3 +1237,90 @@ def test_parse_result_is_constructible_through_its_subscripted_alias() -> None:
 
     doc = new_document()
     assert ParseResult[IDFDocument](document=doc, diagnostics=()).document is doc
+
+
+class TestTextOutsideAnyObject:
+    """Text the object pattern cannot match used to be dropped without a word.
+
+    ``Type;`` is a legal object with every field left at its default, as EnergyPlus reads it.
+    Anything else between objects (a type missing its ``,``, a stray line) is lost content: it
+    raises with strict parsing and is reported otherwise.
+    """
+
+    @staticmethod
+    def _write(tmp_path: Path, body: str) -> Path:
+        path = tmp_path / "outside.idf"
+        path.write_text(body, encoding="latin-1")
+        return path
+
+    def test_fieldless_object_is_parsed(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "Version,24.1;\nOutput:VariableDictionary;\nZone,Z1;\n")
+
+        doc = parse_idf(path)
+
+        (obj,) = doc["Output:VariableDictionary"]
+        # Every field is unset, so EnergyPlus applies its defaults.
+        assert obj.data == {}
+        assert obj.name == ""
+        assert [z.name for z in doc["Zone"]] == ["Z1"]
+
+    def test_fieldless_object_at_the_end_and_in_any_case(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "Version,24.1;\nZone,Z1;\noutput:sqlite\n  ;\n")
+
+        doc = parse_idf(path)
+
+        assert len(doc["Output:SQLite"]) == 1
+
+    def test_fieldless_object_round_trips_through_preserve_formatting(self, tmp_path: Path) -> None:
+        body = "Version,24.1;\n\nOutput:VariableDictionary;\n\nZone,Z1;\n"
+        path = self._write(tmp_path, body)
+
+        result = load_idf_with_diagnostics(path, preserve_formatting=True)
+
+        assert result.diagnostics == ()
+        assert len(result.document["Output:VariableDictionary"]) == 1
+        assert write_idf(result.document) == body
+
+    @pytest.mark.parametrize(
+        ("body", "line"),
+        [
+            pytest.param("Version,24.1;\nZone Z0;\nZone,Z1;\n", 2, id="type-missing-its-comma"),
+            pytest.param("Version,24.1;\nthis is garbage\nZone,Z1;\n", 2, id="stray-line"),
+            pytest.param("Version,24.1;\nZone,Z1;\n(junk)\nZone,Z2;\n", 3, id="junk-between-objects"),
+        ],
+    )
+    def test_strict_parse_raises(self, tmp_path: Path, body: str, line: int) -> None:
+        path = self._write(tmp_path, body)
+
+        with pytest.raises(IDFParseError) as caught:
+            parse_idf(path)
+
+        (diagnostic,) = caught.value.diagnostics
+        assert diagnostic.code == "ParseError"
+        assert diagnostic.line == line
+
+    def test_unknown_fieldless_type_is_an_unknown_type(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "Version,24.1;\nZonee;\nZone,Z1;\n")
+
+        with pytest.raises(IDFParseError, match="Unknown object type 'Zonee'") as caught:
+            parse_idf(path)
+
+        assert caught.value.diagnostics[0].code == "UnknownObjectType"
+
+    def test_diagnostics_report_text_outside_any_object(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "Version,24.1;\nOutput:VariableDictionary;\nZone Z0;\nZone,Z1;\n")
+
+        with pytest.warns(UserWarning, match="Zone Z0"):
+            result = load_idf_with_diagnostics(path)
+
+        assert [(d.code, d.line) for d in result.diagnostics] == [("ParseError", 3)]
+        assert "Zone Z0" in result.diagnostics[0].message
+        assert len(result.document["Output:VariableDictionary"]) == 1
+        assert [z.name for z in result.document["Zone"]] == ["Z1"]
+
+    def test_stray_semicolon_is_not_an_error(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "Version,24.1;\n;\nZone,Z1;;\n")
+
+        doc = parse_idf(path)
+
+        assert [z.name for z in doc["Zone"]] == ["Z1"]

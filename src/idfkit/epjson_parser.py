@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 import logging
 import time
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from ._stacklevel import first_caller_outside_idfkit
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import FileFormatError, IDFParseError, ParseDiagnostic, VersionNotFoundError, closest_name
 from .objects import IDFObject, drop_blank_group_slots, is_blank_slot
@@ -57,7 +59,9 @@ def parse_epjson(
         strict_parsing: When ``True`` (the default), an object type the schema does not
             have raises [IDFParseError][idfkit.exceptions.IDFParseError], as [load_idf][idfkit.load_idf]
             does, and the message suggests the closest type; EnergyPlus refuses such a file.
-            ``False`` skips it with a logged warning.
+            ``False`` skips it with a logged warning. A type or object whose value is not a JSON
+            object (``"Zone": [...]``, ``"Zone": {"Z1": "x"}``) raises too, and without strict
+            parsing is skipped with a ``UserWarning``.
         preserve_formatting: If ``True``, store the raw JSON text so that
             [write_epjson][idfkit.writers.write_epjson] and
             [save_epjson][idfkit.writers.save_epjson] can reproduce it
@@ -71,7 +75,8 @@ def parse_epjson(
 
     Raises:
         VersionNotFoundError: If version cannot be detected
-        IDFParseError: For an object type the schema does not have, with *strict_parsing*
+        IDFParseError: For an object type the schema does not have, or a value that is not a
+            JSON object where a type's objects or an object's fields belong, with *strict_parsing*
         IdfKitError: If parsing fails
 
     Examples:
@@ -290,6 +295,13 @@ class EpJSONParser:
 
         for obj_type, objects in data.items():
             if not isinstance(objects, dict):
+                self._malformed(
+                    f"The value of object type '{obj_type}' is {_json_kind(objects)}, not an object "
+                    "mapping each object's name to its fields",
+                    obj_type,
+                    None,
+                    strict_parsing=strict_parsing,
+                )
                 continue
 
             # Get schema info from parsing cache
@@ -312,6 +324,12 @@ class EpJSONParser:
 
             for obj_name, fields in objects_dict.items():
                 if not isinstance(fields, dict):
+                    self._malformed(
+                        f"The fields of {obj_type} '{obj_name}' are {_json_kind(fields)}, not an object",
+                        obj_type,
+                        obj_name,
+                        strict_parsing=strict_parsing,
+                    )
                     continue
 
                 # Nameless objects: use empty string instead of epJSON dict key
@@ -417,6 +435,26 @@ class EpJSONParser:
             )
         return diagnostics
 
+    def _malformed(self, message: str, obj_type: str, obj_name: str | None, *, strict_parsing: bool) -> None:
+        """Raise for a value that is not a JSON object where epJSON needs one, or, without *strict_parsing*, warn.
+
+        EnergyPlus refuses such a file. Skipping it quietly would load a model missing those objects.
+        """
+        if not strict_parsing:
+            warnings.warn(
+                f"{message} in {self._filepath}; skipped", UserWarning, stacklevel=first_caller_outside_idfkit()
+            )
+            return
+        diagnostic = ParseDiagnostic(
+            message=message,
+            filepath=str(self._filepath),
+            obj_type=obj_type,
+            obj_name=obj_name,
+            code="ParseError",
+        )
+        summary = "Failed to parse epJSON"
+        raise IDFParseError(summary, diagnostics=[diagnostic])
+
     def _unknown_type(
         self, obj_type: str, objects: dict[str, Any], schema: EpJSONSchema, *, strict_parsing: bool
     ) -> None:
@@ -437,6 +475,21 @@ class EpJSONParser:
         )
         summary = "Failed to parse epJSON"
         raise IDFParseError(summary, diagnostics=[diagnostic])
+
+
+def _json_kind(value: object) -> str:
+    """The JSON kind of *value* with its article, for a message: ``an array``, ``a string``, ``null``."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, (int, float)):
+        return "a number"
+    return f"a {type(value).__name__}"
 
 
 def _raise_unknown_fields(diagnostics: list[ParseDiagnostic]) -> None:

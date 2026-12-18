@@ -565,6 +565,39 @@ class TestEpJSONWriterNamelessDuplicates:
         assert len(data.get("Output:Variable", {})) == 3
 
 
+class TestEpJSONWriterBlankNameCollisions:
+    """Two objects of one type sharing a blank Name cannot both be keyed "" in epJSON."""
+
+    _IDF = (
+        "Version,24.1;\n"
+        "Material,M1,Rough,0.1,1,1000,1000;\n"
+        "Construction,C1,M1;\n"
+        "Construction,C2,M1;\n"
+        "SurfaceProperty:HeatTransferAlgorithm:Construction, , ConductionFiniteDifference, C1;\n"
+        "SurfaceProperty:HeatTransferAlgorithm:Construction, , CombinedHeatAndMoistureFiniteElement, C2;\n"
+    )
+
+    def test_second_blank_named_object_is_not_silently_dropped(self, tmp_path: Path) -> None:
+        from idfkit.exceptions import DuplicateObjectError
+
+        path = tmp_path / "blank.idf"
+        path.write_text(self._IDF)
+        doc = parse_idf(path)
+        assert len(doc["SurfaceProperty:HeatTransferAlgorithm:Construction"]) == 2
+
+        with pytest.raises(DuplicateObjectError, match="SurfaceProperty:HeatTransferAlgorithm:Construction"):
+            write_epjson(doc)
+
+    def test_a_single_blank_named_object_still_writes_and_round_trips(self, tmp_path: Path) -> None:
+        path = tmp_path / "one_blank.idf"
+        path.write_text(self._IDF.rsplit("SurfaceProperty", 1)[0])
+        doc = parse_idf(path)
+        data = json.loads(write_epjson(doc))
+        assert data["SurfaceProperty:HeatTransferAlgorithm:Construction"] == {
+            "": {"algorithm": "ConductionFiniteDifference", "construction_name": "C1"}
+        }
+
+
 class TestEpJSONWriterEmptyStrings:
     """epJSON writer should omit empty string field values."""
 
