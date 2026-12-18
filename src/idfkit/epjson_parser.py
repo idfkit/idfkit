@@ -440,7 +440,11 @@ class EpJSONParser:
         EnergyPlus refuses such a file. Skipping it quietly would load a model missing those objects.
         """
         if not strict_parsing:
-            warnings.warn(f"{message} in {self._filepath}; skipped", UserWarning, stacklevel=5)
+            from .idf_parser import first_caller_outside_idfkit
+
+            warnings.warn(
+                f"{message} in {self._filepath}; skipped", UserWarning, stacklevel=first_caller_outside_idfkit()
+            )
             return
         diagnostic = ParseDiagnostic(
             message=message,
