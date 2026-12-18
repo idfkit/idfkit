@@ -907,17 +907,81 @@ def calculate_surface_azimuth(surface: IDFObject) -> float:
     return coords.azimuth if coords else 0.0
 
 
-def _zone_surfaces(doc: AnyIDFDocument, zone: str | IDFObject) -> list[IDFObject]:
-    """Return the ``BuildingSurface:Detailed`` objects of *zone*, refusing an unknown zone."""
+#: Detailed (vertex) surface types that bound a zone, with the surface type each implies; ``None``
+#: means the object states its own ``surface_type``.
+_ZONE_SURFACE_TYPES: dict[str, str | None] = {
+    "BuildingSurface:Detailed": None,
+    "Wall:Detailed": "wall",
+    "Floor:Detailed": "floor",
+    "RoofCeiling:Detailed": "roof",
+}
+
+#: Simplified surface types, which state a length and width instead of vertices and so cannot be
+#: measured here.
+_SIMPLE_ZONE_SURFACE_TYPES = (
+    "Wall:Exterior",
+    "Wall:Adiabatic",
+    "Wall:Interzone",
+    "Wall:Underground",
+    "Roof",
+    "Ceiling:Adiabatic",
+    "Ceiling:Interzone",
+    "Floor:Adiabatic",
+    "Floor:Interzone",
+    "Floor:GroundContact",
+)
+
+
+def _zone_surfaces(doc: AnyIDFDocument, zone: str | IDFObject, *, caller: str = "") -> list[IDFObject]:
+    """Return the detailed surfaces of *zone*, refusing an unknown zone.
+
+    Reads ``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed`` and
+    ``RoofCeiling:Detailed``. Simplified surfaces of the zone carry no vertices; they are skipped
+    with a ``UserWarning`` naming *caller*.
+    """
     key = resolve_zone_name(doc, zone).upper()
-    return [s for s in doc["BuildingSurface:Detailed"] if (getattr(s, "zone_name", None) or "").upper() == key]
+    found: list[IDFObject] = []
+    for object_type in _ZONE_SURFACE_TYPES:
+        if object_type not in doc:
+            continue
+        found.extend(
+            s for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key
+        )
+    skipped: dict[str, int] = {}
+    for object_type in _SIMPLE_ZONE_SURFACE_TYPES:
+        if object_type not in doc:
+            continue
+        count = sum(
+            1 for s in doc.get_collection(object_type) if (getattr(s, "zone_name", None) or "").upper() == key
+        )
+        if count:
+            skipped[object_type] = count
+    if skipped:
+        listed = ", ".join(f"{n} {t}" for t, n in skipped.items())
+        warnings.warn(
+            f"{caller or 'zone geometry'}: zone {resolve_zone_name(doc, zone)!r} has simplified surfaces without "
+            f"vertices ({listed}); they were not counted",
+            UserWarning,
+            stacklevel=3,
+        )
+    return found
+
+
+def _surface_kind(surface: IDFObject) -> str:
+    """The surface's type, lower case: its ``surface_type`` field, or the one its object type implies."""
+    implied = _ZONE_SURFACE_TYPES.get(surface.obj_type)
+    if implied is not None:
+        return implied
+    return (getattr(surface, "surface_type", None) or "").lower()
 
 
 def calculate_zone_floor_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the total floor area of a zone.
 
-    Sums the area of all ``BuildingSurface:Detailed`` objects whose
-    ``surface_type`` is ``"Floor"`` and whose ``zone_name`` matches.
+    Sums the area of the zone's floors: ``BuildingSurface:Detailed``
+    objects whose ``surface_type`` is ``"Floor"``, and ``Floor:Detailed``
+    objects.  Simplified surfaces (``Floor:Adiabatic`` and the like) have
+    no vertices and are skipped with a ``UserWarning``.
 
     Args:
         doc: The document holding the zone.
@@ -950,21 +1014,18 @@ def calculate_zone_floor_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -
         >>> calculate_zone_floor_area(model, "Office")
         20.0
     """
-    total_area = 0.0
+    return _floor_area(_zone_surfaces(doc, zone_name, caller="calculate_zone_floor_area"))
 
-    for surface in _zone_surfaces(doc, zone_name):
-        surface_type = getattr(surface, "surface_type", None) or ""
-        if surface_type and surface_type.lower() == "floor":
-            total_area += calculate_surface_area(surface)
 
-    return total_area
+def _floor_area(surfaces: Sequence[IDFObject]) -> float:
+    return sum(calculate_surface_area(s) for s in surfaces if _surface_kind(s) == "floor")
 
 
 def calculate_zone_ceiling_area(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the total ceiling/roof area of a zone (eppy compatibility).
 
     Sums the area of all surfaces whose ``surface_type`` is ``"Ceiling"``
-    or ``"Roof"`` in the given zone.
+    or ``"Roof"`` in the given zone, ``RoofCeiling:Detailed`` included.
 
     Args:
         doc: The document holding the zone.
@@ -997,14 +1058,11 @@ def calculate_zone_ceiling_area(doc: AnyIDFDocument, zone_name: str | IDFObject)
         >>> calculate_zone_ceiling_area(model, "Office")
         20.0
     """
-    total_area = 0.0
-
-    for surface in _zone_surfaces(doc, zone_name):
-        surface_type = getattr(surface, "surface_type", None) or ""
-        if surface_type and surface_type.lower() in ("ceiling", "roof"):
-            total_area += calculate_surface_area(surface)
-
-    return total_area
+    return sum(
+        calculate_surface_area(s)
+        for s in _zone_surfaces(doc, zone_name, caller="calculate_zone_ceiling_area")
+        if _surface_kind(s) in ("ceiling", "roof")
+    )
 
 
 def calculate_zone_height(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
@@ -1045,21 +1103,12 @@ def calculate_zone_height(doc: AnyIDFDocument, zone_name: str | IDFObject) -> fl
         >>> calculate_zone_height(model, "Office")
         3.0
     """
-    z_min = float("inf")
-    z_max = float("-inf")
+    return _height(_zone_surfaces(doc, zone_name, caller="calculate_zone_height"))
 
-    for surface in _zone_surfaces(doc, zone_name):
-        coords = get_surface_coords(surface)
-        if coords is None:
-            continue
 
-        for v in coords.vertices:
-            z_min = min(z_min, v.z)
-            z_max = max(z_max, v.z)
-
-    if z_min == float("inf"):
-        return 0.0
-    return z_max - z_min
+def _height(surfaces: Sequence[IDFObject]) -> float:
+    zs = [v.z for s in surfaces if (coords := get_surface_coords(s)) is not None for v in coords.vertices]
+    return max(zs) - min(zs) if zs else 0.0
 
 
 def translate_building(doc: AnyIDFDocument, offset: Vector3D) -> None:
@@ -1129,8 +1178,14 @@ def rotate_building(doc: AnyIDFDocument, angle_deg: float, anchor: Vector3D | No
 def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> float:
     """Calculate the volume of a zone from its surfaces.
 
-    Uses the divergence theorem to compute volume from surface polygons.
-    Returns 0.0 if the zone has no surfaces.
+    Uses the divergence theorem to compute volume from surface polygons
+    (``BuildingSurface:Detailed``, ``Wall:Detailed``, ``Floor:Detailed``
+    and ``RoofCeiling:Detailed``).  That is only valid for a closed,
+    consistently oriented shell; when the zone's surfaces do not close (a
+    missing roof, an omitted interzone wall) a ``UserWarning`` is raised and
+    floor area times zone height is returned instead, which is EnergyPlus's
+    own fallback for a zone that is not enclosed.  Returns 0.0 if the zone
+    has no surfaces.
 
     Args:
         doc: The document holding the zone.
@@ -1141,13 +1196,29 @@ def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> fl
             suggests the closest zone names), rather than a silent ``0.0``.
         TypeError: If *zone_name* is an object of another type than ``Zone``.
     """
+    surfaces = _zone_surfaces(doc, zone_name, caller="calculate_zone_volume")
+    polygons = [c for s in surfaces if (c := get_surface_coords(s)) is not None and c.num_vertices >= 3]
+    if not polygons:
+        return 0.0
+
+    # A closed, consistently oriented shell has a zero vector area (the sum of area x normal).
+    vector_area = Vector3D(0.0, 0.0, 0.0)
+    total_area = 0.0
+    for coords in polygons:
+        vector_area = vector_area + coords.normal * coords.area
+        total_area += coords.area
+    if vector_area.length() > 1e-5 * total_area:
+        fallback = _floor_area(surfaces) * _height(surfaces)
+        warnings.warn(
+            f"calculate_zone_volume: the surfaces of zone {resolve_zone_name(doc, zone_name)!r} are not a closed, "
+            f"consistently oriented shell; returning floor area x height ({fallback:.6g} m3) instead",
+            UserWarning,
+            stacklevel=2,
+        )
+        return fallback
+
     volume = 0.0
-
-    for surface in _zone_surfaces(doc, zone_name):
-        coords = get_surface_coords(surface)
-        if coords is None or coords.num_vertices < 3:
-            continue
-
+    for coords in polygons:
         # Contribution to volume using signed volume of tetrahedra
         centroid = coords.centroid
         for i in range(coords.num_vertices):

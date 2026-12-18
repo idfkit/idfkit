@@ -1152,11 +1152,12 @@ class TestCalculateZoneVolume:
         doc.add("Zone", "Box", {})
         # Define 6 faces of a 5x4x3 box
         faces = {
+            # Outward normals throughout, as EnergyPlus requires: the floor faces down.
             "Floor": [
-                (0, 0, 0),
-                (5, 0, 0),
-                (5, 4, 0),
                 (0, 4, 0),
+                (5, 4, 0),
+                (5, 0, 0),
+                (0, 0, 0),
             ],
             "Ceiling": [
                 (0, 0, 3),
