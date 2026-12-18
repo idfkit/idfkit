@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `IDFDocument.run()` raised `SimulationError` when EnergyPlus failed, as eppy's
+  `run()` does, instead of returning a result with `success=False`; call `simulate()` to keep the
+  result (PR-TBD).
+- **Breaking:** eppy's `get_referenced_object()` followed only the field's object-list, returning
+  `None` instead of a same-named object of another type; `getrange()` raised `InvalidFieldError` for
+  a field the type lacks instead of returning `{}` (PR-TBD).
+
+### Fixed
+
+- `HTMLResult` read the `Report:` and `For:` labels of EnergyPlus's real `eplustbl.htm`, so
+  `for_string` was filled and `tablesbyreport()` grouped tables by their actual report (PR-TBD).
+- `CSVResult` stored `0.0` for blank cells, filling the Daily and Monthly columns of an hourly CSV
+  with zeros; blanks are skipped and `CSVColumn.timestamps` dates each value (PR-TBD).
+- The simulation cache key ignored the EnergyPlus build and `output_prefix`, so a hit could return
+  another build's results or files named for another prefix (PR-TBD).
+- `result.errors` for a run with no `.err` file read as a clean report; it now sets
+  `err_file_missing`, and `warmup_converged` reads EnergyPlus's real non-convergence warning
+  (PR-TBD).
+- `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
+  and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy (PR-TBD).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

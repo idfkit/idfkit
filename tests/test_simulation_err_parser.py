@@ -46,7 +46,7 @@ class TestWarmupConvergence:
         "Elapsed Time=00hr 00min  2.10sec\n"
     )
     _NOT_CONVERGED = (
-        "   ** Warning ** CheckWarmupConvergence: Loads Initialization, Zone=\"ZONE ONE\" did not converge "
+        '   ** Warning ** CheckWarmupConvergence: Loads Initialization, Zone="ZONE ONE" did not converge '
         "after 25 warmup days.\n"
         "   **   ~~~   ** See Warmup Convergence Information in .eio file for details.\n"
     )
