@@ -1674,6 +1674,25 @@ class TestLinkBlocksReciprocal:
             linked = link_blocks(doc)
         assert linked or any(issubclass(w.category, UserWarning) for w in caught)
 
+    def test_a_fully_covered_roof_or_floor_stays_for_what_names_it(self) -> None:
+        """A roof or floor cut wholly into linked pieces is kept as one of them, so its subsurfaces keep a parent."""
+        doc = new_document()
+        create_block(doc, "Base", footprint_rectangle(30, 30), 3.0, zoning=ZoningScheme.CORE_PERIMETER)
+        create_block(doc, "Tower", footprint_rectangle(30, 30), 3.0, base_elevation=3.0)
+        roof = next(s for s in _horizontal_at(doc, 3.0) if s.zone_name == "Base Core")
+        floor = next(s for s in _horizontal_at(doc, 3.0) if s.zone_name == "Tower")
+        sky = doc.add(
+            "FenestrationSurface:Detailed", "Sky", surface_type="Window", building_surface_name=roof.name, validate=False
+        )
+
+        link_blocks(doc)
+
+        surfaces = list(doc["BuildingSurface:Detailed"])
+        assert any(s is roof for s in surfaces)
+        assert any(s is floor for s in surfaces)
+        assert doc.getobject("BuildingSurface:Detailed", sky.building_surface_name) is roof
+        _assert_reciprocal(doc, _horizontal_at(doc, 3.0))
+
     def test_named_blocks_that_link_nothing_warn(self) -> None:
         doc = new_document()
         create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
