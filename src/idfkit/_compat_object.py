@@ -289,7 +289,11 @@ class EppyObjectMixin:
 
         Returns a dict which may contain keys ``minimum``,
         ``exclusiveMinimum``, ``maximum``, ``exclusiveMaximum``, and
-        ``type``.
+        ``type``; empty for a field with no constraints.
+
+        Raises:
+            InvalidFieldError: If the object's type has no field *field_name*
+                (as eppy fails on one), naming the closest field.
 
         Examples:
             Check valid thickness bounds before setting a new value:
@@ -306,6 +310,10 @@ class EppyObjectMixin:
         result: dict[str, Any] = {}
         field_idd = self.get_field_idd(field_name)
         if not field_idd:
+            if self._schema:
+                # Raises InvalidFieldError (with the closest name) for a field the type does not
+                # have, as eppy fails on one; a real field without its own schema entry reads {}.
+                self.get(field_name)
             return result
 
         for key in ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "type"):

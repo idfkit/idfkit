@@ -366,6 +366,20 @@ class TestRangeChecking:
         obj = IDFObject(obj_type="Zone", name="Z", data={})
         assert obj.getrange("nonexistent") == {}
 
+    def test_getrange_unknown_field_raises(self, simple_doc: IDFDocument) -> None:
+        """As eppy fails on a field name the object does not have, rather than returning {}."""
+        from idfkit.exceptions import InvalidFieldError
+
+        mat = simple_doc.getobject("Material", "TestMaterial")
+        assert mat is not None
+        with pytest.raises(InvalidFieldError, match="thickness"):
+            mat.getrange("thicknes")
+
+    def test_getrange_eppy_spelling_still_resolves(self, simple_doc: IDFDocument) -> None:
+        mat = simple_doc.getobject("Material", "TestMaterial")
+        assert mat is not None
+        assert mat.getrange("Thickness") == mat.getrange("thickness")
+
     def test_checkrange_valid(self, simple_doc: IDFDocument) -> None:
         mat = simple_doc.getobject("Material", "TestMaterial")
         assert mat is not None
