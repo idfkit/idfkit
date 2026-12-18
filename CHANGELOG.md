@@ -123,6 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `result.errors` for a run with no `.err` file read as a clean report; it now sets
   `err_file_missing`, and `warmup_converged` is false when EnergyPlus reports a Severe
   `CheckWarmupConvergence` error (PR-TBD).
+- `IDFDocument.get_zone_surfaces()` kept up to 32 schemas alive in a cache, so
+  `SchemaManager.clear_cache()` could not free them (PR-TBD).
 - `idfkit check` read eppy's `newidfobject`, `getobject`, `popidfobject` and `removeallidfobjects`,
   and `"MATERIAL" in doc.idfobjects` was true for any schema type, as in eppy (PR-TBD).
 
