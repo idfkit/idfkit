@@ -184,7 +184,7 @@ added = ddm.apply_to_model(  # injects per the preset args
 )
 ```
 
-`DesignDayType` members include `HEATING_99_6`, `HEATING_99`, `COOLING_DB_0_4`/`_1`/`_2`, `COOLING_WB_*`, `COOLING_ENTH_*`, `DEHUMID_*`, `HUMIDIFICATION_99_6`/`_99`, `HTG_WIND_*`, `WIND_*`. Use `ddm.summary()` to print everything the DDY classifies. `NoDesignDaysError` is raised by `ddm.raise_if_empty()` when a station's DDY contains no usable design days (rare, but possible for incomplete TMYx entries).
+`DesignDayType` members include `HEATING_99_6`, `HEATING_99`, `COOLING_DB_0_4`/`_1`/`_2`, `COOLING_WB_*`, `COOLING_ENTH_*`, `DEHUMID_*`, `HUMIDIFICATION_99_6`/`_99`, `HTG_WIND_*`, `WIND_*`. Use `ddm.summary()` to print everything the DDY classifies. `NoDesignDaysError` is raised by `ddm.raise_if_empty()` when a station's DDY contains no usable design days (rare, but possible for incomplete TMYx entries). `apply_to_model()` (and so `apply_ashrae_sizing()`) raises `MissingDesignDaysError`, a `NoDesignDaysError` whose `.missing` lists the absent `DesignDayType`s, when the DDY lacks a requested day — a single percentile it doesn't have, or a `"both"`/`"all"`/`include_*` group of which it has none — and `ValueError` for an unknown percentile such as `"5%"`. Both are raised before the model is touched, so existing design days survive; `cooling="all"` takes whichever of 0.4%/1%/2% the file has.
 
 ## Detecting the user's location
 

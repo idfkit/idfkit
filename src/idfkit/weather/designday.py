@@ -13,7 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from ..exceptions import NoDesignDaysError
+from ..exceptions import MissingDesignDaysError, NoDesignDaysError
 from ..versions import LATEST_VERSION
 
 if TYPE_CHECKING:
@@ -230,6 +230,9 @@ _CLASSIFY_PATTERNS: list[tuple[re.Pattern[str], DesignDayType]] = [
     (re.compile(r"Coldest\s+Month\s+WS.*0?\.4%", re.IGNORECASE), DesignDayType.WIND_0_4),
     (re.compile(r"Coldest\s+Month\s+WS.*1%", re.IGNORECASE), DesignDayType.WIND_1),
 ]
+
+_HEATING_CHOICES = ("99.6%", "99%", "both")
+_COOLING_CHOICES = ("0.4%", "1%", "2%", "all")
 
 _MONTH_PATTERN = re.compile(
     r"(?:January|February|March|April|May|June"
@@ -449,7 +452,7 @@ class DesignDayManager:
     # --- Injection ----------------------------------------------------------
 
     @staticmethod
-    def _select_types(
+    def _select_groups(
         *,
         heating: str,
         cooling: str,
@@ -457,45 +460,65 @@ class DesignDayManager:
         include_enthalpy: bool,
         include_dehumidification: bool,
         include_wind: bool,
-    ) -> list[DesignDayType]:
-        """Build the list of design day types to inject."""
+    ) -> list[tuple[list[DesignDayType], bool]]:
+        """Build the requested design day groups.
+
+        Each group is ``(types, all_required)``: a single percentile requires its one type, while
+        ``"both"``, ``"all"`` and the wind group take whichever of their types the DDY has but
+        need at least one.
+
+        Raises:
+            ValueError: If *heating* or *cooling* is not one of the accepted values.
+        """
         _P = DesignDayType
-        selected: list[DesignDayType] = []
+        if heating not in _HEATING_CHOICES:
+            msg = f"heating must be one of {', '.join(map(repr, _HEATING_CHOICES))}, got {heating!r}"
+            raise ValueError(msg)
+        if cooling not in _COOLING_CHOICES:
+            msg = f"cooling must be one of {', '.join(map(repr, _COOLING_CHOICES))}, got {cooling!r}"
+            raise ValueError(msg)
+
+        groups: list[tuple[list[DesignDayType], bool]] = []
 
         # Heating
-        if heating in ("99.6%", "both"):
-            selected.append(_P.HEATING_99_6)
-        if heating in ("99%", "both"):
-            selected.append(_P.HEATING_99)
+        _heating = {"99.6%": [_P.HEATING_99_6], "99%": [_P.HEATING_99], "both": [_P.HEATING_99_6, _P.HEATING_99]}
+        groups.append((_heating[heating], heating != "both"))
 
-        # Cooling dry-bulb
-        _cooling_db = {"0.4%": [_P.COOLING_DB_0_4], "1%": [_P.COOLING_DB_1], "2%": [_P.COOLING_DB_2]}
-        _cooling_db["all"] = [_P.COOLING_DB_0_4, _P.COOLING_DB_1, _P.COOLING_DB_2]
-        selected.extend(_cooling_db.get(cooling, []))
+        def _cooling(t04: DesignDayType, t1: DesignDayType, t2: DesignDayType) -> tuple[list[DesignDayType], bool]:
+            by_pct = {"0.4%": [t04], "1%": [t1], "2%": [t2], "all": [t04, t1, t2]}
+            return by_pct[cooling], cooling != "all"
 
-        # Cooling wet-bulb
+        groups.append(_cooling(_P.COOLING_DB_0_4, _P.COOLING_DB_1, _P.COOLING_DB_2))
         if include_wet_bulb:
-            _wb = {"0.4%": [_P.COOLING_WB_0_4], "1%": [_P.COOLING_WB_1], "2%": [_P.COOLING_WB_2]}
-            _wb["all"] = [_P.COOLING_WB_0_4, _P.COOLING_WB_1, _P.COOLING_WB_2]
-            selected.extend(_wb.get(cooling, []))
-
-        # Cooling enthalpy
+            groups.append(_cooling(_P.COOLING_WB_0_4, _P.COOLING_WB_1, _P.COOLING_WB_2))
         if include_enthalpy:
-            _e = {"0.4%": [_P.COOLING_ENTH_0_4], "1%": [_P.COOLING_ENTH_1], "2%": [_P.COOLING_ENTH_2]}
-            _e["all"] = [_P.COOLING_ENTH_0_4, _P.COOLING_ENTH_1, _P.COOLING_ENTH_2]
-            selected.extend(_e.get(cooling, []))
-
-        # Dehumidification
+            groups.append(_cooling(_P.COOLING_ENTH_0_4, _P.COOLING_ENTH_1, _P.COOLING_ENTH_2))
         if include_dehumidification:
-            _d = {"0.4%": [_P.DEHUMID_0_4], "1%": [_P.DEHUMID_1], "2%": [_P.DEHUMID_2]}
-            _d["all"] = [_P.DEHUMID_0_4, _P.DEHUMID_1, _P.DEHUMID_2]
-            selected.extend(_d.get(cooling, []))
+            groups.append(_cooling(_P.DEHUMID_0_4, _P.DEHUMID_1, _P.DEHUMID_2))
 
         # Wind (both OneBuilding "Htg Wind" and EnergyPlus "Coldest Month WS" formats)
         if include_wind:
-            selected.extend([_P.HTG_WIND_99_6, _P.HTG_WIND_99, _P.WIND_0_4, _P.WIND_1])
+            groups.append(([_P.HTG_WIND_99_6, _P.HTG_WIND_99, _P.WIND_0_4, _P.WIND_1], False))
 
-        return selected
+        return groups
+
+    def _resolve(self, groups: list[tuple[list[DesignDayType], bool]]) -> list[IDFObject]:
+        """Look up every requested design day, raising before anything is changed if one is missing."""
+        found: list[IDFObject] = []
+        missing: list[DesignDayType] = []
+        for types, all_required in groups:
+            present = [self._design_days[t] for t in types if t in self._design_days]
+            if all_required and len(present) < len(types):
+                missing.extend(t for t in types if t not in self._design_days)
+            elif not present:
+                missing.extend(types)
+            found.extend(present)
+        if missing:
+            station_name = self._location.name if self._location is not None else None
+            raise MissingDesignDaysError(
+                missing, list(self._design_days), station_name=station_name, ddy_path=str(self._path)
+            )
+        return found
 
     def apply_to_model(
         self,
@@ -517,21 +540,31 @@ class DesignDayManager:
 
         Args:
             model: The target [IDFDocument][idfkit.document.IDFDocument].
-            heating: Which heating percentile to include.
-            cooling: Which cooling dry-bulb percentile to include.
+            heating: Which heating percentile to include; ``"both"`` takes the
+                99.6% and 99% days the file has.
+            cooling: Which cooling percentile to include, for the dry-bulb day and
+                for each ``include_*`` cooling category; ``"all"`` takes the 0.4%,
+                1% and 2% days the file has.
             include_wet_bulb: Also include cooling wet-bulb design days.
             include_enthalpy: Also include cooling enthalpy design days.
             include_dehumidification: Also include dehumidification design days.
-            include_wind: Also include heating wind-speed design days.
+            include_wind: Also include the heating wind-speed design days the file has.
             update_location: Update the ``Site:Location`` object to match the
                 DDY file metadata.
             replace_existing: Remove existing ``SizingPeriod:DesignDay`` objects
-                before adding new ones.
+                before adding new ones. They are removed only once every requested
+                design day has been found.
 
         Returns:
             List of design day names that were added.
+
+        Raises:
+            ValueError: If *heating* or *cooling* is not one of the accepted values.
+            MissingDesignDaysError: If the DDY file lacks a requested design day: a single
+                percentile it does not have, or a group (``"both"``, ``"all"``, an ``include_*``
+                flag) of which it has none. Raised before the model is changed.
         """
-        selected_types = self._select_types(
+        groups = self._select_groups(
             heating=heating,
             cooling=cooling,
             include_wet_bulb=include_wet_bulb,
@@ -539,6 +572,8 @@ class DesignDayManager:
             include_dehumidification=include_dehumidification,
             include_wind=include_wind,
         )
+        # Resolve everything before touching the model, so a missing day leaves it unchanged.
+        selected = self._resolve(groups)
 
         # Remove existing design days if requested
         if replace_existing and "SizingPeriod:DesignDay" in model:
@@ -547,11 +582,9 @@ class DesignDayManager:
 
         # Add selected design days (as copies so the DDY document is not mutated)
         added_names: list[str] = []
-        for dd_type in selected_types:
-            dd = self._design_days.get(dd_type)
-            if dd is not None:
-                model.copyidfobject(dd)
-                added_names.append(dd.name)
+        for dd in selected:
+            model.copyidfobject(dd)
+            added_names.append(dd.name)
 
         # Update Site:Location if requested
         if update_location and self._location is not None:

@@ -462,6 +462,28 @@ class TestNoDesignDaysError:
         assert isinstance(NoDesignDaysError(), IdfKitError)
 
 
+class TestMissingDesignDaysError:
+    @pytest.mark.parametrize(
+        "where",
+        [{"station_name": "Denver International Airport"}, {"ddy_path": "/path/to/station.ddy"}, {}],
+    )
+    def test_pickle_round_trip(self, where: dict[str, str]) -> None:
+        from idfkit.exceptions import MissingDesignDaysError
+        from idfkit.weather.designday import DesignDayType
+
+        err = MissingDesignDaysError([DesignDayType.HEATING_99_6], [DesignDayType.COOLING_DB_1], **where)
+        err.nearby_suggestions = ["Station A"]
+
+        clone = pickle.loads(pickle.dumps(err))  # noqa: S301
+
+        assert type(clone) is MissingDesignDaysError
+        assert str(clone) == str(err)
+        assert clone.missing == err.missing
+        assert clone.available == err.available
+        assert (clone.station_name, clone.ddy_path) == (err.station_name, err.ddy_path)
+        assert clone.nearby_suggestions == ["Station A"]
+
+
 class TestUnsupportedVersionError:
     def test_basic(self) -> None:
         err = UnsupportedVersionError((9, 8, 0), ENERGYPLUS_VERSIONS)

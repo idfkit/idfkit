@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** schedule evaluation raises `MalformedScheduleError` on input EnergyPlus refuses: a
   Schedule:File with a non-numeric cell, an incomplete Day:Interval or Day:List, a Week:Compact with
   unassigned or duplicate day types, a Schedule:Year with missing or overlapping days ([#381](https://github.com/idfkit/idfkit/pull/381)).
+- **Breaking:** `DesignDayManager.apply_to_model()` and `apply_ashrae_sizing()` raise
+  `MissingDesignDaysError` (a `NoDesignDaysError`) when the DDY lacks a requested design day, and
+  `ValueError` for an unknown percentile, before changing the model; they used to remove the model's
+  design days and add only those found ([#382](https://github.com/idfkit/idfkit/pull/382)).
 
 ### Fixed
 
@@ -99,6 +103,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolution ([#381](https://github.com/idfkit/idfkit/pull/381)).
 - Schedule evaluation raised on a `Schedule:Year` read at EnergyPlus 8.9–22.1, whose months and days
   parse as `1.0`, and on a `Schedule:File` before 22.1, which has no daylight-saving field ([#381](https://github.com/idfkit/idfkit/pull/381)).
+- Thermal calculations ignored low-e coatings, gas mixtures, custom gases, green-roof soil and C-/F-factor
+  constructions and gave SHGC 1.0 for spectral glazing; they computed these (so glazing U-values shifted),
+  returned `None` for spectral glazing, raised for unusable custom-gas coefficients and warned when they
+  skipped a layer ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- C-factor walls and F-factor floors got the R-value EnergyPlus 24.1 builds for them, soil and film
+  allowances included, and `FILM_RESISTANCE["interior_floor"]` became 0.162, EnergyPlus's floor film
+  ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- `gas_gap_resistance()` accepted a `GasProperties` or the new `GasMixture`, and `typical_gap_r_value()`
+  no longer clamped outside 6–15 mm; its table is now `gas_gap_resistance()`, so it has no step at the
+  table edges ([#382](https://github.com/idfkit/idfkit/pull/382)).
+- `StationIndex.nearest(max_distance_km=...)` missed stations across the ±180° meridian and some near
+  the poles ([#382](https://github.com/idfkit/idfkit/pull/382)).
 
 ## [1.4.1] - 2026-12-18
 
