@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -366,6 +367,11 @@ class Polygon3D:
         Uses the same convention as EnergyPlus / eppy: the angle of the
         outward normal projected onto the horizontal plane, measured
         clockwise from north (+Y axis).
+
+        The normal is taken from a counter-clockwise ring in the polygon's
+        own axes; no north axis, zone rotation or clockwise vertex entry is
+        applied. See [get_scene][idfkit.scene.get_scene] for world-frame
+        polygons.
 
         Returns 0.0 for perfectly horizontal surfaces (tilt 0 or 180).
 
@@ -833,6 +839,10 @@ def calculate_surface_tilt(surface: IDFObject) -> float:
 
     0 = facing up (roof), 90 = vertical (wall), 180 = facing down (floor).
 
+    The tilt assumes a counter-clockwise ring: under a ``Clockwise``
+    ``GlobalGeometryRules`` vertex entry direction a roof reads 180 and a
+    floor 0. [get_scene][idfkit.scene.get_scene] resolves the winding.
+
     Examples:
         Verify that an exterior wall is vertical:
 
@@ -862,6 +872,16 @@ def calculate_surface_azimuth(surface: IDFObject) -> float:
 
     0 = north, 90 = east, 180 = south, 270 = west.  Useful for
     identifying solar exposure for glazing and shading studies.
+
+    !!! warning "Model frame, not true orientation"
+        The azimuth is read from the vertices as entered, assuming a
+        counter-clockwise ring in the model's own axes (+Y = north). It does
+        not apply ``Building.north_axis``, a zone's ``Direction of Relative
+        North`` or a ``Clockwise`` ``GlobalGeometryRules`` vertex entry
+        direction (which reverses it by 180°). For the direction a surface
+        faces in the world, read ``polygon.azimuth`` of its
+        [ResolvedSurface][idfkit.scene.ResolvedSurface] in
+        [get_scene][idfkit.scene.get_scene]``(doc)``.
 
     Examples:
         Confirm a wall faces south (azimuth 180):
@@ -1145,6 +1165,70 @@ def calculate_zone_volume(doc: AnyIDFDocument, zone_name: str | IDFObject) -> fl
 # ---------------------------------------------------------------------------
 
 
+#: ``FenestrationSurface:Detailed`` sub-surface types that [set_wwr][idfkit.geometry.set_wwr] keeps on
+#: the walls it glazes. Everything else on such a wall is glazing it replaces.
+_KEPT_SUBSURFACE_TYPES = frozenset({"DOOR", "GLASSDOOR"})
+
+#: Simplified sub-surface types that sit on a wall. ``Window`` is glazing set_wwr replaces; the doors stay.
+_SIMPLE_WINDOW_TYPE = "Window"
+
+#: Extra horizontal cuts tried, on top of the wall's own vertex heights, when looking for the
+#: largest upright rectangle inside a wall that is not a convex triangle or quadrilateral.
+_RECT_SEARCH_LEVELS = 24
+
+
+@dataclass(frozen=True)
+class _OrientationFrame:
+    """What turns a wall's azimuth in the model's own axes into the direction it faces in the world.
+
+    EnergyPlus reverses rings entered ``Clockwise``, turns each zone by its
+    ``Direction of Relative North`` when the coordinate system is ``Relative``, then turns the whole
+    building clockwise by ``Building.north_axis``. A clockwise turn of the building by θ adds θ to a
+    wall's azimuth, so the world azimuth is a sum. This follows [get_scene][idfkit.scene.get_scene].
+    """
+
+    north_axis: float
+    clockwise: bool
+    relative: bool
+    zone_north: dict[str, float]
+
+    @classmethod
+    def of(cls, doc: AnyIDFDocument) -> _OrientationFrame:
+        rules = doc["GlobalGeometryRules"].first() if "GlobalGeometryRules" in doc else None
+        building = doc["Building"].first() if "Building" in doc else None
+        entry = str((rules.data.get("vertex_entry_direction") if rules else None) or "Counterclockwise")
+        system = str((rules.data.get("coordinate_system") if rules else None) or "Relative")
+        zone_north: dict[str, float] = {}
+        if "Zone" in doc:
+            for zone in doc["Zone"]:
+                zone_north[zone.name.upper()] = _float_field(zone, "direction_of_relative_north")
+        return cls(
+            north_axis=_float_field(building, "north_axis"),
+            clockwise=entry.strip().casefold().startswith("clockwise"),
+            relative=system.strip().casefold() == "relative",
+            zone_north=zone_north,
+        )
+
+    def world_azimuth(self, surface: IDFObject, poly: Polygon3D) -> float:
+        """The azimuth *surface* faces in the world, clockwise from true north."""
+        azimuth = poly.azimuth
+        if self.clockwise:
+            azimuth += 180.0
+        if self.relative:
+            azimuth += self.zone_north.get(str(surface.data.get("zone_name") or "").upper(), 0.0)
+        return (azimuth + self.north_axis) % 360.0
+
+
+def _float_field(obj: IDFObject | None, name: str) -> float:
+    """One numeric field, treating absent, blank and unreadable alike as zero."""
+    if obj is None:
+        return 0.0
+    try:
+        return float(obj.data.get(name) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def set_wwr(  # noqa: C901
     doc: AnyIDFDocument,
     wwr: float,
@@ -1156,11 +1240,25 @@ def set_wwr(  # noqa: C901
 ) -> list[IDFObject]:
     """Add or replace windows to achieve a target window-wall ratio.
 
-    For each exterior wall matching the filter criteria, a single
-    rectangular sub-surface (``FenestrationSurface:Detailed``) is
-    created whose area equals ``wwr * wall_area``.  Any existing
-    ``FenestrationSurface:Detailed`` sub-surfaces on matching walls are
-    removed first.
+    For each ``BuildingSurface:Detailed`` wall with an ``Outdoors`` boundary
+    condition that matches the filter criteria, a single sub-surface
+    (``FenestrationSurface:Detailed``) is created whose area equals
+    ``wwr * wall_area`` and which lies inside the wall:
+
+    * a convex triangular or quadrilateral wall gets a copy of itself scaled
+      toward its centre (a rectangular wall gets a centred rectangle);
+    * any other wall (a gable, a stepped wall) gets an upright rectangle,
+      the largest one found inside the wall scaled down to the target area.
+      When even that rectangle is smaller than the target area, the wall is
+      skipped with a ``UserWarning`` and its existing glazing is kept.
+
+    On every wall that gets a new window, the existing glazing is removed
+    first: ``FenestrationSurface:Detailed`` windows and simplified ``Window``
+    objects. Doors (``Door``, ``GlassDoor``, simplified ``Door`` and
+    ``GlazedDoor``) are kept, with a ``UserWarning`` when a detailed door
+    overlaps the new window. Walls that are not ``Outdoors`` (interzone,
+    adiabatic, ground) are not touched at all. Objects that referenced a
+    removed window are re-pointed to the wall's new window.
 
     This is the idfkit equivalent of geomeppy's ``idf.set_wwr()``.
 
@@ -1176,7 +1274,11 @@ def set_wwr(  # noqa: C901
             insensitive) are considered.  Defaults to ``"Wall"``.
         orientation: Optional cardinal direction filter — one of
             ``"north"``, ``"south"``, ``"east"``, ``"west"``.  Only
-            walls within *tolerance* degrees of that azimuth are modified.
+            walls facing within *tolerance* degrees of that direction in
+            the world are modified: the wall's azimuth accounts for
+            ``Building.north_axis``, the zone's ``Direction of Relative
+            North`` (in ``Relative`` models) and a ``Clockwise`` vertex
+            entry direction, as EnergyPlus does.
         tolerance: Azimuth tolerance in degrees when *orientation* is
             given.  Defaults to 10°.
 
@@ -1191,39 +1293,13 @@ def set_wwr(  # noqa: C901
         raise ValueError(msg)
 
     azimuth_target = _orientation_to_azimuth(orientation) if orientation else None
+    frame = _OrientationFrame.of(doc)
 
-    # Remove existing fenestration on matching walls
-    existing_fen: list[IDFObject] = []
-    wall_names: set[str] = set()
+    # Plan a window for every matching exterior wall before touching the model, so a wall that
+    # cannot take one keeps the glazing it has.
+    planned: dict[str, tuple[IDFObject, Polygon3D]] = {}
     for wall in doc["BuildingSurface:Detailed"]:
-        if not _wall_matches(wall, surface_type, azimuth_target, tolerance):
-            continue
-        wall_names.add(wall.name.upper())
-
-    # Capture construction names and cross-references before removal
-    wall_constructions: dict[str, str] = {}
-    fen_referrers: dict[str, tuple[str, set[tuple[IDFObject, str]]]] = {}
-    for fen in list(doc["FenestrationSurface:Detailed"]):
-        bsn = getattr(fen, "building_surface_name", None) or ""
-        bsn_upper = bsn.upper()
-        if bsn_upper not in wall_names:
-            continue
-        existing_fen.append(fen)
-        # Preserve construction from the first fenestration per wall
-        fen_construction = getattr(fen, "construction_name", None) or ""
-        if fen_construction and bsn_upper not in wall_constructions:
-            wall_constructions[bsn_upper] = fen_construction
-        # Snapshot objects that reference this fenestration
-        referrers = doc.references.get_referencing_with_fields(fen.name)
-        if referrers:
-            fen_referrers[fen.name.upper()] = (bsn_upper, referrers)
-    for fen in existing_fen:
-        doc.remove(fen)
-
-    # Create new windows
-    new_windows: list[IDFObject] = []
-    for wall in doc["BuildingSurface:Detailed"]:
-        if not _wall_matches(wall, surface_type, azimuth_target, tolerance):
+        if not _wall_matches(wall, surface_type, azimuth_target, tolerance, frame=frame):
             continue
         obc = getattr(wall, "outside_boundary_condition", None) or ""
         if obc.upper() != "OUTDOORS":
@@ -1235,9 +1311,48 @@ def set_wwr(  # noqa: C901
 
         window_poly = _inset_polygon(coords, wwr)
         if window_poly is None:
+            warnings.warn(
+                f"set_wwr: no window of {wwr:.0%} of its area fits inside wall {wall.name!r}; "
+                "the wall was left as it is",
+                UserWarning,
+                stacklevel=2,
+            )
             continue
+        planned[wall.name.upper()] = (wall, window_poly)
 
-        wall_upper = wall.name.upper()
+    # Capture construction names and cross-references of the glazing being replaced
+    replaced: list[IDFObject] = []
+    kept_doors: dict[str, list[IDFObject]] = {}
+    wall_constructions: dict[str, str] = {}
+    fen_referrers: dict[str, tuple[str, set[tuple[IDFObject, str]]]] = {}
+    sub_surfaces: list[IDFObject] = list(doc.get_collection("FenestrationSurface:Detailed"))
+    if _SIMPLE_WINDOW_TYPE in doc:
+        sub_surfaces.extend(doc.get_collection(_SIMPLE_WINDOW_TYPE))
+    for fen in sub_surfaces:
+        bsn_upper = (getattr(fen, "building_surface_name", None) or "").upper()
+        if bsn_upper not in planned:
+            continue
+        fen_type = (str(fen.data.get("surface_type") or "")).upper()
+        if fen.obj_type == "FenestrationSurface:Detailed" and fen_type in _KEPT_SUBSURFACE_TYPES:
+            kept_doors.setdefault(bsn_upper, []).append(fen)
+            continue
+        replaced.append(fen)
+        # Preserve construction from the first fenestration per wall
+        fen_construction = getattr(fen, "construction_name", None) or ""
+        if fen_construction and bsn_upper not in wall_constructions:
+            wall_constructions[bsn_upper] = fen_construction
+        # Snapshot objects that reference this fenestration
+        referrers = doc.references.get_referencing_with_fields(fen.name)
+        if referrers:
+            fen_referrers[fen.name.upper()] = (bsn_upper, referrers)
+    for fen in replaced:
+        doc.remove(fen)
+
+    # Create new windows
+    new_windows: list[IDFObject] = []
+    wall_to_new_win: dict[str, str] = {}
+    for wall_upper, (wall, window_poly) in planned.items():
+        _warn_on_door_overlap(wall, window_poly, kept_doors.get(wall_upper, []))
         win_name = f"{wall.name}_Window"
         win_data: dict[str, Any] = {
             "surface_type": "Window",
@@ -1258,19 +1373,15 @@ def set_wwr(  # noqa: C901
 
         win_obj = doc.add("FenestrationSurface:Detailed", win_name, win_data, validate=False)
         new_windows.append(win_obj)
+        wall_to_new_win[wall_upper] = win_obj.name
 
     # Re-point cross-references from old fenestration names to new windows
-    if fen_referrers:
-        wall_to_new_win: dict[str, str] = {}
-        for win in new_windows:
-            win_bsn = getattr(win, "building_surface_name", None) or ""
-            wall_to_new_win[win_bsn.upper()] = win.name
-        for _old_upper, (wall_upper, referrers) in fen_referrers.items():
-            new_win_name = wall_to_new_win.get(wall_upper)
-            if new_win_name is None:
-                continue
-            for ref_obj, field_name in referrers:
-                setattr(ref_obj, field_name, new_win_name)
+    for _old_upper, (wall_upper, referrers) in fen_referrers.items():
+        new_win_name = wall_to_new_win.get(wall_upper)
+        if new_win_name is None:
+            continue
+        for ref_obj, field_name in referrers:
+            setattr(ref_obj, field_name, new_win_name)
 
     logger.debug("set_wwr: created %d windows at target ratio %.2f", len(new_windows), wwr)
     return new_windows
@@ -1291,8 +1402,14 @@ def _wall_matches(
     surface_type: str,
     azimuth_target: float | None,
     tolerance: float,
+    *,
+    frame: _OrientationFrame | None = None,
 ) -> bool:
-    """Check if a wall matches the surface type and orientation filter."""
+    """Check if a wall matches the surface type and orientation filter.
+
+    With *frame*, the wall's orientation is its world orientation; without it, the model-frame
+    azimuth of its vertices as entered.
+    """
     st = getattr(wall, "surface_type", None) or ""
     if st.upper() != surface_type.upper():
         return False
@@ -1300,7 +1417,7 @@ def _wall_matches(
         coords = get_surface_coords(wall)
         if coords is None:
             return False
-        az = coords.azimuth
+        az = frame.world_azimuth(wall, coords) if frame is not None else coords.azimuth
         diff = abs(az - azimuth_target)
         if diff > 180:
             diff = 360 - diff
@@ -1309,66 +1426,161 @@ def _wall_matches(
     return True
 
 
-def _inset_polygon(wall_poly: Polygon3D, wwr: float) -> Polygon3D | None:
-    """Create a rectangular window polygon inset into a wall polygon.
+def _plane_frame(poly: Polygon3D) -> tuple[Vector3D, Vector3D, Vector3D]:
+    """An origin and two in-plane axes (horizontal, then up-slope) for *poly*.
 
-    The window is centred on the wall and sized so that its area equals
-    ``wwr * wall_area``.  The inset preserves the wall's plane — it
-    simply scales the bounding rectangle toward the centroid.
+    The axes are right-handed with the polygon's normal, so a ring counter-clockwise in them has the
+    polygon's own winding.
     """
-    if wall_poly.num_vertices < 3:
-        return None
-
-    # Build a 2D coordinate system on the wall plane
-    normal = wall_poly.normal
-    # Pick a "horizontal" axis on the wall plane
+    normal = poly.normal
     up = Vector3D(0, 0, 1)
     if abs(normal.dot(up)) > 0.99:
-        # Wall is nearly horizontal — unusual, but handle it
+        # Nearly horizontal — unusual for a wall, but handle it
         up = Vector3D(0, 1, 0)
     right = up.cross(normal).normalize()
     local_up = normal.cross(right).normalize()
+    return poly.centroid, right, local_up
 
-    origin = wall_poly.centroid
 
-    # Project vertices to 2D
-    coords_2d: list[tuple[float, float]] = []
-    for v in wall_poly.vertices:
-        d = v - origin
-        coords_2d.append((right.dot(d), local_up.dot(d)))
+def _project_2d(points: Sequence[Vector3D], frame: tuple[Vector3D, Vector3D, Vector3D]) -> list[tuple[float, float]]:
+    origin, right, local_up = frame
+    return [(right.dot(v - origin), local_up.dot(v - origin)) for v in points]
 
-    # Bounding rectangle in 2D
-    xs = [c[0] for c in coords_2d]
-    ys = [c[1] for c in coords_2d]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
 
-    wall_w = max_x - min_x
-    wall_h = max_y - min_y
-    if wall_w < 1e-6 or wall_h < 1e-6:
+def _inset_polygon(wall_poly: Polygon3D, wwr: float) -> Polygon3D | None:
+    """Create a window polygon of area ``wwr * wall_area`` lying inside a wall polygon.
+
+    A convex triangle or quadrilateral is scaled toward its centre by ``sqrt(wwr)``, which keeps it
+    inside, keeps its winding and, for a rectangle, gives the centred rectangle. Anything else gets
+    an upright rectangle: the largest one found inside the wall, scaled toward its centre to the
+    target area. Returns ``None`` for a degenerate wall, or when that rectangle is smaller than the
+    target area.
+    """
+    if wall_poly.num_vertices < 3:
+        return None
+    wall_area = wall_poly.area
+    if wall_area < 1e-9:
         return None
 
-    # Scale factor: window area = wwr * wall polygon area
-    # We size the window proportional to the bounding rect
-    scale = math.sqrt(wwr)
-    win_w = wall_w * scale
-    win_h = wall_h * scale
+    frame = _plane_frame(wall_poly)
+    coords_2d = _project_2d(wall_poly.vertices, frame)
+    if wall_poly.num_vertices <= 4 and is_convex_2d(coords_2d):
+        centre = wall_poly.centroid
+        k = math.sqrt(wwr)
+        return Polygon3D([centre + (v - centre) * k for v in wall_poly.vertices])
 
+    rect = _largest_upright_rectangle(coords_2d)
+    if rect is None:
+        return None
+    min_x, min_y, max_x, max_y = rect
+    rect_area = (max_x - min_x) * (max_y - min_y)
+    target = wwr * wall_area
+    if rect_area < target * (1.0 + 1e-9):
+        return None
+    k = math.sqrt(target / rect_area)
     cx = (min_x + max_x) / 2.0
     cy = (min_y + max_y) / 2.0
+    hw, hh = (max_x - min_x) * k / 2.0, (max_y - min_y) * k / 2.0
+    # Counter-clockwise in the frame, which is the wall's own winding.
+    win_2d = [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)]
+    origin, right, local_up = frame
+    return Polygon3D([origin + right * u + local_up * v for u, v in win_2d])
 
-    # 2D corners of window (counter-clockwise from bottom-left)
-    hw, hh = win_w / 2.0, win_h / 2.0
-    win_2d = [
-        (cx - hw, cy - hh),
-        (cx + hw, cy - hh),
-        (cx + hw, cy + hh),
-        (cx - hw, cy + hh),
+
+def _cross_section(poly: Sequence[tuple[float, float]], y: float) -> list[tuple[float, float]]:
+    """The x-intervals where the horizontal line at *y* lies inside *poly* (even-odd rule)."""
+    xs: list[float] = []
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y):
+            xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+    xs.sort()
+    return [(xs[k], xs[k + 1]) for k in range(0, len(xs) - 1, 2)]
+
+
+def _intersect_intervals(
+    a: Sequence[tuple[float, float]], b: Sequence[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Intersect two sorted, disjoint interval lists."""
+    out: list[tuple[float, float]] = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if hi > lo:
+            out.append((lo, hi))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _largest_upright_rectangle(poly: Sequence[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    """The largest axis-aligned rectangle found inside a simple 2-D polygon, as ``(x0, y0, x1, y1)``.
+
+    The polygon is cut horizontally at every vertex height plus evenly spaced levels. Between two
+    neighbouring cuts no vertex intervenes, so the inside x-intervals vary linearly and the
+    x-range inside for the whole slab is their intersection at its two ends. Any run of slabs is the
+    intersection of its slabs. The search is exact over rectangles whose top and bottom lie on cuts.
+    """
+    ys = [p[1] for p in poly]
+    lo, hi = min(ys), max(ys)
+    height = hi - lo
+    if height < 1e-9:
+        return None
+    eps = height * 1e-9
+    raw = sorted({*ys, *(lo + height * k / _RECT_SEARCH_LEVELS for k in range(1, _RECT_SEARCH_LEVELS))})
+    levels = [raw[0]]
+    for y in raw[1:]:
+        if y - levels[-1] > eps * 10:
+            levels.append(y)
+    slabs = [
+        _intersect_intervals(_cross_section(poly, y0 + eps), _cross_section(poly, y1 - eps))
+        for y0, y1 in pairwise(levels)
     ]
+    best: tuple[float, float, float, float] | None = None
+    best_area = 0.0
+    for i in range(len(slabs)):
+        feasible = slabs[i]
+        for j in range(i, len(slabs)):
+            if j > i:
+                feasible = _intersect_intervals(feasible, slabs[j])
+            if not feasible:
+                break
+            slab_height = levels[j + 1] - levels[i]
+            for x0, x1 in feasible:
+                area = (x1 - x0) * slab_height
+                if area > best_area:
+                    best_area = area
+                    best = (x0, levels[i], x1, levels[j + 1])
+    return best
 
-    # Project back to 3D
-    window_verts = [origin + right * u + local_up * v for u, v in win_2d]
-    return Polygon3D(window_verts)
+
+def _warn_on_door_overlap(wall: IDFObject, window: Polygon3D, doors: Sequence[IDFObject]) -> None:
+    """Warn when a door kept on *wall* overlaps its new *window* (compared by in-plane bounding boxes)."""
+    if not doors:
+        return
+    frame = _plane_frame(window)
+    win_2d = _project_2d(window.vertices, frame)
+    wx0, wx1 = min(p[0] for p in win_2d), max(p[0] for p in win_2d)
+    wy0, wy1 = min(p[1] for p in win_2d), max(p[1] for p in win_2d)
+    tol = 1e-6
+    for door in doors:
+        door_poly = get_surface_coords(door)
+        if door_poly is None:
+            continue
+        d_2d = _project_2d(door_poly.vertices, frame)
+        dx0, dx1 = min(p[0] for p in d_2d), max(p[0] for p in d_2d)
+        dy0, dy1 = min(p[1] for p in d_2d), max(p[1] for p in d_2d)
+        if dx0 < wx1 - tol and wx0 < dx1 - tol and dy0 < wy1 - tol and wy0 < dy1 - tol:
+            warnings.warn(
+                f"set_wwr: the new window on wall {wall.name!r} overlaps the door {door.name!r}, which was kept",
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 # ---------------------------------------------------------------------------
