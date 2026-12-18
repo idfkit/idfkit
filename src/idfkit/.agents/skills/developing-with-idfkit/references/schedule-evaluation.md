@@ -59,11 +59,16 @@ The evaluator covers every standard EnergyPlus schedule type:
 - `Schedule:Year` + `Schedule:Week:Daily` / `Week:Compact` + `Schedule:Day:Hourly` / `Day:Interval` / `Day:List`
 - `Schedule:Constant`
 - `Schedule:File` (reads the CSV directly, with optional `FileSystem` for S3)
-- `ScheduleTypeLimits` resolution
+
+`ScheduleTypeLimits` is not applied: values come back as written, as EnergyPlus reads them (it only warns about values outside the limits). `validate_document` reports such values as `E012`.
 
 If you hit an unsupported type, `UnsupportedScheduleType` is raised.
 
-A `Schedule:Compact` that EnergyPlus refuses as fatal raises `MalformedScheduleError` from `evaluate()` and `values()` at any timestamp, instead of being extended or filled: a `Through:` must reach `12/31` (later `Through:` periods are allowed and ignored), and every `For:` block must end at `Until: 24:00`. `compact_problems(sched)` (from `idfkit.schedules`) lists what is wrong without raising, and `validate_document` reports the same as `E011`. Day types a schedule leaves out (`For: Weekdays` alone) still evaluate to `0.0`: EnergyPlus only warns about them.
+A `Schedule:Compact` that EnergyPlus refuses as fatal raises `MalformedScheduleError` from `evaluate()` and `values()` at any timestamp, instead of being extended or filled: a `Through:` must reach `12/31` (later `Through:` periods are allowed and ignored), every `For:` block must end at `Until: 24:00`, a `For:` must name a day type no earlier `For:` of its `Through:` has (`Weekdays` then `Monday` is a duplicate), and every field must be a keyword EnergyPlus reads (`Unitl: 18:00` and `Until: 8` are not). `compact_problems(sched)` (from `idfkit.schedules`) lists what is wrong without raising, and `validate_document` reports the same as `E011`. Day types a schedule leaves out (`For: Weekdays` alone) evaluate to `0.0` with a `UserWarning`: EnergyPlus only warns about them.
+
+`For:` fields, and the `DayType List` fields of `Schedule:Week:Compact`, are matched as EnergyPlus matches them: by case-insensitive keyword substring, so `Weekday`, `Weekend`, `AllOtherDay`, `For:Weekdays` and `Weekdays,Holiday` all work. A `Schedule:Week:Compact` that names no day type, assigns one twice or leaves one out raises `MalformedScheduleError` (EnergyPlus stops on all three).
+
+Other inputs EnergyPlus refuses raise `MalformedScheduleError` too: a `Schedule:Day:Interval` not ending at `24:00`; a `Schedule:Day:List` whose items do not fill the day exactly, or whose `Minutes per Item` does not divide 60; a `Schedule:File` with a non-numeric cell after `Rows to Skip at Top` (a header left unskipped), or with fewer rows than `Number of Hours of Data` needs. Blank `Schedule:File` rows are skipped, as EnergyPlus skips them, with a warning because every later row moves up.
 
 ## Single-timestamp evaluation
 
@@ -104,6 +109,8 @@ sub_hourly = values(sched, year=2024, timestep=4)  # 35,040 quarter-hourly value
 - `Interpolate:` applies to its own `For:` block. A day schedule's `Interpolate to Timestep` wins over the `interpolation=` argument, which only fills a blank field.
 - A `Schedule:Day:List` and a `Schedule:File` build no ramp: under `Linear` they step, as under `No`. An hourly `Schedule:File` gives every timestep its hour's row, even under `Average`.
 - A holiday, `CustomDay1` or `CustomDay2` replaces its weekday: with no `Holiday` entry, a holiday Monday takes the `AllOtherDays` (or `AllDays`) value, not the `Weekdays` one.
+- A `RunPeriodControl:SpecialDays` of type `SummerDesignDay` or `WinterDesignDay` is not applied: its dates are evaluated as their weekday, with a `UserWarning`.
+- Timestamps are standard time, as EnergyPlus reports them. With a `RunPeriodControl:DaylightSavingTime` in the document, every day of its period reads the schedule one hour ahead (the day's last hour reads the next day's first), as EnergyPlus does. Design-day `day_type` overrides and a `Schedule:File` whose `Adjust Schedule for Daylight Savings` is `No` are not shifted; `daylight_saving=False` on `values()` or `evaluate()` gives clock values.
 - EnergyPlus refuses `Interpolate: Yes`: no bundled schema (8.9 to 26.2) lists it. idfkit reads it as `Average`.
 - `values()` refuses a `timestep` that does not divide the hour, as EnergyPlus does.
 - `evaluate(sched, ts)` gives the value of the minute containing `ts`. Use `values()` with the model's `Timestep` to get what EnergyPlus reports.

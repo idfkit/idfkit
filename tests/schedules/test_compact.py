@@ -49,11 +49,21 @@ class TestParseDayTypes:
         result = _parse_day_types("Weekdays")
         assert result == {"Weekdays"}
 
-    def test_unrecognized_type_ignored(self) -> None:
-        """Unrecognized day type part is silently ignored (line 232->230)."""
+    def test_text_without_a_keyword_is_ignored_as_energyplus_ignores_it(self) -> None:
+        """EnergyPlus reads ``For:`` by keyword substring: other text beside a keyword is ignored.
+
+        A field with no keyword at all is a problem (see TestEnergyPlusDayTypeMatching).
+        """
         result = _parse_day_types("Weekdays UnknownDayType")
-        # UnknownDayType is not in _DAY_TYPE_MAP, only Weekdays should be in result
         assert result == {"Weekdays"}
+
+    def test_singular_and_unspaced_forms(self) -> None:
+        """``Weekday``, ``Weekend`` and ``AllOtherDay`` are the keywords EnergyPlus looks for."""
+        assert _parse_day_types("Weekday") == {"Weekdays"}
+        assert _parse_day_types("Weekend") == {"Weekends"}
+        assert _parse_day_types("AllOtherDay") == {"AllOtherDays"}
+        assert _parse_day_types("weekdays,holiday") == {"Weekdays", "Holiday"}
+        assert _parse_day_types("Funday") == set()
 
     def test_multiple_types(self) -> None:
         """Test parsing multiple day types."""
@@ -235,10 +245,10 @@ class TestFindMatchingRule:
         assert result == rules[1]
 
     def test_specific_day_match(self) -> None:
-        """Test matching specific day type (Monday)."""
+        """A specific day type (Monday) before ``AllOtherDays`` gets its own rule."""
         rules = [
             CompactDayRule(day_types={DAY_TYPE_MONDAY}, time_values=[]),
-            CompactDayRule(day_types={DAY_TYPE_WEEKDAYS}, time_values=[]),
+            CompactDayRule(day_types={"AllOtherDays"}, time_values=[]),
         ]
 
         day_types = get_applicable_day_types(
@@ -250,6 +260,18 @@ class TestFindMatchingRule:
         )
         result = _find_matching_rule(rules, day_types)
         assert result == rules[0]
+
+    def test_duplicate_goes_to_the_later_rule(self) -> None:
+        """``Monday`` then ``Weekdays`` assigns Monday twice, which EnergyPlus refuses; its pointer is the later one.
+
+        (Through the public API the duplicate is a ``compact_problems`` entry, so evaluation raises.)
+        """
+        rules = [
+            CompactDayRule(day_types={DAY_TYPE_MONDAY}, time_values=[]),
+            CompactDayRule(day_types={DAY_TYPE_WEEKDAYS}, time_values=[]),
+        ]
+        day_types = get_applicable_day_types(date(2024, 1, 8), DayType.NORMAL, set(), set(), set())
+        assert _find_matching_rule(rules, day_types) == rules[1]
 
     def test_no_match(self) -> None:
         """Test no matching rule returns None."""
@@ -322,12 +344,13 @@ class TestEvaluateCompact:
 
     def test_summer_design_day(self, office_schedule: IDFObject) -> None:
         """Test summer design day override."""
-        # No SummerDesignDay rule in this schedule, so should return 0
-        result = evaluate_compact(
-            office_schedule,
-            datetime(2024, 7, 15, 10, 0),
-            day_type=DayType.SUMMER_DESIGN,
-        )
+        # No SummerDesignDay rule in this schedule: EnergyPlus warns and gives 0
+        with pytest.warns(UserWarning, match="SummerDesignDay"):
+            result = evaluate_compact(
+                office_schedule,
+                datetime(2024, 7, 15, 10, 0),
+                day_type=DayType.SUMMER_DESIGN,
+            )
         assert result == 0.0
 
 
@@ -822,7 +845,8 @@ class TestNoMatchingRule:
             "Until: 24:00",
             "1.0",
         )
-        result = evaluate_compact(sched, datetime(2024, 1, 8, 12, 0))  # Monday
+        with pytest.warns(UserWarning, match="no 'For:' assigns Monday"):
+            result = evaluate_compact(sched, datetime(2024, 1, 8, 12, 0))  # Monday
         assert result == 0.0
 
     def test_period_none_returns_zero(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -879,3 +903,105 @@ class TestAllOtherDaysFallback:
         applicable_types = {DAY_TYPE_SUMMER_DESIGN}  # No AllDays, no AllOtherDays
         result = _find_matching_rule(rules, applicable_types)
         assert result == rules[0]
+
+
+class TestEnergyPlusDayTypeMatching:
+    """``For:`` fields are read as EnergyPlus's ProcessForDayTypes reads them: by keyword substring."""
+
+    MONDAY = datetime(2024, 1, 8, 10)
+    SATURDAY = datetime(2024, 1, 6, 10)
+
+    def test_singular_weekday_matches(self) -> None:
+        sched = _make_compact(
+            "Through: 12/31", "For: Weekday", "Until: 24:00", "1",
+            "For: AllOtherDays", "Until: 24:00", "0.5",
+        )  # fmt: skip
+        assert compact_problems(sched) == []
+        assert evaluate_compact(sched, self.MONDAY) == 1.0
+        assert evaluate_compact(sched, self.SATURDAY) == 0.5
+
+    def test_singular_weekend_matches(self) -> None:
+        sched = _make_compact(
+            "Through: 12/31", "For: Weekdays", "Until: 24:00", "1",
+            "For: Weekend Holiday SummerDesignDay WinterDesignDay CustomDay1 CustomDay2", "Until: 24:00", "0.3",
+        )  # fmt: skip
+        assert compact_problems(sched) == []
+        assert evaluate_compact(sched, self.SATURDAY) == 0.3
+
+    def test_singular_all_other_day_matches(self) -> None:
+        sched = _make_compact(
+            "Through: 12/31", "For: Weekdays", "Until: 24:00", "1",
+            "For: AllOtherDay", "Until: 24:00", "0.3",
+        )  # fmt: skip
+        assert evaluate_compact(sched, self.SATURDAY) == 0.3
+
+    def test_keyword_inside_a_longer_word_matches(self) -> None:
+        """EnergyPlus finds ``ALLDAY`` inside ``Alldayz``, so the schedule runs with every day assigned."""
+        sched = _make_compact("Through: 12/31", "For: Alldayz", "Until: 24:00", "1")
+        assert compact_problems(sched) == []
+        assert evaluate_compact(sched, self.SATURDAY) == 1.0
+
+    def test_for_without_a_day_type_is_a_problem(self) -> None:
+        sched = _make_compact("Through: 12/31", "For: Funday", "Until: 24:00", "1")
+        (problem,) = compact_problems(sched)
+        assert "'For: Funday'" in problem
+        assert "no day type" in problem
+        with pytest.raises(ValueError, match="Funday"):
+            evaluate_compact(sched, self.MONDAY)
+
+    def test_duplicate_assignment_is_a_problem(self) -> None:
+        """``Weekdays`` then ``Monday`` assigns Monday twice: EnergyPlus stops on it."""
+        sched = _make_compact(
+            "Through: 12/31", "For: Weekdays", "Until: 24:00", "1",
+            "For: Monday", "Until: 24:00", "0.2",
+            "For: AllOtherDays", "Until: 24:00", "0",
+        )  # fmt: skip
+        (problem,) = compact_problems(sched)
+        assert "'For: Monday'" in problem
+        assert "Monday" in problem
+        assert "already" in problem
+        with pytest.raises(ValueError, match="already"):
+            evaluate_compact(sched, self.MONDAY)
+
+    def test_alldays_after_another_for_is_a_duplicate(self) -> None:
+        sched = _make_compact(
+            "Through: 12/31", "For: Holiday", "Until: 24:00", "1",
+            "For: AllDays", "Until: 24:00", "0",
+        )  # fmt: skip
+        assert len(compact_problems(sched)) == 1
+
+    @pytest.mark.parametrize(
+        ("fields", "bad"),
+        [
+            (("Until: 8", "0.1", "Until: 24:00", "1"), "'Until: 8'"),
+            (("Until: 8:00", "0.1", "Unitl: 18:00", "0.9", "Until: 24:00", "1"), "'Unitl: 18:00'"),
+        ],
+        ids=["until-without-minutes", "misspelt-until"],
+    )
+    def test_unrecognised_field_is_a_problem(self, fields: tuple[str, ...], bad: str) -> None:
+        sched = _make_compact("Through: 12/31", "For: AllDays", *fields)
+        problems = compact_problems(sched)
+        assert any(bad in p and "not" in p for p in problems), problems
+        with pytest.raises(ValueError, match="would stop EnergyPlus"):
+            evaluate_compact(sched, self.MONDAY)
+
+    def test_missing_day_types_warn_and_give_zero(self) -> None:
+        """EnergyPlus warns about day types no ``For:`` assigns and gives them 0.0; idfkit does the same."""
+        sched = _make_compact("Through: 12/31", "For: Weekdays", "Until: 24:00", "1")
+        assert compact_problems(sched) == []
+        assert evaluate_compact(sched, self.MONDAY) == 1.0
+        with pytest.warns(UserWarning, match=r"no 'For:'.*Saturday.*0\.0"):
+            assert evaluate_compact(sched, self.SATURDAY) == 0.0
+
+    def test_missing_day_types_warn_in_values(self) -> None:
+        sched = _make_compact("Through: 12/31", "For: Weekdays", "Until: 24:00", "1")
+        with pytest.warns(UserWarning, match="Saturday"):
+            result = values(sched, year=2024, start_date=(1, 6), end_date=(1, 6))
+        assert result == [0.0] * 24
+
+    def test_evaluate_raises_malformed(self) -> None:
+        from idfkit.schedules.evaluate import MalformedScheduleError, evaluate
+
+        sched = _make_compact("Through: 12/31", "For: Funday", "Until: 24:00", "1")
+        with pytest.raises(MalformedScheduleError):
+            evaluate(sched, self.MONDAY)

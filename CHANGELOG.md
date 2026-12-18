@@ -9,9 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `polygon_intersection_parts_2d()` returned every separate piece of the overlap of two polygons,
-  convex or concave (PR-TBD).
-
 ### Changed
 
 - **Breaking:** `IDFDocument.run()` raised `SimulationError` when EnergyPlus failed, as eppy's
@@ -46,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `set_wwr(orientation=...)` selects walls by the direction they face in the world, applying
   `Building.north_axis`, zone relative north and clockwise vertex entry, so a rotated model may glaze
   other walls (PR-TBD).
+- **Breaking:** schedule evaluation raises `MalformedScheduleError` on input EnergyPlus refuses: a
+  Schedule:File that is short or has a non-numeric cell, an incomplete Day:Interval or Day:List, a
+  Week:Compact with unassigned or duplicate day types (PR-TBD).
 
 ### Fixed
 
@@ -102,6 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RoofCeiling:Detailed`; an open shell's volume warns and is floor area times height (PR-TBD).
 - `rotate_building`, `scale_building` and `bounding_box` warned in `Relative` models whose zones have an
   origin or relative north, which they do not transform (PR-TBD).
+- `Schedule:Compact` and `Schedule:Week:Compact` matched day types as EnergyPlus does (`Weekday`,
+  `For:Weekdays`, any case); duplicate or unknown `For:` fields and garbled `Until:` fields became
+  `compact_problems` (`E011`), and unassigned day types warn (PR-TBD).
+- Schedule evaluation warned when blank Schedule:File rows were skipped and when a design-day
+  `RunPeriodControl:SpecialDays` was not applied; the agent reference no longer claimed
+  `ScheduleTypeLimits` resolution (PR-TBD).
 
 ## [1.4.0] - 2026-12-17
 

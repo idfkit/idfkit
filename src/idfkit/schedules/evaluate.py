@@ -6,6 +6,7 @@ type-specific evaluators.
 
 from __future__ import annotations
 
+import warnings
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,8 +18,19 @@ from idfkit.schedules.day import (
     evaluate_day_interval,
     evaluate_day_list,
 )
+from idfkit.schedules.errors import (
+    MalformedScheduleError,
+    ScheduleEvaluationError,
+    ScheduleReferenceError,
+    UnsupportedScheduleType,
+)
 from idfkit.schedules.file import ScheduleFileCache, evaluate_schedule_file
-from idfkit.schedules.holidays import get_holidays, get_special_days_by_type
+from idfkit.schedules.holidays import (
+    extract_special_days,
+    get_daylight_saving_days,
+    get_holidays,
+    get_special_days_by_type,
+)
 from idfkit.schedules.types import (
     DayType,
     DayTypeInput,
@@ -45,30 +57,6 @@ __all__ = [
 ]
 
 
-class ScheduleEvaluationError(Exception):
-    """Base exception for schedule evaluation errors."""
-
-    pass
-
-
-class UnsupportedScheduleType(ScheduleEvaluationError):
-    """Raised when a schedule type is not supported."""
-
-    pass
-
-
-class ScheduleReferenceError(ScheduleEvaluationError):
-    """Raised when a referenced schedule cannot be found."""
-
-    pass
-
-
-class MalformedScheduleError(ScheduleEvaluationError):
-    """Raised when a schedule has invalid syntax."""
-
-    pass
-
-
 def _get_special_days(document: AnyIDFDocument | None, year: int) -> tuple[set[date], set[date], set[date]]:
     """Get holidays and custom days from document."""
     if document is None:
@@ -77,6 +65,65 @@ def _get_special_days(document: AnyIDFDocument | None, year: int) -> tuple[set[d
     custom_day_1 = get_special_days_by_type(document, year, "CustomDay1")
     custom_day_2 = get_special_days_by_type(document, year, "CustomDay2")
     return holidays, custom_day_1, custom_day_2
+
+
+#: Schedule types EnergyPlus never reads through a DST shift: day schedules are not looked up by date,
+#: and a constant has nothing to shift.
+_NO_DST_TYPES = frozenset([
+    "Schedule:Constant",
+    "Schedule:Day:Hourly",
+    "Schedule:Day:Interval",
+    "Schedule:Day:List",
+])
+
+
+def _dst_days(
+    schedule: IDFObject, document: AnyIDFDocument | None, year: int, day_type: DayType, daylight_saving: bool
+) -> set[date]:
+    """The dates on which EnergyPlus reads *schedule* one hour ahead, for daylight saving time.
+
+    EnergyPlus looks a schedule up at ``HourOfDay + DSTIndicator`` on the days of the document's
+    ``RunPeriodControl:DaylightSavingTime``. Design days carry their own DST indicator (off by
+    default), so an overridden ``day_type`` is not shifted. A Schedule:File whose ``Adjust Schedule
+    for Daylight Savings`` is ``No`` is not shifted either.
+    """
+    if not daylight_saving or document is None or day_type is not DayType.NORMAL:
+        return set()
+    if schedule.obj_type in _NO_DST_TYPES:
+        return set()
+    if schedule.obj_type == "Schedule:File":
+        adjust = schedule.get("Adjust Schedule for Daylight Savings")
+        if isinstance(adjust, str) and adjust.strip().lower() == "no":
+            return set()
+    return get_daylight_saving_days(document, year)
+
+
+_DESIGN_SPECIAL_DAY_TYPES = ("summerdesignday", "winterdesignday")
+
+
+def _warn_design_special_days(
+    schedule: IDFObject, document: AnyIDFDocument | None, first: date, last: date, day_type: DayType
+) -> None:
+    """Warn that a design-day RunPeriodControl:SpecialDays in *first*..*last* is read as its weekday.
+
+    EnergyPlus gives such a date its SummerDesignDay or WinterDesignDay day schedule; idfkit does not
+    apply these special days yet.
+    """
+    if document is None or day_type is not DayType.NORMAL or schedule.obj_type in _NO_DST_TYPES:
+        return
+    for year in range(first.year, last.year + 1):
+        for special in extract_special_days(document, year):
+            if special.day_type.strip().lower() not in _DESIGN_SPECIAL_DAY_TYPES:
+                continue
+            end = special.start_date + timedelta(days=max(special.duration, 1) - 1)
+            if special.start_date <= last and end >= first:
+                warnings.warn(
+                    f"RunPeriodControl:SpecialDays {special.name!r} ({special.day_type}, from "
+                    f"{special.start_date.month}/{special.start_date.day}) is not applied: idfkit evaluates its "
+                    f"dates as their weekday, while EnergyPlus gives them the {special.day_type} day schedule",
+                    UserWarning,
+                    stacklevel=3,
+                )
 
 
 def _eval_simple_day(schedule: IDFObject, dt: datetime, schedule_type: str) -> float:
@@ -112,8 +159,13 @@ def evaluate(
     day_type: DayTypeInput | None = None,
     fs: FileSystem | None = None,
     base_path: Path | str | None = None,
+    daylight_saving: bool = True,
 ) -> float:
     """Evaluate a schedule at a specific datetime.
+
+    ``dt`` is in standard time, as EnergyPlus reports. On the days of the document's
+    ``RunPeriodControl:DaylightSavingTime`` the value is the one an hour later, as EnergyPlus reads
+    it (the last hour of a day reads the next day's first hour).
 
     Args:
         schedule: An IDF schedule object (any supported type).
@@ -124,6 +176,8 @@ def evaluate(
                   Accepts "normal", "summer", "winter", "holiday", "customday1", "customday2".
         fs: FileSystem for Schedule:File (default: LocalFileSystem).
         base_path: Base directory for Schedule:File relative paths.
+        daylight_saving: Apply the document's daylight saving time, as EnergyPlus does. ``False``
+            gives the schedule's clock values.
 
     Returns:
         The schedule value as a float.
@@ -142,6 +196,9 @@ def evaluate(
 
     day_type_enum = parse_day_type(day_type)
     schedule_type = schedule.obj_type
+    if dt.date() in _dst_days(schedule, document, dt.year, day_type_enum, daylight_saving):
+        dt += timedelta(hours=1)
+    _warn_design_special_days(schedule, document, dt.date(), dt.date(), day_type_enum)
 
     try:
         # Simple day schedules
@@ -208,12 +265,15 @@ def values(
     interpolation: InterpolationInput | None = None,
     fs: FileSystem | None = None,
     base_path: Path | str | None = None,
+    daylight_saving: bool = True,
 ) -> list[float]:
     """Generate schedule values for a date range.
 
     Each value is the one EnergyPlus reports as ``Schedule Value`` for that timestep when it
     simulates at ``timestep`` steps per hour, to the bit: see
     [Interpolation][idfkit.schedules.types.Interpolation] for how a timestep's value is taken.
+    Timesteps are in standard time, as EnergyPlus reports them: on the days of the document's
+    ``RunPeriodControl:DaylightSavingTime`` each value is the schedule's value an hour later.
 
     Args:
         schedule: An IDF schedule object.
@@ -230,6 +290,8 @@ def values(
                        "linear".
         fs: FileSystem for Schedule:File.
         base_path: Base directory for Schedule:File relative paths.
+        daylight_saving: Apply the document's daylight saving time, as EnergyPlus does. ``False``
+            gives the schedule's clock values. Design-day ``day_type`` overrides are never shifted.
 
     Returns:
         List of values, one per timestep for the entire period.
@@ -254,68 +316,103 @@ def values(
     day_type_enum = parse_day_type(day_type)
     interpolation_enum = parse_interpolation(interpolation)
 
-    # Get holidays and custom days
+    minutes_per_step = 60 // timestep
+    first = date(year, start_date[0], start_date[1])
+    last = date(year, end_date[0], end_date[1])
+    if last < first:
+        return []
+
+    dst_days = _dst_days(schedule, document, year, day_type_enum, daylight_saving)
+    shift = any(first <= d <= last for d in dst_days)
+    # A shifted day's last hour reads the next day's first hour, so the series runs a day further.
+    series_end = last + timedelta(days=1) if shift else last
+
+    _warn_design_special_days(schedule, document, first, series_end, day_type_enum)
     holidays: set[date] = set()
     custom_day_1: set[date] = set()
     custom_day_2: set[date] = set()
-
     if document is not None:
-        holidays = get_holidays(document, year)
-        custom_day_1 = get_special_days_by_type(document, year, "CustomDay1")
-        custom_day_2 = get_special_days_by_type(document, year, "CustomDay2")
+        for y in range(year, series_end.year + 1):
+            holidays |= get_holidays(document, y)
+            custom_day_1 |= get_special_days_by_type(document, y, "CustomDay1")
+            custom_day_2 |= get_special_days_by_type(document, y, "CustomDay2")
 
-    # Calculate time step in minutes
-    minutes_per_step = 60 // timestep
+    series = _series(
+        schedule,
+        first,
+        series_end,
+        minutes_per_step,
+        document,
+        day_type_enum,
+        holidays,
+        custom_day_1,
+        custom_day_2,
+        interpolation_enum,
+        fs,
+        base_path,
+    )
+    if not shift:
+        return series
 
-    # Build the date range
-    start = datetime(year, start_date[0], start_date[1], 0, 0)
-    end = datetime(year, end_date[0], end_date[1], 23, 59)
-
+    per_day = 24 * timestep
+    count = ((last - first).days + 1) * per_day
     result: list[float] = []
-    current = start
+    for index in range(count):
+        day = first + timedelta(days=index // per_day)
+        result.append(series[index + timestep] if day in dst_days else series[index])
+    return result
 
+
+def _series(
+    schedule: IDFObject,
+    first: date,
+    last: date,
+    minutes_per_step: int,
+    document: AnyIDFDocument | None,
+    day_type: DayType,
+    holidays: set[date],
+    custom_day_1: set[date],
+    custom_day_2: set[date],
+    interpolation: Interpolation,
+    fs: FileSystem | None,
+    base_path: Path | str | None,
+) -> list[float]:
+    """The clock-time values of *schedule* at every timestep from *first* through *last*."""
+    schedule_type = schedule.obj_type
     # Schedule:Compact: parse once, find the day rule once per date and evaluate each rule's
     # timesteps once, rather than doing all three at every timestep.
-    schedule_type = schedule.obj_type
     if schedule_type == "Schedule:Compact":
         try:
             return evaluate_compact_range(
-                schedule,
-                start.date(),
-                end.date(),
-                minutes_per_step,
-                day_type_enum,
-                holidays,
-                custom_day_1,
-                custom_day_2,
+                schedule, first, last, minutes_per_step, day_type, holidays, custom_day_1, custom_day_2
             )
         except ValueError as e:
             msg = f"Error evaluating {schedule_type}: {e}"
             raise MalformedScheduleError(msg) from e
 
-    # Pre-compute for Schedule:File
-    file_cache: ScheduleFileCache | None = None
-    if schedule_type == "Schedule:File":
-        file_cache = ScheduleFileCache()
-
+    file_cache = ScheduleFileCache() if schedule_type == "Schedule:File" else None
+    current = datetime(first.year, first.month, first.day)
+    end = datetime(last.year, last.month, last.day, 23, 59)
+    step = timedelta(minutes=minutes_per_step)
+    result: list[float] = []
     while current <= end:
-        value = _evaluate_with_interpolation(
-            schedule,
-            current,
-            document,
-            day_type_enum,
-            holidays,
-            custom_day_1,
-            custom_day_2,
-            interpolation_enum,
-            fs,
-            base_path,
-            file_cache,
-            minutes_per_step,
+        result.append(
+            _evaluate_with_interpolation(
+                schedule,
+                current,
+                document,
+                day_type,
+                holidays,
+                custom_day_1,
+                custom_day_2,
+                interpolation,
+                fs,
+                base_path,
+                file_cache,
+                minutes_per_step,
+            )
         )
-        result.append(value)
-        current += timedelta(minutes=minutes_per_step)
-
+        current += step
     return result
 
 

@@ -442,3 +442,35 @@ class TestGetHolidaysZeroDuration:
         assert date(2024, 6, 15) not in holidays
         assert date(2024, 12, 25) in holidays
         assert len(holidays) == 1
+
+
+class TestGetDaylightSavingDays:
+    """Dates covered by RunPeriodControl:DaylightSavingTime."""
+
+    def test_nth_and_last_weekday_specs(self) -> None:
+        from idfkit import new_document
+        from idfkit.schedules.holidays import get_daylight_saving_days
+
+        doc = new_document(version=(24, 1, 0))
+        doc.add(
+            "RunPeriodControl:DaylightSavingTime", start_date="Last Sunday in March", end_date="Last Sunday in October"
+        )
+        days = get_daylight_saving_days(doc, 2024)
+        assert min(days) == date(2024, 3, 31)
+        assert max(days) == date(2024, 10, 27)
+        assert len(days) == (date(2024, 10, 27) - date(2024, 3, 31)).days + 1
+
+    def test_no_object_no_days(self) -> None:
+        from idfkit import new_document
+        from idfkit.schedules.holidays import get_daylight_saving_days
+
+        assert get_daylight_saving_days(new_document(version=(24, 1, 0)), 2024) == set()
+
+    def test_unparseable_dates_warn(self) -> None:
+        from idfkit import new_document
+        from idfkit.schedules.holidays import get_daylight_saving_days
+
+        doc = new_document(version=(24, 1, 0))
+        doc.add("RunPeriodControl:DaylightSavingTime", start_date="sometime", end_date="later")
+        with pytest.warns(UserWarning, match="DaylightSavingTime"):
+            assert get_daylight_saving_days(doc, 2024) == set()

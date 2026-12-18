@@ -7,30 +7,21 @@ using Through:, For:, Until:, and Interpolate: keywords.
 from __future__ import annotations
 
 import re
+import warnings
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
-from idfkit.schedules.day_types import get_applicable_day_types
+from idfkit.schedules.day_types import (
+    assign_day_types,
+    get_applicable_day_types,
+    parse_for_day_types,
+    specific_day_type,
+    unclaimed_message,
+)
 from idfkit.schedules.time_utils import END_OF_DAY, MINUTES_PER_DAY, evaluate_time_values, parse_interpolate_keyword
 from idfkit.schedules.types import (
-    DAY_TYPE_ALL_OTHER_DAYS,
-    DAY_TYPE_ALLDAYS,
-    DAY_TYPE_CUSTOM_DAY_1,
-    DAY_TYPE_CUSTOM_DAY_2,
-    DAY_TYPE_FRIDAY,
-    DAY_TYPE_HOLIDAY,
-    DAY_TYPE_MONDAY,
-    DAY_TYPE_SATURDAY,
-    DAY_TYPE_SUMMER_DESIGN,
-    DAY_TYPE_SUNDAY,
-    DAY_TYPE_THURSDAY,
-    DAY_TYPE_TUESDAY,
-    DAY_TYPE_WEDNESDAY,
-    DAY_TYPE_WEEKDAYS,
-    DAY_TYPE_WEEKENDS,
-    DAY_TYPE_WINTER_DESIGN,
     CompactDayRule,
     CompactPeriod,
     DayType,
@@ -57,33 +48,15 @@ _UNTIL_PATTERN = re.compile(r"^until(?:\s*:\s*|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))
 _INTERPOLATE_PATTERN = re.compile(r"^interpolate(?:\s*:\s*|\s+)(yes|no|average|linear)$", re.IGNORECASE)
 _VALUE_PATTERN = re.compile(r"^-?\d+\.?\d*$")
 
-# Day type name mapping (case-insensitive)
-_DAY_TYPE_MAP = {
-    "sunday": DAY_TYPE_SUNDAY,
-    "monday": DAY_TYPE_MONDAY,
-    "tuesday": DAY_TYPE_TUESDAY,
-    "wednesday": DAY_TYPE_WEDNESDAY,
-    "thursday": DAY_TYPE_THURSDAY,
-    "friday": DAY_TYPE_FRIDAY,
-    "saturday": DAY_TYPE_SATURDAY,
-    "weekdays": DAY_TYPE_WEEKDAYS,
-    "weekends": DAY_TYPE_WEEKENDS,
-    "alldays": DAY_TYPE_ALLDAYS,
-    "holidays": DAY_TYPE_HOLIDAY,
-    "holiday": DAY_TYPE_HOLIDAY,
-    "summerdesignday": DAY_TYPE_SUMMER_DESIGN,
-    "winterdesignday": DAY_TYPE_WINTER_DESIGN,
-    "customday1": DAY_TYPE_CUSTOM_DAY_1,
-    "customday2": DAY_TYPE_CUSTOM_DAY_2,
-    "allotherdays": DAY_TYPE_ALL_OTHER_DAYS,
-}
-
 # Cache for parse_compact results, keyed by IDFObject identity.
 # IDFObject.__hash__ uses id(self) so WeakKeyDictionary works correctly.
 # Each entry stores (result_tuple, mutation_version) so that stale
 # results are discarded when the object is mutated.
 _ParseResult = tuple[list[CompactPeriod], Interpolation]
-_parse_cache: weakref.WeakKeyDictionary[IDFObject, tuple[_ParseResult, int]] = weakref.WeakKeyDictionary()
+# Each entry also holds the problems the parse found in fields it could not read.
+_parse_cache: weakref.WeakKeyDictionary[IDFObject, tuple[_ParseResult, tuple[str, ...], int]] = (
+    weakref.WeakKeyDictionary()
+)
 # compact_problems results, cached the same way: evaluate_compact checks them on every call.
 _problems_cache: weakref.WeakKeyDictionary[IDFObject, tuple[tuple[str, ...], int]] = weakref.WeakKeyDictionary()
 
@@ -100,6 +73,8 @@ class _ParseState:
     consecutive_none: int
     pending_interpolation: Interpolation = Interpolation.NO
     """An ``Interpolate:`` read before the first ``For:``, applied to the next block."""
+    problems: list[str] = field(default_factory=list[str])
+    """Fields EnergyPlus would refuse, in field order."""
 
 
 def _process_through(state: _ParseState, match: re.Match[str]) -> None:
@@ -120,9 +95,16 @@ def _process_for(state: _ParseState, match: re.Match[str]) -> None:
     if state.current_rule is not None and state.current_period is not None:
         state.current_period.day_rules.append(state.current_rule)
 
+    if state.current_period is None:
+        state.problems.append(f"field {state.field_index + 1} 'For: {match.group(1)}' comes before any 'Through:'")
     day_types_str = match.group(1)
     day_types = _parse_day_types(day_types_str)
-    state.current_rule = CompactDayRule(day_types=day_types, time_values=[], interpolation=state.pending_interpolation)
+    state.current_rule = CompactDayRule(
+        day_types=day_types,
+        time_values=[],
+        interpolation=state.pending_interpolation,
+        for_text=f"For: {day_types_str}",
+    )
     state.pending_interpolation = Interpolation.NO
 
 
@@ -132,6 +114,8 @@ def _process_until(state: _ParseState, match: re.Match[str], ext_fields: list[st
     minute = int(match.group(2))
     second = int(match.group(3)) if match.group(3) else 0
 
+    if state.current_rule is None:
+        state.problems.append(f"field {state.field_index + 1} {match.group(0)!r} comes before any 'For:'")
     until_time = END_OF_DAY if hour == 24 else time(hour, minute, second)
 
     # Next field should be the value
@@ -157,6 +141,16 @@ def _process_field(state: _ParseState, value_str: str, ext_fields: list[str]) ->
             state.current_rule.interpolation = mode
         else:
             state.pending_interpolation = mode
+    else:
+        # EnergyPlus stops on a field it expected to be a keyword ("Looking for \"Until\" field").
+        state.problems.append(
+            f"field {state.field_index + 1} {value_str!r} is not a 'Through:', 'For:', 'Interpolate:' or "
+            "'Until: HH:MM' field"
+        )
+        # The number after a garbled 'Until:' is its value: one problem is reported, not two.
+        following = state.field_index + 1
+        if following < len(ext_fields) and _VALUE_PATTERN.match(ext_fields[following]):
+            state.field_index = following
 
 
 def _finalize_parse_state(state: _ParseState) -> None:
@@ -186,11 +180,16 @@ def parse_compact(obj: IDFObject) -> tuple[list[CompactPeriod], Interpolation]:
     Raises:
         ValueError: If the schedule syntax is invalid.
     """
+    return _parse(obj)[0]
+
+
+def _parse(obj: IDFObject) -> tuple[_ParseResult, tuple[str, ...]]:
+    """[parse_compact][idfkit.schedules.compact.parse_compact], with the problems of fields it could not read."""
     cached = _parse_cache.get(obj)
     if cached is not None:
-        result, version = cached
+        result, problems, version = cached
         if version == obj.mutation_version:
-            return result
+            return result, problems
 
     # Schedule:Compact stores its DSL fields canonically: a list of
     # ``{"field": <token>}`` dicts under the ``data`` wrapper.
@@ -227,20 +226,26 @@ def parse_compact(obj: IDFObject) -> tuple[list[CompactPeriod], Interpolation]:
 
     _finalize_parse_state(state)
     result: _ParseResult = (state.periods, state.interpolation)
-    _parse_cache[obj] = (result, obj.mutation_version)
-    return result
+    problems = tuple(state.problems)
+    _parse_cache[obj] = (result, problems, obj.mutation_version)
+    return result, problems
 
 
 def compact_problems(obj: IDFObject) -> list[str]:
-    """List the ways a Schedule:Compact fails to cover the year that EnergyPlus treats as fatal.
+    """List the ways a Schedule:Compact is malformed that EnergyPlus treats as fatal.
 
     EnergyPlus terminates on a schedule whose last ``Through:`` is not ``12/31`` ("has missing days
-    in its schedule pointers") and on a ``For:`` block whose last ``Until:`` is not ``24:00``
-    ("incomplete day detected"). An evaluator that quietly reused the last period or the last
-    value for the uncovered time would show values for a model that cannot run.
+    in its schedule pointers"), on a ``For:`` block whose last ``Until:`` is not ``24:00``
+    ("incomplete day detected"), on a ``For:`` field naming no day type or a day type an earlier
+    ``For:`` of the same ``Through:`` already has (``Weekdays`` then ``Monday``), and on a field
+    that is not the keyword it expects (``Unitl: 18:00``, ``Until: 8``). An evaluator that
+    quietly skipped such fields, or reused the last period or value for uncovered time, would show
+    values for a model that cannot run.
 
-    Day types a schedule leaves out (``For: Weekdays`` alone) are not listed: EnergyPlus only
-    warns about them.
+    ``For:`` fields are matched as EnergyPlus matches them, by keyword substring: ``Weekday``,
+    ``Weekend`` and ``AllOtherDay`` are read. Day types a schedule leaves out (``For: Weekdays``
+    alone) are not listed: EnergyPlus only warns about them and gives them 0.0, and evaluation
+    does the same with a ``UserWarning``.
 
     Args:
         obj: The Schedule:Compact object.
@@ -274,11 +279,11 @@ def _cached_problems(obj: IDFObject) -> tuple[str, ...]:
 
 def _find_compact_problems(obj: IDFObject) -> list[str]:
     """Uncached body of [compact_problems][idfkit.schedules.compact.compact_problems]."""
-    periods, _ = parse_compact(obj)
+    (periods, _), field_problems = _parse(obj)
     if not periods:
-        return ["it has no 'Through:' field, so no day of the year has values"]
+        return [*field_problems, "it has no 'Through:' field, so no day of the year has values"]
 
-    problems: list[str] = []
+    problems: list[str] = list(field_problems)
     # EnergyPlus reads a 'Through:' after the one that reaches 12/31 without complaint, so the year
     # is covered when any period reaches it, not only the last.
     if all((p.end_month, p.end_day) != (12, 31) for p in periods):
@@ -290,6 +295,16 @@ def _find_compact_problems(obj: IDFObject) -> list[str]:
         through = f"'Through: {period.end_month}/{period.end_day}'"
         if not period.day_rules:
             problems.append(f"{through} has no 'For:' field, so its days have no values")
+        assignment = assign_day_types(rule.day_types for rule in period.day_rules)
+        for index in assignment.empty:
+            text = period.day_rules[index].for_text
+            problems.append(f"{through} block {index + 1} {text!r} names no day type EnergyPlus knows")
+        for index, days in assignment.duplicates:
+            text = period.day_rules[index].for_text
+            problems.append(
+                f"{through} block {index + 1} {text!r} assigns {', '.join(days)}, which an earlier 'For:' "
+                "already has (a duplicate assignment)"
+            )
         for index, rule in enumerate(period.day_rules, start=1):
             days = " ".join(sorted(rule.day_types)) or "?"
             block = f"{through} block {index} ('For:' {days})"
@@ -306,9 +321,11 @@ def _find_compact_problems(obj: IDFObject) -> list[str]:
 
 
 def _parse_day_types(day_types_str: str) -> set[str]:
-    """Parse a day types string from the For: field.
+    """Parse the day types of a ``For:`` field, as EnergyPlus does.
 
-    Can contain multiple day types separated by spaces or commas.
+    EnergyPlus looks for each day-type keyword in the field as a case-insensitive substring, so
+    ``Weekday``, ``Weekend``, ``AllOtherDay`` and ``WEEKDAYS,Holiday`` are read, and text that
+    contains no keyword is ignored.
 
     Args:
         day_types_str: The day types string.
@@ -316,17 +333,7 @@ def _parse_day_types(day_types_str: str) -> set[str]:
     Returns:
         Set of normalized day type strings.
     """
-    day_types: set[str] = set()
-
-    # Split by whitespace and commas
-    parts = re.split(r"[\s,]+", day_types_str)
-
-    for part in parts:
-        part = part.strip().lower()
-        if part in _DAY_TYPE_MAP:
-            day_types.add(_DAY_TYPE_MAP[part])
-
-    return day_types
+    return parse_for_day_types(day_types_str)
 
 
 def evaluate_compact(
@@ -362,6 +369,7 @@ def evaluate_compact(
     periods = _checked_periods(obj)
     rule = _rule_for_date(periods, dt.date(), day_type, holidays or set(), custom_day_1 or set(), custom_day_2 or set())
     if rule is None:
+        _warn_unassigned(obj, periods, dt.date(), day_type, holidays, custom_day_1, custom_day_2)
         return 0.0
 
     # Evaluate the time-value pairs
@@ -420,10 +428,14 @@ def evaluate_compact_range(
     # parse cache, so an id stays unique for the whole call.
     day_values: dict[int, list[float]] = {}
     one_day = timedelta(days=1)
+    warned = False
     d = start
     while d <= end:
         rule = _rule_for_date(periods, d, day_type, holidays, custom_day_1, custom_day_2)
         if rule is None:
+            if not warned:
+                _warn_unassigned(obj, periods, d, day_type, holidays, custom_day_1, custom_day_2)
+                warned = True
             result.extend(zeros)
         else:
             values = day_values.get(id(rule))
@@ -434,6 +446,27 @@ def evaluate_compact_range(
             result.extend(values)
         d += one_day
     return result
+
+
+def _warn_unassigned(
+    obj: IDFObject,
+    periods: list[CompactPeriod],
+    d: date,
+    day_type: DayType,
+    holidays: set[date] | None,
+    custom_day_1: set[date] | None,
+    custom_day_2: set[date] | None,
+) -> None:
+    """Warn that *d*'s day type has no ``For:`` in its period, so its value is 0.0."""
+    period = _find_period_for_date(periods, d)
+    if period is None:
+        return
+    applicable = get_applicable_day_types(d, day_type, holidays or set(), custom_day_1 or set(), custom_day_2 or set())
+    missing = assign_day_types(rule.day_types for rule in period.day_rules).missing
+    where = f"Schedule:Compact {obj.name!r} 'Through: {period.end_month}/{period.end_day}'"
+    warnings.warn(
+        unclaimed_message(where, specific_day_type(applicable) or "this day", missing), UserWarning, stacklevel=3
+    )
 
 
 def _checked_periods(obj: IDFObject) -> list[CompactPeriod]:
@@ -484,33 +517,18 @@ def _find_period_for_date(periods: list[CompactPeriod], d: date) -> CompactPerio
 
 
 def _find_matching_rule(rules: list[CompactDayRule], applicable_types: set[str]) -> CompactDayRule | None:
-    """Find the first rule that matches the applicable day types.
+    """Find the rule EnergyPlus gives the date's day type.
 
-    Rules are checked in order. The first rule with a matching day type wins.
-    More specific day types (like individual weekdays) should be listed before
-    more general ones (like AllDays).
+    The ``For:`` fields of a period are assigned day types as EnergyPlus assigns them (see
+    [assign_day_types][idfkit.schedules.day_types.assign_day_types]): ``AllOtherDays`` claims what
+    earlier fields left, and a day type assigned twice (which EnergyPlus refuses) goes to the later field.
 
     Args:
         rules: List of day rules.
         applicable_types: Set of applicable day type strings.
 
     Returns:
-        The first matching rule, or None.
+        The rule assigned the date's day type, or None if no ``For:`` assigns it (EnergyPlus gives it 0.0).
     """
-    from idfkit.schedules.day_types import DAY_TYPE_PRIORITY
-
-    # For each priority level, check if any rule matches
-    for priority_type in DAY_TYPE_PRIORITY:
-        if priority_type not in applicable_types:
-            continue
-
-        for rule in rules:
-            if priority_type in rule.day_types:
-                return rule
-
-    # Fallback: check AllOtherDays
-    for rule in rules:
-        if DAY_TYPE_ALL_OTHER_DAYS in rule.day_types:
-            return rule
-
-    return None
+    index = assign_day_types(rule.day_types for rule in rules).field_for_day_type(specific_day_type(applicable_types))
+    return None if index is None else rules[index]
