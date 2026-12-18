@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   convex or concave ([#380](https://github.com/idfkit/idfkit/pull/380)).
 - Schedule `values()` and `evaluate()` applied `RunPeriodControl:DaylightSavingTime`, reading a
   schedule an hour ahead on DST days and matching EnergyPlus 24.1 output bit for bit over whole years;
-  `daylight_saving=False` gives clock values (PR-TBD).
+  `daylight_saving=False` gives clock values ([#381](https://github.com/idfkit/idfkit/pull/381)).
 - `get_special_day_types()` returned the day type of each `RunPeriodControl:SpecialDays` date, a later
-  entry overwriting an earlier one as in EnergyPlus (PR-TBD).
+  entry overwriting an earlier one as in EnergyPlus ([#381](https://github.com/idfkit/idfkit/pull/381)).
 
 ### Changed
 
@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other walls ([#380](https://github.com/idfkit/idfkit/pull/380)).
 - **Breaking:** schedule evaluation raises `MalformedScheduleError` on input EnergyPlus refuses: a
   Schedule:File with a non-numeric cell, an incomplete Day:Interval or Day:List, a Week:Compact with
-  unassigned or duplicate day types, a Schedule:Year with missing or overlapping days (PR-TBD).
+  unassigned or duplicate day types, a Schedule:Year with missing or overlapping days ([#381](https://github.com/idfkit/idfkit/pull/381)).
 
 ### Fixed
 
@@ -92,13 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   origin or relative north, which they do not transform ([#380](https://github.com/idfkit/idfkit/pull/380)).
 - `Schedule:Compact` and `Schedule:Week:Compact` matched day types as EnergyPlus does (`Weekday`,
   `For:Weekdays`, any case); duplicate or unknown `For:` fields and garbled `Until:` fields became
-  `compact_problems` (`E011`), and unassigned day types warn (PR-TBD).
+  `compact_problems` (`E011`), and unassigned day types warn ([#381](https://github.com/idfkit/idfkit/pull/381)).
 - Schedule evaluation applied design-day `RunPeriodControl:SpecialDays`, resolved leap-year weekday
   rules, read a common year's Feb 28 last hour and a run's last hour, and ignored a Schedule:File
   byte-order mark, as EnergyPlus 24.1 does; the agent reference no longer claimed `ScheduleTypeLimits`
-  resolution (PR-TBD).
+  resolution ([#381](https://github.com/idfkit/idfkit/pull/381)).
 - Schedule evaluation raised on a `Schedule:Year` read at EnergyPlus 8.9–22.1, whose months and days
-  parse as `1.0`, and on a `Schedule:File` before 22.1, which has no daylight-saving field (PR-TBD).
+  parse as `1.0`, and on a `Schedule:File` before 22.1, which has no daylight-saving field ([#381](https://github.com/idfkit/idfkit/pull/381)).
 
 ## [1.4.1] - 2026-12-18
 
