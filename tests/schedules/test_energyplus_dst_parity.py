@@ -141,8 +141,25 @@ def _replace(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
-def build_model(example: Path, name: str) -> str:
-    """The IDF text of model *name*, from EnergyPlus's ``1ZoneUncontrolled.idf`` at *example*."""
+# Schedule:File's last field, Adjust Schedule for Daylight Savings, arrived in EnergyPlus 22.1: the IDD of
+# 8.9.0-9.6.0 has no such field, and those releases refuse the object ("Object contains more field values than
+# maximum number of IDD fields"). Their models keep the two files that follow daylight saving time, as every
+# Schedule:File then did.
+_SCHEDULE_FILE_DST_FIELD = (22, 1, 0)
+# The first release whose whole-year Schedule Values idfkit reproduces: every release from 9.4.0 to 26.2.0 does.
+_WHOLE_YEAR_PARITY = (9, 4, 0)
+
+
+def schedules_for(version: tuple[int, int, int]) -> str:
+    """`SCHEDULES` as EnergyPlus *version* reads it."""
+    if version >= _SCHEDULE_FILE_DST_FIELD:
+        return SCHEDULES
+    lines = [ln for ln in SCHEDULES.splitlines(keepends=True) if not ln.startswith("Schedule:File, FILE_NO_DST,")]
+    return "".join(ln.replace(", 60, Yes;", ", 60;") if ln.startswith("Schedule:File,") else ln for ln in lines)
+
+
+def build_model(example: Path, name: str, version: tuple[int, int, int] = (24, 1, 0)) -> str:
+    """The IDF text of model *name* for EnergyPlus *version*, from its ``1ZoneUncontrolled.idf`` at *example*."""
     spec = MODELS[name]
     year = spec["year"]
     text = _replace(example.read_text(), "  Timestep,4;", f"  Timestep,{TIMESTEP};")
@@ -159,7 +176,7 @@ def build_model(example: Path, name: str) -> str:
     return (
         "".join(lines)
         + "\n"
-        + SCHEDULES
+        + schedules_for(version)
         + SPECIAL_DAYS
         + f"RunPeriodControl:DaylightSavingTime, {dst_start}, {dst_end};\n"
         + "Output:SQLite, Simple;\nOutput:Variable, *, Schedule Value, Timestep;\n"
@@ -178,11 +195,14 @@ def leap_weather(weather: Path, out: Path) -> Path:
     return out
 
 
-def simulate(install_dir: Path, executable: Path, name: str, run_dir: Path) -> tuple[Path, dict[str, list[float]]]:
-    """Run model *name* in *run_dir*; its IDF path and ``{SCHEDULE NAME: [value per timestep]}``."""
+def simulate(
+    install_dir: Path, executable: Path, name: str, run_dir: Path, version: tuple[int, int, int] = (24, 1, 0)
+) -> tuple[Path, dict[str, list[float]]]:
+    """Run model *name* in *run_dir* with EnergyPlus *version*; its IDF path and ``{SCHEDULE NAME: [value per
+    timestep]}``."""
     run_dir.mkdir(parents=True, exist_ok=True)
     idf = run_dir / "in.idf"
-    idf.write_text(build_model(install_dir / "ExampleFiles" / "1ZoneUncontrolled.idf", name))
+    idf.write_text(build_model(install_dir / "ExampleFiles" / "1ZoneUncontrolled.idf", name, version))
     for file_name, text in csv_files().items():
         (run_dir / file_name).write_text(text)
     weather = install_dir / "WeatherData" / "USA_CO_Golden-NREL.724666_TMY3.epw"
@@ -301,9 +321,13 @@ def test_whole_year_equals_energyplus(model: str, tmp_path: Path) -> None:
         config = find_energyplus()
     except Exception:
         pytest.skip("EnergyPlus not installed")
-    if config.version != (24, 1, 0):
-        pytest.skip("the parity models are written for EnergyPlus 24.1.0")
-    idf, result = simulate(config.install_dir, config.executable, model, tmp_path)
+    if config.version < _WHOLE_YEAR_PARITY:
+        pytest.skip(
+            "whole-year parity holds from EnergyPlus 9.4.0: 9.0.1-9.3.0 read a DST day's last hour from hour 1 of "
+            "the same day, not the next day (north_2023 DAYTYPE at 3/12 23:00 is 301, not 2001), 9.2.0 and 9.3.0 "
+            "crash (SIGSEGV) in the southern runs, and 8.9.0 differs on every schedule"
+        )
+    idf, result = simulate(config.install_dir, config.executable, model, tmp_path, config.version)
     year = MODELS[model]["year"]
     for key, schedule in _schedules(idf).items():
         want = result[key]

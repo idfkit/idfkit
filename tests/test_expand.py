@@ -27,6 +27,7 @@ from idfkit.simulation.expand import (
     run_preprocessing,
     run_slab_preprocessor,
 )
+from idfkit.versions import ENERGYPLUS_VERSIONS
 
 _EXE_SUFFIX = ".exe" if platform.system() == "Windows" else ""
 
@@ -1371,3 +1372,35 @@ class TestEnabledGroundHeatObjectTypes:
         from idfkit.simulation.expand import enabled_ground_heat_object_types
 
         assert enabled_ground_heat_object_types(ground_heat_model(slab=slab, basement=basement)) == expected
+
+
+class TestDetectionAtEveryVersion:
+    """The preprocessors are found at every supported version.
+
+    The epJSON schemas EnergyPlus shipped before 9.5 record no IDD ``group``, so detecting templates and
+    ground heat-transfer objects by group alone found none at 8.9-9.4: ``expand_objects`` returned the
+    model unexpanded and ``simulate()`` skipped the Slab and Basement preprocessors.
+    """
+
+    @pytest.mark.parametrize("version", ENERGYPLUS_VERSIONS, ids=lambda v: ".".join(map(str, v)))
+    def test_hvac_templates_need_expansion(self, version: tuple[int, int, int]) -> None:
+        doc = new_document(version=version)
+        doc.add("HVACTemplate:Thermostat", "T", constant_heating_setpoint=20.0, constant_cooling_setpoint=24.0)
+
+        assert _needs_expansion(doc) is True
+        assert needs_ground_heat_preprocessing(doc) is False
+
+    @pytest.mark.parametrize("version", ENERGYPLUS_VERSIONS, ids=lambda v: ".".join(map(str, v)))
+    def test_ground_heat_objects_need_preprocessing(self, version: tuple[int, int, int]) -> None:
+        from idfkit.simulation.expand import enabled_ground_heat_object_types
+
+        doc = new_document(version=version)
+        doc.add("GroundHeatTransfer:Control", "Control", run_basement_preprocessor="No", run_slab_preprocessor="Yes")
+        doc.add("GroundHeatTransfer:Slab:Materials", "", {}, validate=False)
+        doc.add("GroundHeatTransfer:Basement:SimParameters", "", {}, validate=False)
+
+        assert _needs_expansion(doc) is False
+        assert _has_slab_objects(doc) is True
+        assert _has_basement_objects(doc) is True
+        assert needs_ground_heat_preprocessing(doc) is True
+        assert enabled_ground_heat_object_types(doc) == ["GroundHeatTransfer:Slab:Materials"]

@@ -1330,7 +1330,15 @@ class TestEmptyGroupOnlyObjectInEnergyPlus:
             path = tmp_path / f"{name}.idf"
             save_idf(doc, path)
             run = subprocess.run(  # noqa: S603 - the executable is the discovered EnergyPlus
-                [str(energyplus.executable), "--convert-only", "--output-directory", str(tmp_path / name), str(path)],
+                [
+                    str(energyplus.executable),
+                    # --convert-only arrived in 9.3, and 9.3.0 simulates after converting and exits 1 on a valid
+                    # model; before 9.4 a design-day run reads the input and reports the same input errors.
+                    *(["--convert-only"] if energyplus.version >= (9, 4, 0) else ["-D"]),
+                    "--output-directory",
+                    str(tmp_path / name),
+                    str(path),
+                ],
                 capture_output=True,
                 text=True,
                 check=False,

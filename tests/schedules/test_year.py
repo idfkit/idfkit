@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock
 
@@ -19,6 +20,7 @@ from idfkit.schedules.year import (
     _parse_month_day,
     evaluate_year,
 )
+from idfkit.versions import ENERGYPLUS_VERSIONS
 
 # ---------------------------------------------------------------------------
 # _parse_month_day
@@ -623,3 +625,31 @@ class TestYearCoverage:
         assert result[0] == 1.0
         assert result[24 * 100] == 2.0
         assert result[-1] == 1.0
+
+
+class TestYearAtEveryVersion:
+    """A ``Schedule:Year`` read at any supported version evaluates the same.
+
+    The schemas of EnergyPlus 8.9 through 22.1 type the start and end month and day as ``number``, so
+    those fields parse as ``1.0``: evaluating such a schedule raised ``ValueError`` on ``int("1.0")``.
+    """
+
+    @pytest.mark.parametrize("version", ENERGYPLUS_VERSIONS, ids=lambda v: ".".join(map(str, v)))
+    def test_parsed_schedule_year_evaluates(self, version: tuple[int, int, int], tmp_path: Path) -> None:
+        from idfkit.idf_parser import parse_idf
+
+        path = tmp_path / "in.idf"
+        path.write_text(
+            f"Version, {version[0]}.{version[1]};\n"
+            "ScheduleTypeLimits, Any Number;\n"
+            "Schedule:Day:Hourly, D_A, Any Number, " + ", ".join(["1"] * 24) + ";\n"
+            "Schedule:Day:Hourly, D_B, Any Number, " + ", ".join(["2"] * 24) + ";\n"
+            "Schedule:Week:Daily, W_A, " + ", ".join(["D_A"] * 12) + ";\n"
+            "Schedule:Week:Daily, W_B, " + ", ".join(["D_B"] * 12) + ";\n"
+            "Schedule:Year, Y, Any Number, W_A, 1, 1, 2, 29, W_B, 3, 1, 12, 31;\n"
+        )
+        doc = parse_idf(path)
+
+        got = values(doc["Schedule:Year"]["Y"], year=2023, start_date=(2, 28), end_date=(3, 1), document=doc)
+
+        assert got == [1.0] * 24 + [2.0] * 24

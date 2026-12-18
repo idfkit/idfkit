@@ -1380,6 +1380,16 @@ class TestInputEnergyPlusReads:
         assert write_idf(result.document).startswith("Version,24.1;\nZone Z0;\n")
 
 
+def _read_input_only(version: tuple[int, int, int]) -> list[str]:
+    """The EnergyPlus *version* options that read an input file and stop.
+
+    ``--convert-only`` arrived in EnergyPlus 9.3 ("Invalid option" before it), and 9.3.0 goes on to simulate
+    after converting, exiting 1 on a valid model. Before 9.4 a design-day run (``-D``) reads the input the same
+    way and reports the same input errors.
+    """
+    return ["--convert-only"] if version >= (9, 4, 0) else ["-D"]
+
+
 @pytest.mark.integration
 class TestInputFixturesAgainstEnergyPlus:
     """Re-run the fixture inputs through an installed EnergyPlus: its verdicts must still be the recorded ones."""
@@ -1396,10 +1406,15 @@ class TestInputFixturesAgainstEnergyPlus:
             energyplus = find_energyplus()
         except EnergyPlusNotFoundError:
             pytest.skip("EnergyPlus not installed")
+        if case != "typo" and energyplus.version < (9, 1, 0):
+            pytest.skip(
+                "EnergyPlus 8.9.0 and 9.0.1 read these bytes differently from 9.1.0+: a byte-order mark empties "
+                "the model (\"Object required to validate 'required' properties\") and a lone A0 is read as blank"
+            )
         subprocess.run(  # noqa: S603 - the executable is the discovered EnergyPlus
             [
                 str(energyplus.executable),
-                "--convert-only",
+                *_read_input_only(energyplus.version),
                 "--output-directory",
                 str(tmp_path),
                 str(_EPLUS_INPUT / f"{case}.idf"),

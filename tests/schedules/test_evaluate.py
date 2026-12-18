@@ -1271,6 +1271,21 @@ class TestDaylightSaving:
         assert july[7] == expected
         assert evaluate(sched, datetime(2024, 7, 1, 7), fs=fs, base_path="/b") == expected
 
+    @pytest.mark.parametrize("version", [(9, 6, 0), (22, 1, 0)], ids=["9.6.0", "22.1.0"])
+    def test_schedule_file_follows_daylight_saving_before_the_field_existed(
+        self, version: tuple[int, int, int]
+    ) -> None:
+        """'Adjust Schedule for Daylight Savings' arrived in 22.1: before it, every Schedule:File follows DST."""
+        doc = new_document(version=version)
+        doc.add(
+            "RunPeriodControl:DaylightSavingTime", start_date="2nd Sunday in March", end_date="1st Sunday in November"
+        )
+        sched = doc.add("Schedule:File", "F", file_name="hours.csv", column_number=1, rows_to_skip_at_top=0)
+        fs = MagicMock()
+        fs.read_text.return_value = _HOUR_OF_DAY_ROWS
+        july = values(sched, year=2024, start_date=(7, 1), end_date=(7, 1), fs=fs, base_path="/b")
+        assert july[7] == 8.0
+
 
 class TestDesignDaySpecialDays:
     """A RunPeriodControl:SpecialDays of a design-day type takes that day type's day schedule.
