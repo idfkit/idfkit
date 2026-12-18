@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import time
+import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ from .versions import (
     find_closest_version,
     reject_version_string,
     version_dirname,
+    version_string,
 )
 
 if TYPE_CHECKING:
@@ -1208,6 +1210,18 @@ class SchemaManager:
                     *closest,
                 )
                 schema_path = self._find_schema_file(closest)
+                if schema_path is not None and closest[:2] != version[:2]:
+                    # Not a patch of a known release: a newer EnergyPlus, whose objects and field
+                    # order this schema may not describe.
+                    from ._stacklevel import first_caller_outside_idfkit
+
+                    warnings.warn(
+                        f"EnergyPlus {version_string(version)} is newer than every bundled schema; "
+                        f"reading it with the schema of EnergyPlus {version_string(closest)}. Objects or fields "
+                        f"added after {version_string(closest)} are not known to it.",
+                        UserWarning,
+                        stacklevel=first_caller_outside_idfkit(),
+                    )
 
         if schema_path is None:
             searched = self._get_searched_paths(version)

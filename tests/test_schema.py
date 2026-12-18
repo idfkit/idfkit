@@ -426,6 +426,21 @@ class TestSchemaManagerAdditional:
         schema = manager.get_schema((24, 1, 99))
         assert schema.version == (24, 1, 99)
 
+    def test_patch_fallback_within_a_release_does_not_warn(self) -> None:
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            SchemaManager().get_schema((24, 1, 99))
+
+    def test_version_newer_than_every_bundled_schema_warns(self) -> None:
+        from idfkit.versions import LATEST_VERSION
+
+        newer = (LATEST_VERSION[0] + 1, 1, 0)
+        latest = ".".join(str(c) for c in LATEST_VERSION)
+        with pytest.warns(UserWarning, match=rf"{newer[0]}\.1\.0.*schema of EnergyPlus {latest}"):
+            SchemaManager().get_schema(newer)
+
     def test_find_schema_from_cache_dir(self, tmp_path: Path) -> None:
         cache_dir = tmp_path / "cache"
         version_dir = cache_dir / "V24-1-0"

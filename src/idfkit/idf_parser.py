@@ -12,7 +12,6 @@ Features:
 from __future__ import annotations
 
 import codecs
-import inspect
 import logging
 import mmap
 import re
@@ -23,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, cast
 
+from ._stacklevel import first_caller_outside_idfkit
 from .cst import CSTNode, DocumentCST
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import (
@@ -202,22 +202,6 @@ _CST_OBJECT_RE = re.compile(
 # Extracts the type name from a CST object node: everything before the first
 # comma that is not inside a leading comment.
 _CST_TYPE_NAME_RE = re.compile(r"^(?:![^\n]*\n)*([^;!,\n]*)[,;]", re.MULTILINE)
-
-
-def first_caller_outside_idfkit() -> int:
-    """The ``stacklevel`` of the first frame outside the idfkit package, for a warning's location.
-
-    A parse is reached through several public entry points (``load_idf``, ``parse_idf``,
-    ``load_idf_with_diagnostics``), so a fixed level would point the warning into idfkit for some.
-    """
-    package = str(Path(__file__).resolve().parent)
-    frame = inspect.currentframe()
-    level = 0
-    while frame is not None and str(Path(frame.f_code.co_filename).resolve()).startswith(package):
-        frame = frame.f_back
-        level += 1
-    # Counting this helper's own frame makes up for the caller of warnings.warn being level 1.
-    return max(level, 1)
 
 
 def _fieldless_object(obj_type: str, pc: ParsingCache | None) -> IDFObject:

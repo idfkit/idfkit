@@ -14,6 +14,7 @@ import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from ._stacklevel import first_caller_outside_idfkit
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import FileFormatError, IDFParseError, ParseDiagnostic, VersionNotFoundError, closest_name
 from .objects import IDFObject, drop_blank_group_slots, is_blank_slot
@@ -440,8 +441,6 @@ class EpJSONParser:
         EnergyPlus refuses such a file. Skipping it quietly would load a model missing those objects.
         """
         if not strict_parsing:
-            from .idf_parser import first_caller_outside_idfkit
-
             warnings.warn(
                 f"{message} in {self._filepath}; skipped", UserWarning, stacklevel=first_caller_outside_idfkit()
             )
