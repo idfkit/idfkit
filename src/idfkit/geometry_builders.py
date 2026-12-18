@@ -12,6 +12,7 @@ provides [create_block][idfkit.zoning.create_block] and
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -22,9 +23,11 @@ from .geometry import (
     Vector3D,
     get_surface_coords,
     polygon_area_2d,
+    polygon_contains_2d,
     polygon_difference_parts_2d,
     polygon_intersection_2d,
     set_surface_coords,
+    triangulate_2d,
 )
 
 __all__ = [
@@ -464,6 +467,8 @@ def detect_horizontal_adjacencies(
     surfaces with ``Outdoors`` boundary condition at the same elevation.
 
     For each overlapping pair the 2-D polygon intersection is computed.
+    A pair whose overlap cannot be computed (both footprints concave) is
+    left out with a ``UserWarning``.
 
     Args:
         doc: The document to scan.
@@ -483,6 +488,13 @@ def detect_horizontal_adjacencies(
             for floor_srf, floor_fp in floor_list:
                 inter = polygon_intersection_2d(roof_fp, floor_fp)
                 if inter is None:
+                    if _interiors_overlap(roof_fp, floor_fp):
+                        warnings.warn(
+                            f"Roof {roof_srf.name!r} and floor {floor_srf.name!r} overlap at z={z_key} but their "
+                            "overlap could not be computed (both footprints are concave); they were not linked",
+                            UserWarning,
+                            stacklevel=2,
+                        )
                     continue
                 area = abs(polygon_area_2d(inter))
                 if area < 0.01:
@@ -497,6 +509,16 @@ def detect_horizontal_adjacencies(
                     )
                 )
     return adjacencies
+
+
+def _interiors_overlap(a: Sequence[tuple[float, float]], b: Sequence[tuple[float, float]]) -> bool:
+    """Whether two simple polygons share interior area, tested at the centroids of their triangles."""
+    for poly, other in ((a, b), (b, a)):
+        for i, j, k in triangulate_2d(poly):
+            centroid = ((poly[i][0] + poly[j][0] + poly[k][0]) / 3.0, (poly[i][1] + poly[j][1] + poly[k][1]) / 3.0)
+            if polygon_contains_2d(other, [centroid]):
+                return True
+    return False
 
 
 def _add_horizontal_like(

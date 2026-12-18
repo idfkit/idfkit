@@ -48,7 +48,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, overload
 
-from .geometry import Polygon3D, Vector3D, polygon_difference_parts_2d, set_surface_coords
+from .geometry import (
+    Polygon3D,
+    Vector3D,
+    calculate_surface_area,
+    polygon_difference_parts_2d,
+    set_surface_coords,
+)
 from .geometry_builders import (
     WALL_ORDER,
     HorizontalAdjacency,
@@ -1327,6 +1333,16 @@ def link_blocks(
     surfaces where the footprints differ, and sets ``Surface`` boundary
     conditions between the resulting ceiling/floor pairs.
 
+    Both sides are split: a roof under several floors becomes one ceiling
+    per floor, and a floor over several roofs (a tower on a core-and-
+    perimeter podium) becomes one floor piece per roof, so every link is
+    reciprocal and of equal area.  The part of a roof or floor that overlaps
+    nothing (an exposed podium roof, a cantilevered floor) stays
+    ``Outdoors``.  A roof or floor covered entirely by its split pieces is
+    removed.  Pairs that overlap but cannot be intersected (both
+    footprints concave), and named blocks that link nothing, raise a
+    ``UserWarning``.
+
     Can be called in two ways:
 
     * ``link_blocks(doc)`` — auto-detect all stacked blocks.
@@ -1372,9 +1388,20 @@ def link_blocks(
             if (getattr(adj.roof_surface, "zone_name", "") or "").startswith(lower)
             and (getattr(adj.floor_surface, "zone_name", "") or "").startswith(upper)
         ]
+        if not adjacencies:
+            warnings.warn(
+                f"link_blocks: {lower!r} and {upper!r} linked nothing: no roof of the first meets a floor of "
+                "the second at the same elevation",
+                UserWarning,
+                stacklevel=2,
+            )
 
     if not adjacencies:
         return []
+
+    modified: list[IDFObject] = []
+    ceiling_for: dict[int, IDFObject] = {}
+    floor_for: dict[int, IDFObject] = {}
 
     # Group the adjacencies by roof surface so each roof is split under all
     # of its overlapping floors in one step.  Splitting one region at a time
@@ -1383,16 +1410,51 @@ def link_blocks(
     by_roof: dict[int, list[HorizontalAdjacency]] = {}
     for adj in adjacencies:
         by_roof.setdefault(id(adj.roof_surface), []).append(adj)
-
-    modified: list[IDFObject] = []
     for group in by_roof.values():
         roof = group[0].roof_surface
         ceilings, remaining = split_horizontal_surface_by_regions(doc, roof, [adj.intersection for adj in group])
+        if not remaining:
+            # The floors above cover the whole roof; the split pieces replace it.
+            doc.remove(roof)
         for new_ceiling, adj in zip(ceilings, group, strict=True):
-            # Link the new ceiling to the floor surface
-            link_horizontal_surfaces(new_ceiling, adj.floor_surface)
-            modified.append(new_ceiling)
-            modified.append(adj.floor_surface)
+            ceiling_for[id(adj)] = new_ceiling
         modified.extend(remaining)
+
+    # Split each floor the same way, so every ceiling piece has a floor piece of its own and the
+    # part of the floor over no roof (an overhang) keeps its outdoor exposure.
+    by_floor: dict[int, list[HorizontalAdjacency]] = {}
+    for adj in adjacencies:
+        by_floor.setdefault(id(adj.floor_surface), []).append(adj)
+    for group in by_floor.values():
+        floor = group[0].floor_surface
+        floor_area = calculate_surface_area(floor)
+        if len(group) == 1 and group[0].intersection_area >= floor_area - 0.01:
+            floor_for[id(group[0])] = floor
+            continue
+        try:
+            pieces, remaining = split_horizontal_surface_by_regions(doc, floor, [adj.intersection for adj in group])
+        except ValueError:
+            warnings.warn(
+                f"link_blocks: floor {floor.name!r} lies over {len(group)} roof regions or overhangs its roof, "
+                "but could not be split (concave overlap); it was linked to one roof region only",
+                UserWarning,
+                stacklevel=2,
+            )
+            floor_for[id(group[-1])] = floor
+            continue
+        if not remaining:
+            doc.remove(floor)
+        for piece, adj in zip(pieces, group, strict=True):
+            floor_for[id(adj)] = piece
+        modified.extend(remaining)
+
+    for adj in adjacencies:
+        ceiling = ceiling_for[id(adj)]
+        floor_piece = floor_for.get(id(adj))
+        if floor_piece is None:
+            continue
+        link_horizontal_surfaces(ceiling, floor_piece)
+        modified.append(ceiling)
+        modified.append(floor_piece)
 
     return modified

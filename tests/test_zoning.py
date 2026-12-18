@@ -1559,3 +1559,85 @@ class TestClockwiseFootprint:
     def test_zero_area_footprint_raises(self) -> None:
         with pytest.raises(ValueError, match="zero area"):
             ZonedBlock("B", [(0, 0), (5, 0), (10, 0)], floor_to_floor=3.0)
+
+
+# =========================================================================
+# link_blocks: reciprocal links, overhangs, full cover
+# =========================================================================
+
+
+def _horizontal_at(doc: IDFDocument, z: float) -> list[IDFObject]:
+    out: list[IDFObject] = []
+    for s in doc["BuildingSurface:Detailed"]:
+        coords = get_surface_coords(s)
+        if s.surface_type in ("Roof", "Ceiling", "Floor") and coords is not None and _close(coords.vertices[0].z, z):
+            out.append(s)
+    return out
+
+
+def _assert_reciprocal(doc: IDFDocument, surfaces: list[IDFObject]) -> None:
+    for s in surfaces:
+        if s.outside_boundary_condition != "Surface":
+            continue
+        other = doc.getobject("BuildingSurface:Detailed", s.outside_boundary_condition_object)
+        assert other is not None, s.name
+        assert other.outside_boundary_condition_object == s.name, (s.name, other.name)
+        assert _close(calculate_surface_area(s), calculate_surface_area(other), tol=1e-6), (s.name, other.name)
+
+
+class TestLinkBlocksReciprocal:
+    def test_same_footprint_leaves_no_exposed_roof(self) -> None:
+        doc = new_document()
+        create_block(doc, "Base", footprint_rectangle(10, 10), 3.0)
+        create_block(doc, "Tower", footprint_rectangle(10, 10), 3.0, base_elevation=3.0)
+        link_blocks(doc)
+        at3 = _horizontal_at(doc, 3.0)
+        assert [s for s in at3 if s.outside_boundary_condition == "Outdoors"] == []
+        base_area = sum(calculate_surface_area(s) for s in at3 if s.zone_name == "Base")
+        assert _close(base_area, 100.0)
+        _assert_reciprocal(doc, at3)
+
+    def test_tower_over_core_perimeter_podium_splits_the_floor(self) -> None:
+        doc = new_document()
+        create_block(doc, "Base", footprint_rectangle(30, 30), 3.0, zoning=ZoningScheme.CORE_PERIMETER)
+        # 24 x 24 reaches past the 4.57 m perimeter zones into all five podium zones.
+        create_block(doc, "Tower", footprint_rectangle(24, 24, origin=(3, 3)), 3.0, base_elevation=3.0)
+        link_blocks(doc)
+        at3 = _horizontal_at(doc, 3.0)
+        _assert_reciprocal(doc, at3)
+        tower_floors = [s for s in at3 if s.zone_name == "Tower"]
+        assert len(tower_floors) == 5
+        assert all(s.outside_boundary_condition == "Surface" for s in tower_floors)
+        assert _close(sum(calculate_surface_area(s) for s in tower_floors), 576.0)
+
+    def test_overhang_keeps_outdoor_exposure(self) -> None:
+        doc = new_document()
+        create_block(doc, "Base", footprint_rectangle(20, 20), 3.0)
+        create_block(doc, "Tower", footprint_rectangle(20, 20, origin=(10, 0)), 3.0, base_elevation=3.0)
+        link_blocks(doc)
+        at3 = _horizontal_at(doc, 3.0)
+        _assert_reciprocal(doc, at3)
+        tower = [s for s in at3 if s.zone_name == "Tower"]
+        linked = sum(calculate_surface_area(s) for s in tower if s.outside_boundary_condition == "Surface")
+        exposed = sum(calculate_surface_area(s) for s in tower if s.outside_boundary_condition == "Outdoors")
+        assert _close(linked, 200.0)
+        assert _close(exposed, 200.0)
+
+    def test_overlap_that_cannot_be_linked_is_reported(self) -> None:
+        import warnings
+
+        doc = new_document()
+        fp = footprint_l_shape(30, 30, 15, 15)
+        create_block(doc, "Base", fp, 3.0)
+        create_block(doc, "Tower", fp, 3.0, base_elevation=3.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            linked = link_blocks(doc)
+        assert linked or any(issubclass(w.category, UserWarning) for w in caught)
+
+    def test_named_blocks_that_link_nothing_warn(self) -> None:
+        doc = new_document()
+        create_block(doc, "A", footprint_rectangle(10, 10), 3.0)
+        create_block(doc, "B", footprint_rectangle(10, 10, origin=(50, 0)), 3.0, base_elevation=3.0)
+        with pytest.warns(UserWarning, match="linked nothing"):
+            assert link_blocks(doc, "A", "B") == []
