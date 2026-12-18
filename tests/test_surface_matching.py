@@ -337,3 +337,61 @@ class TestOptions:
         _wall(doc, "f", "Upper", [(0, 0, 3), (0, 5, 3), (5, 5, 3), (5, 0, 3)], surface_type="Floor")
         report = intersect_and_match(doc, MatchOptions(surface_classes=("WALL",)))
         assert report.pairs_matched == 0
+
+
+class TestRelativeCoordinates:
+    """Zone origins and rotations apply under ``Relative`` coordinates; matching works in world space."""
+
+    def test_zone_origin_respected(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
+        doc.add("Zone", "A", {})
+        doc.add("Zone", "B", {"x_origin": 5.0})
+        _wall(doc, "A_E", "A", [(5, 0, 3), (5, 0, 0), (5, 10, 0), (5, 10, 3)])
+        # B's west wall at local x=0 is world x=5, facing A's east wall.
+        _wall(doc, "B_W", "B", [(0, 10, 3), (0, 10, 0), (0, 0, 0), (0, 0, 3)])
+        # Locally coincides with A_E but is really at world x=10.
+        _wall(doc, "B_E", "B", [(5, 10, 3), (5, 10, 0), (5, 0, 0), (5, 0, 3)])
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 1
+        a = doc.getobject("BuildingSurface:Detailed", "A_E")
+        assert a.outside_boundary_condition_object == "B_W"
+        assert doc.getobject("BuildingSurface:Detailed", "B_E").outside_boundary_condition == "Outdoors"
+
+    def test_world_coordinates_ignore_zone_origin(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "World"
+        doc.add("Zone", "A", {})
+        doc.add("Zone", "B", {"x_origin": 5.0})
+        _wall(doc, "A_E", "A", [(5, 0, 3), (5, 0, 0), (5, 10, 0), (5, 10, 3)])
+        _wall(doc, "B_W", "B", [(5, 10, 3), (5, 10, 0), (5, 0, 0), (5, 0, 3)])
+        assert intersect_and_match(doc).pairs_matched == 1
+
+    def test_rotated_zone_split_fragments_written_in_local_frame(self) -> None:
+        from idfkit.scene import get_scene
+
+        doc = new_document(version=(24, 1, 0))
+        doc["GlobalGeometryRules"].first().coordinate_system = "Relative"
+        doc.add("Zone", "A", {})
+        doc.add("Zone", "B", {"x_origin": 5.0, "direction_of_relative_north": 90.0})
+        # A's east wall, world x=5, y 0..5, facing +x.
+        _wall(doc, "A_E", "A", [(5, 0, 3), (5, 0, 0), (5, 5, 0), (5, 5, 3)])
+        # B's wall: world x=5, y 0..10, facing -x, stated in B's rotated frame.
+        _wall(doc, "B_W", "B", [(-10, 0, 3), (-10, 0, 0), (0, 0, 0), (0, 0, 3)])
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 1
+        assert report.surfaces_split == 1
+        a = doc.getobject("BuildingSurface:Detailed", "A_E")
+        partner = a.outside_boundary_condition_object
+        assert partner
+        world = {s.name: s.polygon for s in get_scene(doc).surfaces}
+        a_world, b_world = world["A_E"], world[partner]
+        assert b_world.area == pytest.approx(15.0)
+        assert a_world.normal.dot(b_world.normal) == pytest.approx(-1.0, abs=1e-6)
+        assert sorted((round(v.x, 6), round(v.y, 6), round(v.z, 6)) for v in b_world.vertices) == sorted(
+            (round(v.x, 6), round(v.y, 6), round(v.z, 6)) for v in a_world.vertices
+        )
+        # B's total area is conserved and every B surface still lies on world x=5.
+        b_surfs = [s for s in get_scene(doc).surfaces if s.zone == "B"]
+        assert sum(s.polygon.area for s in b_surfs) == pytest.approx(30.0)
+        assert all(abs(v.x - 5) < 1e-6 for s in b_surfs for v in s.polygon.vertices)

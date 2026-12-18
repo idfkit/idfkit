@@ -359,6 +359,46 @@ def _canonical_normal(n: Vector3D) -> Vector3D:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _ZoneFrame:
+    """Map between a zone's stated (local) coordinates and world coordinates.
+
+    Under ``GlobalGeometryRules`` ``Relative`` coordinates EnergyPlus rotates a
+    surface by its zone's ``direction_of_relative_north`` and then translates
+    it by the zone origin (the same rule [get_scene][idfkit.scene.get_scene]
+    applies). Under ``World`` coordinates this is the identity. The building's
+    north axis turns every surface alike, so it does not affect matching and
+    is not applied.
+    """
+
+    angle_deg: float = 0.0
+    origin: Vector3D = field(default_factory=Vector3D.origin)
+
+    @property
+    def is_identity(self) -> bool:
+        return self.angle_deg == 0.0 and self.origin == Vector3D.origin()
+
+    def to_world(self, p: Vector3D) -> Vector3D:
+        if self.is_identity:
+            return p
+        return p.rotate_z(-self.angle_deg) + self.origin
+
+    def to_local(self, p: Vector3D) -> Vector3D:
+        if self.is_identity:
+            return p
+        q = (p - self.origin).rotate_z(self.angle_deg)
+        return Vector3D(round(q.x, 10), round(q.y, 10), round(q.z, 10))
+
+    def poly_to_world(self, poly: Polygon3D) -> Polygon3D:
+        return poly if self.is_identity else Polygon3D([self.to_world(v) for v in poly.vertices])
+
+    def poly_to_local(self, poly: Polygon3D) -> Polygon3D:
+        return poly if self.is_identity else Polygon3D([self.to_local(v) for v in poly.vertices])
+
+
+_IDENTITY = _ZoneFrame()
+
+
 @dataclass
 class _Surf:
     obj: IDFObject
@@ -367,6 +407,7 @@ class _Surf:
     centroid: Vector3D
     zone: str
     surface_type: str
+    zone_frame: _ZoneFrame = _IDENTITY
 
 
 @dataclass
@@ -439,23 +480,58 @@ def intersect_and_match(doc: AnyIDFDocument, options: MatchOptions | None = None
     return report
 
 
+def _zone_frames(doc: AnyIDFDocument) -> dict[str, _ZoneFrame]:
+    """Each zone's local-to-world mapping, keyed by upper-cased zone name.
+
+    Empty under ``World`` coordinates, where zone origins and rotations do not
+    apply. ``Relative`` is EnergyPlus's default when ``GlobalGeometryRules``
+    does not say.
+    """
+    rules = next(iter(doc["GlobalGeometryRules"]), None)
+    system = str((rules.data.get("coordinate_system") if rules is not None else None) or "Relative")
+    if system.casefold() != "relative":
+        return {}
+    frames: dict[str, _ZoneFrame] = {}
+    for zone in doc["Zone"]:
+        frame = _ZoneFrame(
+            angle_deg=_number(zone, "direction_of_relative_north"),
+            origin=Vector3D(_number(zone, "x_origin"), _number(zone, "y_origin"), _number(zone, "z_origin")),
+        )
+        if not frame.is_identity:
+            frames[zone.name.upper()] = frame
+    return frames
+
+
+def _number(obj: IDFObject, name: str) -> float:
+    value = obj.data.get(name)
+    try:
+        return float(value) if value not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _collect_surfaces(doc: AnyIDFDocument, opts: MatchOptions) -> list[_Surf]:
+    frames = _zone_frames(doc)
     result: list[_Surf] = []
     for obj in doc["BuildingSurface:Detailed"]:
         st = (getattr(obj, "surface_type", None) or "").upper()
         if st not in opts.surface_classes:
             continue
-        poly = get_surface_coords(obj)
-        if poly is None:
+        local = get_surface_coords(obj)
+        if local is None:
             continue
+        zone = getattr(obj, "zone_name", None) or ""
+        zone_frame = frames.get(zone.upper(), _IDENTITY)
+        poly = zone_frame.poly_to_world(local)
         result.append(
             _Surf(
                 obj=obj,
                 normal=poly.normal,
                 verts=list(poly.vertices),
                 centroid=poly.centroid,
-                zone=(getattr(obj, "zone_name", None) or ""),
+                zone=zone,
                 surface_type=st,
+                zone_frame=zone_frame,
             )
         )
     return result
@@ -604,6 +680,7 @@ def _detect_conflicts(
             wpoly = get_surface_coords(win)
             if wpoly is None:
                 continue
+            wpoly = p.surf.zone_frame.poly_to_world(wpoly)
             w2d = _ensure_ccw([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
             if not any(polygon_contains_2d(f.poly2d, w2d) for f in frags):
                 new_conflicts.add(sid)
@@ -709,9 +786,9 @@ def _emit_surface(
         target = surf if i == 0 else _add_surface(doc, fname, p.surf, construction)
         if i != 0:
             report.fragments_created += 1
-        set_surface_coords(target, poly3d)
+        set_surface_coords(target, p.surf.zone_frame.poly_to_local(poly3d))
         _apply_bc(target, frag, region_names, p.side, orig_bc)
-        _rehome_windows(detailed, frag, fname, surf.name, frame, opts)
+        _rehome_windows(detailed, frag, fname, surf.name, frame, opts, p.surf.zone_frame)
 
 
 def _lift_fragment(poly2d: Poly2D, p: _ProjSurf, frame: _PlaneFrame) -> Polygon3D:
@@ -776,6 +853,7 @@ def _rehome_windows(
     orig_name: str,
     frame: _PlaneFrame,
     opts: MatchOptions,
+    zone_frame: _ZoneFrame,
 ) -> None:
     if frag_name == orig_name:
         return  # windows already reference this name
@@ -785,6 +863,7 @@ def _rehome_windows(
         wpoly = get_surface_coords(win)
         if wpoly is None:
             continue
+        wpoly = zone_frame.poly_to_world(wpoly)
         w2d = _ensure_ccw([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
         if polygon_contains_2d(frag.poly2d, w2d):
             win.building_surface_name = frag_name
