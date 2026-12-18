@@ -118,8 +118,11 @@ class MatchReport:
         fragments_created: Number of *new* surfaces added (kept originals are
             not counted).
         slivers_dropped: Number of below-tolerance fragments discarded.
-        fenestration_conflicts: Names of surfaces left unsplit because a
-            window/door straddled a cut line (never silently clipped).
+        fenestration_conflicts: Names of surfaces whose windows or doors
+            stopped a match or a split: a subsurface that straddled a cut line
+            (never silently clipped), or one that would have ended up on an
+            interior ``Surface``-boundary fragment with no partner subsurface
+            on the other side. Those overlaps are left unmatched.
         unmatched_exteriors: Number of eligible surfaces that ended up with no
             matched fragment (remained fully exterior).
     """
@@ -579,6 +582,10 @@ def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptio
 
     regions, region_drops = _build_regions(plus, minus, opts)
     report.slivers_dropped += region_drops
+    regions, blocked_hosts = _drop_fenestrated_regions(doc, regions, frame, opts)
+    for name in blocked_hosts:
+        if name not in report.fenestration_conflicts:
+            report.fenestration_conflicts.append(name)
     if not regions:
         return
 
@@ -637,6 +644,72 @@ def _build_regions(plus: list[_ProjSurf], minus: list[_ProjSurf], opts: MatchOpt
             regions.append(_Region(rid, p, m, _ensure_ccw(inter)))
             rid += 1
     return regions, dropped
+
+
+_SIMPLE_FENESTRATION = frozenset({"WINDOW", "DOOR", "GLAZEDDOOR"})
+
+
+def _drop_fenestrated_regions(
+    doc: AnyIDFDocument, regions: list[_Region], frame: _PlaneFrame, opts: MatchOptions
+) -> tuple[list[_Region], list[str]]:
+    """Drop overlap regions that would put a window or door on an interior surface.
+
+    Matching turns the overlap into a ``Surface``-boundary pair, and EnergyPlus
+    then needs every subsurface on it to have a partner subsurface on the other
+    side. None is created, so a region is skipped when a
+    ``FenestrationSurface:Detailed`` on either side overlaps it (one that
+    already names an ``outside_boundary_condition_object`` is left alone), or
+    when either side carries a simple ``Window``/``Door``/``GlazedDoor``, whose
+    position cannot be located against the region.
+
+    Returns the surviving regions and the names of the surfaces whose
+    subsurfaces blocked a region, in order of first appearance.
+    """
+    footprints: dict[int, tuple[bool, list[Poly2D]]] = {}
+
+    def openings(p: _ProjSurf) -> tuple[bool, list[Poly2D]]:
+        key = id(p.surf.obj)
+        if key not in footprints:
+            has_simple = False
+            polys: list[Poly2D] = []
+            for ref, field_name in doc.references.get_referencing_with_fields(p.surf.obj.name):
+                if field_name != "building_surface_name":
+                    continue
+                if ref.obj_type.upper() in _SIMPLE_FENESTRATION:
+                    has_simple = True
+                elif ref.obj_type == "FenestrationSurface:Detailed":
+                    if getattr(ref, "outside_boundary_condition_object", None):
+                        continue
+                    wpoly = get_surface_coords(ref)
+                    if wpoly is None:
+                        continue
+                    wpoly = p.surf.zone_frame.poly_to_world(wpoly)
+                    w2d = _clean_poly([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
+                    if len(w2d) >= 3:
+                        polys.append(_ensure_ccw(w2d))
+            footprints[key] = (has_simple, polys)
+        return footprints[key]
+
+    kept: list[_Region] = []
+    blocked: list[str] = []
+    for r in regions:
+        hit = False
+        for side in (r.plus, r.minus):
+            has_simple, polys = openings(side)
+            if has_simple or any(_overlap_area(r.overlap, w) > opts.min_area for w in polys):
+                hit = True
+                if side.surf.obj.name not in blocked:
+                    blocked.append(side.surf.obj.name)
+        if not hit:
+            kept.append(r)
+    return kept, blocked
+
+
+def _overlap_area(a: Poly2D, b: Poly2D) -> float:
+    if _bbox_disjoint(a, b):
+        return 0.0
+    inter = polygon_intersection_2d(a, b)
+    return abs(_signed_area(inter)) if inter else 0.0
 
 
 def _fragments_for(p: _ProjSurf, regions: list[_Region], opts: MatchOptions) -> tuple[list[_Frag], int]:

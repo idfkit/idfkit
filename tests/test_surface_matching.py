@@ -296,15 +296,66 @@ class TestIntersectAndMatch:
 
 class TestFenestration:
     def test_window_rehomed_to_correct_fragment(self) -> None:
-        doc = _long_wall_two_zones()
-        # Window on A_east in the C-side half (x 6..9), inset from edges.
+        doc = new_document(version=(24, 1, 0))
+        for z in ("A", "B"):
+            doc.add("Zone", z, {})
+        _wall(doc, "A_east", "A", [(0, 0, 3), (0, 0, 0), (10, 0, 0), (10, 0, 3)])
+        _wall(doc, "B_west", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        # Window on A_east in the exterior half (x 6..9), inset from edges.
         _window(doc, "A_win", "A_east", [(6, 0, 2.5), (6, 0, 0.5), (9, 0, 0.5), (9, 0, 2.5)])
-        intersect_and_match(doc)
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 1
+        assert report.fenestration_conflicts == []
         win = doc.getobject("FenestrationSurface:Detailed", "A_win")
-        host_name = win.building_surface_name
-        host = doc.getobject("BuildingSurface:Detailed", host_name)
-        # The window's host fragment is the one matched to C_west (x 5..10).
-        assert host.outside_boundary_condition_object == "C_west"
+        host = doc.getobject("BuildingSurface:Detailed", win.building_surface_name)
+        # The window's host fragment is the exterior remainder (x 5..10), not the matched one.
+        assert host.outside_boundary_condition == "Outdoors"
+        assert get_surface_coords(host).area == pytest.approx(15.0)
+
+    def test_window_in_overlap_blocks_that_match(self) -> None:
+        """A window would land on an interior surface with no partner: that match is skipped."""
+        doc = _long_wall_two_zones()
+        # Window on A_east in the C-side half (x 6..9).
+        _window(doc, "A_win", "A_east", [(6, 0, 2.5), (6, 0, 0.5), (9, 0, 0.5), (9, 0, 2.5)])
+        report = intersect_and_match(doc)
+        assert "A_east" in report.fenestration_conflicts
+        assert report.pairs_matched == 1  # only the B side matched
+        win = doc.getobject("FenestrationSurface:Detailed", "A_win")
+        host = doc.getobject("BuildingSurface:Detailed", win.building_surface_name)
+        assert host.outside_boundary_condition == "Outdoors"
+        assert doc.getobject("BuildingSurface:Detailed", "C_west").outside_boundary_condition == "Outdoors"
+        assert doc.getobject("BuildingSurface:Detailed", "B_west").outside_boundary_condition == "Surface"
+
+    def test_window_on_congruent_pair_blocks_match(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "A", {})
+        doc.add("Zone", "B", {})
+        _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
+        _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        _window(doc, "Win", "B_w", [(4, 0, 2.5), (4, 0, 0.5), (1, 0, 0.5), (1, 0, 2.5)])
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 0
+        assert report.fenestration_conflicts == ["B_w"]
+        for name in ("A_w", "B_w"):
+            assert doc.getobject("BuildingSurface:Detailed", name).outside_boundary_condition == "Outdoors"
+
+    @pytest.mark.parametrize("child_type", ["Window", "Door", "GlazedDoor"])
+    def test_simple_fenestration_blocks_congruent_match(self, child_type: str) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "A", {})
+        doc.add("Zone", "B", {})
+        _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
+        _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        doc.add(
+            child_type,
+            "Opening",
+            {"building_surface_name": "A_w", "starting_x_coordinate": 1, "starting_z_coordinate": 0.5},
+            validate=False,
+        )
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 0
+        assert report.fenestration_conflicts == ["A_w"]
+        assert doc.getobject("BuildingSurface:Detailed", "A_w").outside_boundary_condition == "Outdoors"
 
     def test_straddling_window_blocks_split(self) -> None:
         doc = _long_wall_two_zones()
