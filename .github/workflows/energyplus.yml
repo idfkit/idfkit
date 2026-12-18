@@ -62,7 +62,7 @@ jobs:
           - { version: "26.2.0", asset: "EnergyPlus-26.2.0-4bd7a1f26f-Linux-Ubuntu24.04-x86_64.tar.gz", sha256: "b848da8236482a2171a67d7eab00c82162105b653ffab3ae3b6c2217c433a8a1" }
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up the environment
         uses: ./.github/actions/setup-python-env
@@ -71,7 +71,7 @@ jobs:
 
       - name: Cache EnergyPlus ${{ matrix.version }}
         id: cache-energyplus
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/energyplus/${{ matrix.version }}
           # The checksum names the exact asset, and the hashes of the trimming script and of the
@@ -104,7 +104,7 @@ jobs:
 
       - name: Upload the test report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: junit-energyplus-${{ matrix.version }}
           path: junit-energyplus-${{ matrix.version }}.xml
