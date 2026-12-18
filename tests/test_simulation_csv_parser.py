@@ -194,29 +194,46 @@ class TestEdgeCases:
 
 
 class TestMixedFrequencies:
-    """ReadVarsESO leaves a coarser column blank on the rows where it reports nothing."""
+    """A real ReadVarsESO file with Hourly, Daily and Monthly columns (fixtures/simulation/README.md).
 
-    @staticmethod
-    def _hourly_and_daily() -> CSVResult:
-        rows = [
-            "Date/Time,Environment:Site Outdoor Air Drybulb Temperature [C](Hourly),"
-            "Environment:Site Outdoor Air Drybulb Temperature [C](Daily)"
-        ]
-        for h in range(1, 25):
-            rows.append(f" 01/01  {h:02d}:00:00,{h:.1f}," + ("-3.75" if h == 24 else ""))
-        rows.append(" 01/02  01:00:00,-4.0,")
-        return CSVResult.from_string("\n".join(rows) + "\n")
+    ReadVarsESO writes one row per hour; a Daily or Monthly value shares the row of the day's or
+    month's last hour, the hourly rows end after their last value, and a coarser column with no
+    value on a day-end row is left blank.
+    """
 
-    def test_daily_column_holds_only_reported_values(self) -> None:
-        col = self._hourly_and_daily().get_column("Site Outdoor Air Drybulb Temperature", frequency="Daily")
-        assert col.values == (-3.75,)
-        assert col.timestamps == ("01/01  24:00:00",)
+    @pytest.fixture()
+    def mixed(self) -> CSVResult:
+        return CSVResult.from_file(FIXTURES / "mixed_frequency.csv")
 
-    def test_hourly_column_keeps_every_row(self) -> None:
-        result = self._hourly_and_daily()
-        col = result.get_column("Site Outdoor Air Drybulb Temperature", frequency="Hourly")
-        assert len(col.values) == 25
-        assert col.timestamps == result.timestamps
+    def test_hourly_column_keeps_every_row(self, mixed: CSVResult) -> None:
+        col = mixed.get_column("Site Outdoor Air Drybulb Temperature", frequency="Hourly")
+        assert len(col.values) == 96
+        assert col.timestamps == mixed.timestamps
+
+    def test_daily_column_holds_only_reported_values(self, mixed: CSVResult) -> None:
+        hourly = mixed.get_column("Site Outdoor Air Drybulb Temperature", frequency="Hourly")
+        daily = mixed.get_column("Site Outdoor Air Drybulb Temperature", frequency="Daily")
+        assert daily.timestamps == ("01/30  24:00:00", "01/31  24:00:00", "02/01  24:00:00", "02/02  24:00:00")
+        means = [sum(hourly.values[d * 24 : d * 24 + 24]) / 24 for d in range(4)]
+        assert all(abs(v - m) < 1e-9 for v, m in zip(daily.values, means, strict=True))
+
+    def test_monthly_column_skips_the_blank_day_end_rows(self, mixed: CSVResult) -> None:
+        monthly = mixed.get_column("Site Outdoor Air Drybulb Temperature", frequency="Monthly")
+        assert monthly.values == (0.5005208333333333, -1.4854166666666668)
+        assert monthly.timestamps == ("01/31  24:00:00", "02/02  24:00:00")
+
+    def test_column_after_a_blank_cell(self, mixed: CSVResult) -> None:
+        col = mixed.get_column("Zone Mean Air Temperature", key_value="SPACE1-1")
+        assert col.frequency == "Daily"
+        assert col.values[0] == 20.64882815473995
+        assert len(col.values) == 4
+
+    def test_trailing_space_after_each_line(self) -> None:
+        """ReadVarsESO ends every line, the header included, with a space."""
+        text = (FIXTURES / "mixed_frequency.csv").read_text().replace("\n", " \n")
+        col = CSVResult.from_string(text).get_column("Zone Mean Air Temperature")
+        assert col.header == "SPACE1-1:Zone Mean Air Temperature [C](Daily)"
+        assert col.values[-1] == 20.85307303810484
 
 
 class TestEnvironmentsJoined:

@@ -16,7 +16,7 @@ class TestErrorReportFromFile:
 
     def test_successful_simulation(self) -> None:
         report = ErrorReport.from_file(FIXTURES / "sample.err")
-        assert report.warning_count == 2
+        assert report.warning_count == 5
         assert report.error_count == 0
         assert not report.has_fatal
         assert not report.has_severe
@@ -35,32 +35,57 @@ class TestErrorReportFromFile:
 
 
 class TestWarmupConvergence:
-    """EnergyPlus reports warmup only when it fails to converge, as a CheckWarmupConvergence warning."""
+    """EnergyPlus 24.1 writes nothing about warmup when it converges, and a Severe when it does not.
 
-    _COMPLETE = (
-        "Program Version,EnergyPlus, Version 24.1.0-9d7789a3ac, YMD=2024.03.14 10:05,\n"
-        "   ************* Beginning Zone Sizing Calculations\n"
-        "   ************* Beginning Simulation\n"
-        "   ************* Simulation Error Summary *************\n"
-        "   ************* EnergyPlus Completed Successfully-- 0 Warning; 0 Severe Errors; "
-        "Elapsed Time=00hr 00min  2.10sec\n"
-    )
-    _NOT_CONVERGED = (
-        '   ** Warning ** CheckWarmupConvergence: Loads Initialization, Zone="ZONE ONE" did not converge '
-        "after 25 warmup days.\n"
-        "   **   ~~~   ** See Warmup Convergence Information in .eio file for details.\n"
-    )
+    Both fixtures are real .err files; see fixtures/simulation/README.md.
+    """
 
-    def test_completed_run_without_warning_converged(self) -> None:
-        assert ErrorReport.from_string(self._COMPLETE).warmup_converged
+    def test_converged_run_writes_no_warmup_line(self) -> None:
+        report = ErrorReport.from_file(FIXTURES / "sample.err")
+        assert "warmup converged" not in report.raw_text.lower()
+        assert report.warmup_converged
 
-    def test_non_convergence_warning_is_not_converged(self) -> None:
-        text = self._NOT_CONVERGED + self._COMPLETE
-        assert not ErrorReport.from_string(text).warmup_converged
+    def test_non_convergence_is_a_severe_message(self) -> None:
+        report = ErrorReport.from_file(FIXTURES / "warmup_not_converged.err")
+        assert report.simulation_complete
+        assert report.warning_count == 0
+        assert report.severe_count == 6
+        assert report.severe[0].message == (
+            'CheckWarmupConvergence: Loads Initialization, Zone="ZONE ONE" did not converge after 1 warmup days.'
+        )
+        assert not report.warmup_converged
+        assert "Warmup: converged" not in report.summary()
 
     def test_run_that_did_not_complete_is_not_converged(self) -> None:
-        text = "   **  Fatal  ** GetSurfaceData: Errors discovered, program terminates.\n"
-        assert not ErrorReport.from_string(text).warmup_converged
+        assert not ErrorReport.from_file(FIXTURES / "sample_fatal.err").warmup_converged
+
+    def test_other_convergence_failures_do_not_count(self) -> None:
+        """A coil's "did not converge after max iterations" is not a warmup failure."""
+        text = (
+            '   ** Warning ** CoilCoolingWater "C" -- coil bypass factor calculation did not converge after max '
+            "iterations.\n" + (FIXTURES / "sample.err").read_text()
+        )
+        assert ErrorReport.from_string(text).warmup_converged
+
+    @pytest.mark.integration
+    def test_forced_non_convergence_in_a_real_run(self, tmp_path: Path) -> None:
+        from idfkit import load_idf
+        from idfkit.exceptions import EnergyPlusNotFoundError
+        from idfkit.simulation import find_energyplus, simulate
+
+        try:
+            config = find_energyplus()
+        except EnergyPlusNotFoundError:
+            pytest.skip("EnergyPlus not installed")
+        model = load_idf(config.install_dir / "ExampleFiles" / "1ZoneUncontrolled.idf")
+        building = model["Building"][0]
+        building.maximum_number_of_warmup_days = 1
+        building.minimum_number_of_warmup_days = 1
+        weather = config.install_dir / "WeatherData" / "USA_CO_Golden-NREL.724666_TMY3.epw"
+        report = simulate(model, weather, energyplus=config, output_dir=tmp_path / "run").errors
+        assert report.simulation_complete
+        assert any(m.message.startswith("CheckWarmupConvergence:") for m in report.severe)
+        assert not report.warmup_converged
 
 
 class TestErrorReportFromString:
@@ -99,10 +124,10 @@ class TestContinuationGrouping:
 
     def test_continuation_lines_attached_to_warning(self) -> None:
         report = ErrorReport.from_file(FIXTURES / "sample.err")
-        # First warning should have 3 continuation lines
         first_warning = report.warnings[0]
-        assert len(first_warning.details) == 3
-        assert "Weather File Location" in first_warning.details[1]
+        assert first_warning.message == "Weather file location will be used rather than entered (IDF) Location object."
+        assert len(first_warning.details) == 4
+        assert first_warning.details[1].startswith("..Weather File Location=Denver Centennial")
 
     def test_continuation_lines_attached_to_severe(self) -> None:
         report = ErrorReport.from_file(FIXTURES / "sample_fatal.err")
@@ -112,9 +137,7 @@ class TestContinuationGrouping:
 
     def test_multiple_messages_with_details(self) -> None:
         report = ErrorReport.from_file(FIXTURES / "sample.err")
-        # Second warning should have 2 continuation lines
-        second_warning = report.warnings[1]
-        assert len(second_warning.details) == 2
+        assert [len(w.details) for w in report.warnings] == [4, 1, 1, 9, 9]
 
 
 class TestSummary:
@@ -124,9 +147,9 @@ class TestSummary:
         report = ErrorReport.from_file(FIXTURES / "sample.err")
         summary = report.summary()
         assert "Fatal: 0" in summary
-        assert "Warnings: 2" in summary
+        assert "Warnings: 5" in summary
         assert "completed successfully" in summary
-        assert "converged" in summary
+        assert "Warmup: converged" in summary
 
     def test_fatal_summary(self) -> None:
         report = ErrorReport.from_file(FIXTURES / "sample_fatal.err")
