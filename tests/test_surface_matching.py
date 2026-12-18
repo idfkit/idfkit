@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 from conftest import fixed_vertices
 
@@ -449,7 +451,7 @@ class TestRelativeCoordinates:
 
 
 class TestConcaveOverlaps:
-    _ELL = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+    _ELL: ClassVar[list[tuple[float, float]]] = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
 
     def test_concave_floor_ceiling_pair_matches(self) -> None:
         doc = new_document(version=(24, 1, 0))
@@ -486,3 +488,19 @@ class TestConcaveOverlaps:
         up_area = sum(get_surface_coords(s).area for s in surfaces if s.zone_name == "Up")
         assert lo_area == pytest.approx(72.0)  # 100 minus the 4 x 7 notch
         assert up_area == pytest.approx(30.0)
+
+
+class TestReportCounts:
+    def test_unmatched_exteriors_counts_surfaces_without_coplanar_neighbour(self) -> None:
+        doc = new_document(version=(24, 1, 0))
+        doc.add("Zone", "A", {})
+        doc.add("Zone", "B", {})
+        _wall(doc, "A_w", "A", [(0, 0, 3), (0, 0, 0), (5, 0, 0), (5, 0, 3)])
+        _wall(doc, "B_w", "B", [(5, 0, 3), (5, 0, 0), (0, 0, 0), (0, 0, 3)])
+        # Alone on its plane, and two same-facing walls sharing a plane with nothing opposite.
+        _wall(doc, "A_n", "A", [(5, 5, 3), (5, 5, 0), (0, 5, 0), (0, 5, 3)])
+        _wall(doc, "A_e", "A", [(20, 0, 3), (20, 0, 0), (20, 5, 0), (20, 5, 3)])
+        _wall(doc, "B_e", "B", [(20, 5, 3), (20, 5, 0), (20, 9, 0), (20, 9, 3)])
+        report = intersect_and_match(doc)
+        assert report.pairs_matched == 1
+        assert report.unmatched_exteriors == 3

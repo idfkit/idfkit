@@ -130,7 +130,8 @@ class MatchReport:
             interior ``Surface``-boundary fragment with no partner subsurface
             on the other side. Those overlaps are left unmatched.
         unmatched_exteriors: Number of eligible surfaces that ended up with no
-            matched fragment (remained fully exterior).
+            matched fragment, including those with no coplanar neighbour at
+            all. Surfaces named in ``fenestration_conflicts`` are not counted.
     """
 
     pairs_matched: int = 0
@@ -475,8 +476,12 @@ def intersect_and_match(doc: AnyIDFDocument, options: MatchOptions | None = None
     surfs = _collect_surfaces(doc, opts)
     clusters = _cluster_by_plane(surfs, opts)
 
+    matched: set[int] = set()
     for cluster in clusters:
-        _process_cluster(doc, cluster, opts, report)
+        matched |= _process_cluster(doc, cluster, opts, report)
+
+    conflicts = set(report.fenestration_conflicts)
+    report.unmatched_exteriors = sum(1 for s in surfs if id(s.obj) not in matched and s.obj.name not in conflicts)
 
     logger.debug(
         "intersect_and_match: %d pairs, %d split, %d new fragments, %d slivers, %d conflicts",
@@ -563,10 +568,10 @@ def _cluster_by_plane(surfs: list[_Surf], opts: MatchOptions) -> list[list[_Surf
         if not placed:
             clusters.append([s])
             reps.append((cn, offset))
-    return [c for c in clusters if len(c) >= 2]
+    return clusters
 
 
-def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptions, report: MatchReport) -> None:
+def _project_cluster(cluster: list[_Surf], opts: MatchOptions) -> tuple[_PlaneFrame, list[_ProjSurf]]:
     normal = _canonical_normal(cluster[0].normal)
     all_verts = [v for s in cluster for v in s.verts]
     frame = _build_frame(normal, all_verts)
@@ -580,32 +585,57 @@ def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptio
         side = 1 if s.normal.dot(normal) >= 0 else -1
         plane_offset = s.centroid.dot(normal)
         projected.append(_ProjSurf(s, _ensure_ccw(poly2d), side, plane_offset))
+    return frame, projected
 
+
+def _note_conflict(report: MatchReport, name: str) -> None:
+    if name and name not in report.fenestration_conflicts:
+        report.fenestration_conflicts.append(name)
+
+
+def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptions, report: MatchReport) -> set[int]:
+    """Match one plane cluster; return the ids of the surfaces that received a matched fragment."""
+    frame, projected = _project_cluster(cluster, opts)
     plus = [p for p in projected if p.side > 0]
     minus = [p for p in projected if p.side < 0]
     if not plus or not minus:
-        return
+        return set()
 
     regions, region_drops = _build_regions(plus, minus, opts)
     report.slivers_dropped += region_drops
     regions, blocked_hosts = _drop_fenestrated_regions(doc, regions, frame, opts)
     for name in blocked_hosts:
-        if name not in report.fenestration_conflicts:
-            report.fenestration_conflicts.append(name)
+        _note_conflict(report, name)
     if not regions:
-        return
+        return set()
 
-    # Resolve window-straddle conflicts by cancelling all regions touching a
-    # conflicted surface, then recomputing, until stable.
+    surviving, frags_by_surf, conflicted, remainder_drops = _resolve_straddles(doc, projected, regions, frame, opts)
+    report.slivers_dropped += remainder_drops
+    for name in sorted(p.surf.obj.name for p in projected if id(p.surf.obj) in conflicted):
+        _note_conflict(report, name)
+
+    _emit(doc, projected, surviving, frags_by_surf, frame, opts, report, conflicted)
+    return {
+        sid
+        for sid, frags in frags_by_surf.items()
+        if sid not in conflicted and any(f.kind == "matched" for f in frags)
+    }
+
+
+def _resolve_straddles(
+    doc: AnyIDFDocument,
+    projected: list[_ProjSurf],
+    regions: list[_Region],
+    frame: _PlaneFrame,
+    opts: MatchOptions,
+) -> tuple[list[_Region], dict[int, list[_Frag]], set[int], int]:
+    """Cancel every region touching a surface whose window straddles a cut, recomputing until stable."""
     conflicted: set[int] = set()
-    surviving: list[_Region] = []
-    frags_by_surf: dict[int, list[_Frag]] = {}
-    remainder_drops = 0
     while True:
         surviving = [
             r for r in regions if id(r.plus.surf.obj) not in conflicted and id(r.minus.surf.obj) not in conflicted
         ]
-        frags_by_surf = {}
+        frags_by_surf: dict[int, list[_Frag]] = {}
         remainder_drops = 0
         for p in projected:
             frags, dropped = _fragments_for(p, surviving, opts)
@@ -613,19 +643,8 @@ def _process_cluster(doc: AnyIDFDocument, cluster: list[_Surf], opts: MatchOptio
             remainder_drops += dropped
         new_conflicts = _detect_conflicts(doc, projected, frags_by_surf, frame, opts, conflicted)
         if not new_conflicts:
-            break
+            return surviving, frags_by_surf, conflicted, remainder_drops
         conflicted |= new_conflicts
-    report.slivers_dropped += remainder_drops
-
-    for name in sorted({_name_of(p, conflicted) for p in projected if id(p.surf.obj) in conflicted}):
-        if name:
-            report.fenestration_conflicts.append(name)
-
-    _emit(doc, projected, surviving, frags_by_surf, frame, opts, report, conflicted)
-
-
-def _name_of(p: _ProjSurf, conflicted: set[int]) -> str:
-    return p.surf.obj.name if id(p.surf.obj) in conflicted else ""
 
 
 def _build_regions(plus: list[_ProjSurf], minus: list[_ProjSurf], opts: MatchOptions) -> tuple[list[_Region], int]:
@@ -670,37 +689,16 @@ def _drop_fenestrated_regions(
     Returns the surviving regions and the names of the surfaces whose
     subsurfaces blocked a region, in order of first appearance.
     """
-    footprints: dict[int, tuple[bool, list[Poly2D]]] = {}
-
-    def openings(p: _ProjSurf) -> tuple[bool, list[Poly2D]]:
-        key = id(p.surf.obj)
-        if key not in footprints:
-            has_simple = False
-            polys: list[Poly2D] = []
-            for ref, field_name in doc.references.get_referencing_with_fields(p.surf.obj.name):
-                if field_name != "building_surface_name":
-                    continue
-                if ref.obj_type.upper() in _SIMPLE_FENESTRATION:
-                    has_simple = True
-                elif ref.obj_type == "FenestrationSurface:Detailed":
-                    if getattr(ref, "outside_boundary_condition_object", None):
-                        continue
-                    wpoly = get_surface_coords(ref)
-                    if wpoly is None:
-                        continue
-                    wpoly = p.surf.zone_frame.poly_to_world(wpoly)
-                    w2d = _clean_poly([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
-                    if len(w2d) >= 3:
-                        polys.append(_ensure_ccw(w2d))
-            footprints[key] = (has_simple, polys)
-        return footprints[key]
-
+    cache: dict[int, _Openings] = {}
     kept: list[_Region] = []
     blocked: list[str] = []
     for r in regions:
         hit = False
         for side in (r.plus, r.minus):
-            has_simple, polys = openings(side)
+            key = id(side.surf.obj)
+            if key not in cache:
+                cache[key] = _openings(doc, side, frame, opts)
+            has_simple, polys = cache[key]
             if has_simple or any(_overlap_area(r.overlap, w) > opts.min_area for w in polys):
                 hit = True
                 if side.surf.obj.name not in blocked:
@@ -708,6 +706,31 @@ def _drop_fenestrated_regions(
         if not hit:
             kept.append(r)
     return kept, blocked
+
+
+_Openings = tuple[bool, list[Poly2D]]
+
+
+def _openings(doc: AnyIDFDocument, p: _ProjSurf, frame: _PlaneFrame, opts: MatchOptions) -> _Openings:
+    """Whether *p* hosts a simple window/door, and the projected outlines of its detailed fenestration."""
+    has_simple = False
+    polys: list[Poly2D] = []
+    for ref, field_name in doc.references.get_referencing_with_fields(p.surf.obj.name):
+        if field_name != "building_surface_name":
+            continue
+        if ref.obj_type.upper() in _SIMPLE_FENESTRATION:
+            has_simple = True
+            continue
+        if ref.obj_type != "FenestrationSurface:Detailed" or getattr(ref, "outside_boundary_condition_object", None):
+            continue
+        wpoly = get_surface_coords(ref)
+        if wpoly is None:
+            continue
+        wpoly = p.surf.zone_frame.poly_to_world(wpoly)
+        w2d = _clean_poly([frame.to_2d(v, opts.snap_tol) for v in wpoly.vertices])
+        if len(w2d) >= 3:
+            polys.append(_ensure_ccw(w2d))
+    return has_simple, polys
 
 
 def _intersection_parts(a: Poly2D, b: Poly2D) -> list[Poly2D]:
@@ -829,8 +852,6 @@ def _emit(
     for p in projected:
         sid = id(p.surf.obj)
         if sid not in names:
-            if sid not in conflicted and not any(f.kind == "matched" for f in frags_by_surf.get(sid, [])):
-                report.unmatched_exteriors += 1
             continue
         _emit_surface(doc, p, frags_by_surf[sid], names[sid], region_names, frame, opts, report)
 
