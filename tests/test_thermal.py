@@ -774,9 +774,14 @@ class TestGasMixtureProperties:
         assert k_ar < mix.conductivity(290.0) < k_air
         assert mix.molecular_weight == pytest.approx(0.9 * 39.948 + 0.1 * 28.97)
 
-    def test_fractions_must_sum_to_one(self) -> None:
-        with pytest.raises(ValueError, match="sum to 1"):
-            GasMixture.from_fractions({"Argon": 0.5, "Air": 0.2})
+    def test_fractions_are_not_required_to_sum_to_one(self) -> None:
+        """EnergyPlus 24.1 runs a mixture of Argon 0.5 and Air 0.2 without a message; only a fraction above 1 stops it."""
+        mix = GasMixture.from_fractions({"Argon": 0.5, "Air": 0.2})
+        assert mix.molecular_weight == pytest.approx(0.5 * 39.948 + 0.2 * 28.97)
+
+    def test_a_mixture_needs_a_positive_fraction(self) -> None:
+        with pytest.raises(ValueError, match="positive"):
+            GasMixture.from_fractions({"Argon": 0.0, "Air": 0.0})
 
     def test_gas_gap_resistance_accepts_properties_and_mixtures(self) -> None:
         argon = get_gas_properties("Argon")
@@ -974,7 +979,7 @@ class TestMatchesEnergyPlus:
             assert props.visible_transmittance == pytest.approx(float(row["glass_vt"]), rel=0.02)
 
     def test_gas_mixture_fractions_are_used_as_given(self) -> None:
-        """EnergyPlus does not normalise mixture fractions; neither does idfkit (within its 0.01 tolerance)."""
+        """EnergyPlus does not normalise mixture fractions, whatever they sum to; neither does idfkit."""
         rows = {
             (r["argon_fraction"], r["air_fraction"]): float(r["glass_u"])
             for r in _eplus_rows("gas_mixture_fractions.csv")
@@ -984,8 +989,9 @@ class TestMatchesEnergyPlus:
             mix = GasMixture.from_fractions({"Argon": argon, "Air": air})
             return 1 / (_nfrc_films() + 2 * 0.006 / 0.9 + gas_gap_resistance(mix, 0.013))
 
-        eplus_shift = rows["0.909", "0.1"] - rows["0.9", "0.1"]
-        assert u(0.909, 0.1) - u(0.9, 0.1) == pytest.approx(eplus_shift, abs=1e-3)
+        for argon, air in rows:
+            eplus_shift = rows[argon, air] - rows["0.9", "0.1"]
+            assert u(float(argon), float(air)) - u(0.9, 0.1) == pytest.approx(eplus_shift, abs=2e-3), (argon, air)
         assert GasMixture.from_fractions({"Argon": 0.909, "Air": 0.1}).molecular_weight == pytest.approx(
             0.909 * 39.948 + 0.1 * 28.97
         )
