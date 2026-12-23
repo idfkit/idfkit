@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .._idf_encoding import decode_engine_text, read_engine_text
 from ..exceptions import OutputNotFoundError, SimulationError
 from .parsers.err import ErrorMessage, ErrorReport
 
@@ -487,11 +488,8 @@ class SimulationResult:
             report = _refusal_report(self.refusal, cancelled=self.cancelled)
         elif err is None:
             report = ErrorReport.missing()
-        elif self.fs is not None:
-            text = self.fs.read_text(str(err), encoding="latin-1")
-            report = ErrorReport.from_string(text)
         else:
-            report = ErrorReport.from_file(err)
+            report = ErrorReport.from_string(self._read_text(err))
         object.__setattr__(self, "_cached_errors", report)
         return report
 
@@ -546,20 +544,14 @@ class SimulationResult:
         if rdd is None:
             raise self._missing_output("variables")
 
-        if self.fs is not None:
-            from .parsers.rdd import parse_mdd, parse_rdd
+        from .outputs import OutputVariableIndex as _OutputVariableIndex
+        from .parsers.rdd import parse_mdd, parse_rdd
 
-            rdd_text = self.fs.read_text(str(rdd), encoding="latin-1")
-            variables = parse_rdd(rdd_text)
-            mdd = self.mdd_path
-            meters = parse_mdd(self.fs.read_text(str(mdd), encoding="latin-1")) if mdd is not None else ()
-            from .outputs import OutputVariableIndex as _OutputVariableIndex
-
-            result: OutputVariableIndex = _OutputVariableIndex(variables=variables, meters=meters)
-        else:
-            from .outputs import OutputVariableIndex as _OutputVariableIndex
-
-            result = _OutputVariableIndex.from_files(rdd, self.mdd_path)
+        mdd = self.mdd_path
+        result: OutputVariableIndex = _OutputVariableIndex(
+            variables=parse_rdd(self._read_text(rdd)),
+            meters=() if mdd is None else parse_mdd(self._read_text(mdd)),
+        )
         object.__setattr__(self, "_cached_variables", result)
         return result
 
@@ -583,11 +575,7 @@ class SimulationResult:
             raise self._missing_output("csv")
         from .parsers.csv import CSVResult as _CSVResult
 
-        if self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
-            result: CSVResult = _CSVResult.from_string(text)
-        else:
-            result = _CSVResult.from_file(path)
+        result: CSVResult = _CSVResult.from_string(self._read_text(path))
         object.__setattr__(self, "_cached_csv", result)
         return result
 
@@ -611,11 +599,7 @@ class SimulationResult:
             raise self._missing_output("html")
         from .parsers.html import HTMLResult as _HTMLResult
 
-        if self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
-            result: HTMLResult = _HTMLResult.from_string(text)
-        else:
-            result = _HTMLResult.from_file(path)
+        result: HTMLResult = _HTMLResult.from_string(self._read_text(path))
         object.__setattr__(self, "_cached_html", result)
         return result
 
@@ -714,6 +698,18 @@ class SimulationResult:
         """Path to the .mdd output file, if present."""
         return self._find_output_file(".mdd")
 
+    def _read_text(self, path: Path) -> str:
+        """The text of an output file, from [fs][] or the local disk."""
+        if self.fs is not None:
+            return decode_engine_text(self.fs.read_bytes(str(path)))
+        return read_engine_text(path)
+
+    async def _async_read_text(self, path: Path) -> str:
+        """Async counterpart to `_read_text`, reading from *async_fs* when there is one."""
+        if self.async_fs is not None:
+            return decode_engine_text(await self.async_fs.read_bytes(str(path)))
+        return self._read_text(path)
+
     def _find_output_file(self, suffix: str, *, table: bool = False) -> Path | None:
         """Find an output file by suffix.
 
@@ -792,14 +788,8 @@ class SimulationResult:
             report = _refusal_report(self.refusal, cancelled=self.cancelled)
         elif err is None:
             report = ErrorReport.missing()
-        elif self.async_fs is not None:
-            text = await self.async_fs.read_text(str(err), encoding="latin-1")
-            report = ErrorReport.from_string(text)
-        elif self.fs is not None:
-            text = self.fs.read_text(str(err), encoding="latin-1")
-            report = ErrorReport.from_string(text)
         else:
-            report = ErrorReport.from_file(err)
+            report = ErrorReport.from_string(await self._async_read_text(err))
         object.__setattr__(self, "_cached_errors", report)
         return report
 
@@ -862,30 +852,14 @@ class SimulationResult:
         if rdd is None:
             raise await self._async_missing_output("variables")
 
-        if self.async_fs is not None:
-            from .parsers.rdd import parse_mdd, parse_rdd
+        from .outputs import OutputVariableIndex as _OutputVariableIndex
+        from .parsers.rdd import parse_mdd, parse_rdd
 
-            rdd_text = await self.async_fs.read_text(str(rdd), encoding="latin-1")
-            variables = parse_rdd(rdd_text)
-            mdd = await self._async_find_output_file(".mdd")
-            meters = parse_mdd(await self.async_fs.read_text(str(mdd), encoding="latin-1")) if mdd is not None else ()
-            from .outputs import OutputVariableIndex as _OutputVariableIndex
-
-            result: OutputVariableIndex = _OutputVariableIndex(variables=variables, meters=meters)
-        elif self.fs is not None:
-            from .parsers.rdd import parse_mdd, parse_rdd
-
-            rdd_text = self.fs.read_text(str(rdd), encoding="latin-1")
-            variables = parse_rdd(rdd_text)
-            mdd = self._find_output_file(".mdd")
-            meters = parse_mdd(self.fs.read_text(str(mdd), encoding="latin-1")) if mdd is not None else ()
-            from .outputs import OutputVariableIndex as _OutputVariableIndex
-
-            result = _OutputVariableIndex(variables=variables, meters=meters)
-        else:
-            from .outputs import OutputVariableIndex as _OutputVariableIndex
-
-            result = _OutputVariableIndex.from_files(rdd, self.mdd_path)
+        mdd = await self._async_find_output_file(".mdd")
+        result: OutputVariableIndex = _OutputVariableIndex(
+            variables=parse_rdd(await self._async_read_text(rdd)),
+            meters=() if mdd is None else parse_mdd(await self._async_read_text(mdd)),
+        )
         object.__setattr__(self, "_cached_variables", result)
         return result
 
@@ -911,14 +885,7 @@ class SimulationResult:
             raise await self._async_missing_output("csv")
         from .parsers.csv import CSVResult as _CSVResult
 
-        if self.async_fs is not None:
-            text = await self.async_fs.read_text(str(path), encoding="latin-1")
-            result: CSVResult = _CSVResult.from_string(text)
-        elif self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
-            result = _CSVResult.from_string(text)
-        else:
-            result = _CSVResult.from_file(path)
+        result: CSVResult = _CSVResult.from_string(await self._async_read_text(path))
         object.__setattr__(self, "_cached_csv", result)
         return result
 
@@ -946,14 +913,7 @@ class SimulationResult:
             raise await self._async_missing_output("html")
         from .parsers.html import HTMLResult as _HTMLResult
 
-        if self.async_fs is not None:
-            text = await self.async_fs.read_text(str(path), encoding="latin-1")
-            result: HTMLResult = _HTMLResult.from_string(text)
-        elif self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
-            result = _HTMLResult.from_string(text)
-        else:
-            result = _HTMLResult.from_file(path)
+        result: HTMLResult = _HTMLResult.from_string(await self._async_read_text(path))
         object.__setattr__(self, "_cached_html", result)
         return result
 

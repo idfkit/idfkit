@@ -104,6 +104,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from .._idf_encoding import ENGINE_ENCODING, read_engine_text
 from ..exceptions import ExpandObjectsError
 from ._cancel import run_process
 from .config import EnergyPlusConfig, find_energyplus
@@ -352,7 +353,7 @@ def _check_for_fatal_preprocessor_message(
     is not a reliable indicator of failure.  A *Fatal* severity means the
     preprocessor could not produce valid results, and EnergyPlus stops on it.
     """
-    fatal = _fatal_preprocessor_messages(output_path.read_text(encoding="latin-1"))
+    fatal = _fatal_preprocessor_messages(read_engine_text(output_path))
     if fatal:
         message = "; ".join(text for _, text in fatal)
         msg = f"{label} reported a fatal error: {message}"
@@ -401,11 +402,10 @@ def _prepare_run_dir(model: AnyIDFDocument, *, weather: str | Path | None = None
     If *weather* is provided it is copied into the directory as ``in.epw``
     (the filename the EnergyPlus preprocessors expect).
     """
-    from .._idf_encoding import source_encoding
-    from ..writers import save_idf
+    from ..writers import save_engine_idf
 
     run_dir = Path(tempfile.mkdtemp(prefix="idfkit_expand_"))
-    save_idf(model, run_dir / "in.idf", encoding=source_encoding(model, bom=False))
+    save_engine_idf(model, run_dir / "in.idf")
     if weather is not None:
         weather = Path(weather)
         if not weather.is_file():
@@ -419,9 +419,13 @@ def _parse_expanded(run_dir: Path, model: _DocT) -> _DocT:
     """Parse the ``expanded.idf`` in *run_dir*, which the preprocessors wrote from *model*."""
     from ..idf_parser import parse_idf
 
+    expanded = run_dir / "expanded.idf"
+    # ExpandObjects cuts a long name at 100 bytes in some objects it writes, which can be the middle
+    # of a character. parse_idf would then read the whole file as latin-1 and garble every name in it.
+    expanded.write_text(read_engine_text(expanded), encoding=ENGINE_ENCODING)
     # The file carries the model's version line, so the result has the model's version. Strictness
     # is not in the file, so it is carried over, as model.copy() does when there is nothing to expand.
-    doc = parse_idf(run_dir / "expanded.idf", strict=model.strict, normalize_choices=model.normalize_choices)
+    doc = parse_idf(expanded, strict=model.strict, normalize_choices=model.normalize_choices)
     # parse_idf records the scratch file as the document's filepath, and *run_dir* is deleted as
     # soon as the caller returns. See _detached_copy for why the result has no filepath at all.
     doc.filepath = None
@@ -442,9 +446,8 @@ def _detached_copy(model: _DocT) -> _DocT:
 
 def _append_file(target: Path, source: Path) -> None:
     """Append the contents of *source* to *target*."""
-    with open(target, "a", encoding="latin-1") as dst, open(source, encoding="latin-1") as src:
-        dst.write("\n")
-        dst.write(src.read())
+    with target.open("ab") as dst:
+        dst.write(b"\n" + source.read_bytes())
 
 
 # ---------------------------------------------------------------------------

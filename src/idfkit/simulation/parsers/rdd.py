@@ -11,6 +11,8 @@ import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..._idf_encoding import read_engine_text
+
 __all__ = [
     "DictionaryParseWarning",
     "OutputMeter",
@@ -221,7 +223,7 @@ def parse_rdd_file(path: str | Path) -> tuple[OutputVariable, ...]:
     Returns:
         Tuple of parsed OutputVariable entries.
     """
-    text = Path(path).read_text(encoding="latin-1")
+    text = read_engine_text(path)
     return parse_rdd(text)
 
 
@@ -293,5 +295,5 @@ def parse_mdd_file(path: str | Path) -> tuple[OutputMeter, ...]:
     Returns:
         Tuple of parsed OutputMeter entries.
     """
-    text = Path(path).read_text(encoding="latin-1")
+    text = read_engine_text(path)
     return parse_mdd(text)

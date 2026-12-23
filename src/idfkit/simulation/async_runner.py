@@ -405,10 +405,9 @@ async def _simulate_local(
             run_dir = run_dir_guard.prepare(local_output_dir, weather_path)
             idf_path = run_dir / "model.idf"
 
-            from .._idf_encoding import source_encoding
-            from ..writers import save_idf
+            from ..writers import save_engine_idf
 
-            save_idf(sim_model, idf_path, encoding=source_encoding(sim_model, bom=False))
+            save_engine_idf(sim_model, idf_path)
 
             cmd = build_command(
                 config=config,

@@ -199,11 +199,12 @@ async def _run_chain_async(
     use_cache: bool = True,
 ) -> MigrationReport[AnyIDFDocument[bool]]:
     """Drive every step in *chain* through an async migrator."""
-    from ..writers import save_idf
+    from .._idf_encoding import ENGINE_ENCODING
+    from ..writers import save_engine_idf
 
     initial_idf = work_root / "step_0_input.idf"
-    await asyncio.to_thread(save_idf, model, initial_idf)
-    input_text = await asyncio.to_thread(initial_idf.read_text, "latin-1")
+    await asyncio.to_thread(save_engine_idf, model, initial_idf)
+    input_text = await asyncio.to_thread(initial_idf.read_text, ENGINE_ENCODING)
 
     key = migration_cache.cache_key(input_text, chain, migrator) if use_cache else None
     if key is None:
@@ -231,7 +232,7 @@ async def _run_chain_async(
         ),
     )
     final_idf = work_root / "migrated.idf"
-    await asyncio.to_thread(final_idf.write_text, final_text, "latin-1")
+    await asyncio.to_thread(final_idf.write_text, final_text, ENGINE_ENCODING)
     migrated = await asyncio.to_thread(
         parse_migrated_idf,
         final_idf,

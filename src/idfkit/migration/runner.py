@@ -236,13 +236,12 @@ def _run_chain(
     On failure, raises [MigrationError][idfkit.exceptions.MigrationError] carrying the
     prefix of successfully-completed steps.
     """
-    from .._idf_encoding import source_encoding
-    from ..writers import save_idf
+    from .._idf_encoding import ENGINE_ENCODING
+    from ..writers import save_engine_idf
 
     initial_idf = work_root / "step_0_input.idf"
-    # The Transition programs report a byte-order mark on the first line as a severe error.
-    save_idf(model, initial_idf, encoding=source_encoding(model, bom=False))
-    input_text = initial_idf.read_text(encoding="latin-1")
+    save_engine_idf(model, initial_idf)
+    input_text = initial_idf.read_text(encoding=ENGINE_ENCODING)
 
     key = migration_cache.cache_key(input_text, chain, migrator) if use_cache else None
     if key is None:
@@ -270,7 +269,7 @@ def _run_chain(
         ),
     )
     final_idf = work_root / "migrated.idf"
-    final_idf.write_text(final_text, encoding="latin-1")
+    final_idf.write_text(final_text, encoding=ENGINE_ENCODING)
     migrated = parse_migrated_idf(
         final_idf, version=target, strict=model.strict, normalize_choices=model.normalize_choices
     )

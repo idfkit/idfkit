@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from ._caller import first_caller_outside_idfkit
 from ._finite import non_finite_fields, non_finite_message
-from ._idf_encoding import source_encoding, source_newline
+from ._idf_encoding import ENGINE_ENCODING, is_utf8, misread_bom, source_encoding, source_newline
 from .exceptions import DuplicateObjectError, FormattingLossWarning
 from .objects import is_blank_slot
 
@@ -387,8 +387,10 @@ def save_idf(
         doc: The document to save.
         path: Output path.
         encoding: Output encoding. ``None`` (the default) writes the encoding the document's IDF
-            file was read in (UTF-8 or latin-1), and latin-1 for a document not read from an IDF
-            file. A byte-order mark the file had is written back only by a lossless rewrite.
+            file was read in (UTF-8 or latin-1), and UTF-8 for a document not read from an IDF
+            file. EnergyPlus refuses a non-ASCII name in latin-1, so pass ``"utf-8"`` to run a
+            latin-1 model outside [simulate][idfkit.simulation.runner.simulate], which always
+            writes UTF-8. A byte-order mark the file had is written back only by a lossless rewrite.
         output_type: Output formatting mode, as for
             [write_idf][idfkit.writers.write_idf].
         preserve_formatting: Lossless output control, as for
@@ -461,13 +463,23 @@ def save_idf(
     if encoding is None:
         # A byte-order mark the source had is part of its text, so only a lossless rewrite keeps it.
         encoding = source_encoding(doc, bom=lossless)
+    elif lossless and is_utf8(encoding):
+        content = content.removeprefix(misread_bom(doc))
     # A lossless rewrite is already in the source's line endings, and is written exactly as it is.
     if newline is not None or not lossless:
         content = _with_newline(content.replace("\r\n", "\n"), newline or source_newline(doc) or os.linesep)
-    # newline="" writes the text as it is: Python's own translation would turn a CRLF into CR CR LF.
-    with open(path, "w", encoding=encoding, newline="") as f:
-        f.write(content)
+    # Encoded before the file is opened: a name the encoding cannot hold must not leave *path* empty.
+    # Written as bytes, as Python's newline translation would turn a CRLF into CR CR LF.
+    path.write_bytes(content.encode(encoding))
     logger.info("Wrote IDF (%d objects) to %s", len(doc), path)
+
+
+def save_engine_idf(doc: AnyIDFDocument[bool], path: Path) -> None:
+    """Write *doc* to *path* for an EnergyPlus program to read, in UTF-8 whatever it was read from.
+
+    Never with a byte-order mark, which the Transition programs report as a severe error.
+    """
+    save_idf(doc, path, encoding=ENGINE_ENCODING)
 
 
 #: A line holding a comment someone wrote: a ``!`` not followed by ``-``. ``!-`` field labels are
@@ -1189,14 +1201,14 @@ class IDFWriter:
         Args:
             filepath: Output path.
             encoding: Output encoding. ``None`` (the default) writes the encoding the document's
-                IDF file was read in, without a byte-order mark, and latin-1 for a document not
+                IDF file was read in, without a byte-order mark, and UTF-8 for a document not
                 read from an IDF file.
         """
         content = _with_newline(self.to_string(), source_newline(self._doc) or os.linesep)
         if encoding is None:
             encoding = source_encoding(self._doc, bom=False)
-        with open(filepath, "w", encoding=encoding, newline="") as f:
-            f.write(content)
+        # Encoded before the file is opened, as in save_idf.
+        Path(filepath).write_bytes(content.encode(encoding))
 
 
 #: Keyword spellings applied to a field that has no choice table of its own.

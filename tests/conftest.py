@@ -6,6 +6,7 @@ import fnmatch
 import functools
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from _energyplus_guard import ENV_VAR as _ENERGYPLUS_VERSION_ENV_VAR
 from _energyplus_guard import energyplus_requirement_error
 
 from idfkit import IDFDocument, new_document
+from idfkit.migration.protocol import MigrationStepResult
 from idfkit.objects import IDFObject
 from idfkit.references import ReferenceGraph
 from idfkit.schema import EpJSONSchema, get_schema
@@ -166,6 +168,40 @@ def fixed_vertices(*vertices: tuple[float, float, float]) -> dict[str, float]:
         for i, vertex in enumerate(vertices, 1)
         for axis, value in zip("xyz", vertex, strict=True)
     }
+
+
+class TextMigrator:
+    """A backend that claims success and returns ``text_fn(idf_text)``, whatever that holds."""
+
+    def __init__(self, text_fn: Callable[[str], str]) -> None:
+        self._text_fn = text_fn
+
+    def migrate_step(
+        self,
+        idf_text: str,
+        from_version: tuple[int, int, int],
+        to_version: tuple[int, int, int],
+        *,
+        work_dir: Path,
+    ) -> MigrationStepResult:
+        return MigrationStepResult(idf_text=self._text_fn(idf_text))
+
+
+class AsyncTextMigrator:
+    """An async backend that claims success and returns ``text_fn(idf_text)``, whatever that holds."""
+
+    def __init__(self, text_fn: Callable[[str], str]) -> None:
+        self._text_fn = text_fn
+
+    async def migrate_step(
+        self,
+        idf_text: str,
+        from_version: tuple[int, int, int],
+        to_version: tuple[int, int, int],
+        *,
+        work_dir: Path,
+    ) -> MigrationStepResult:
+        return MigrationStepResult(idf_text=self._text_fn(idf_text))
 
 
 class InMemoryFileSystem:

@@ -20,6 +20,8 @@ from collections.abc import Iterator, Sequence
 from contextvars import ContextVar
 from pathlib import Path
 
+from .._idf_encoding import ENGINE_ENCODING
+
 _active_group: ContextVar[ProcessGroup | None] = ContextVar("idfkit_simulation_process_group", default=None)
 
 
@@ -99,7 +101,9 @@ def run_process(cmd: Sequence[str], *, cwd: Path, timeout: float) -> subprocess.
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            # Named, as the locale's codec (cp1252 on Windows) can refuse the UTF-8 names echoed here.
+            encoding=ENGINE_ENCODING,
+            errors="replace",
             cwd=str(cwd),
         ) as proc,
         tracked(proc),

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from conftest import TextMigrator
 
 from idfkit import IDFDocument, load_idf, new_document
 from idfkit.exceptions import MigrationError, UnsupportedVersionError
@@ -42,23 +42,6 @@ class _StubMigrator:
             stdout="ok",
             stderr="",
         )
-
-
-class _TextMigrator:
-    """A backend that claims success and returns ``text_fn(idf_text)``, whatever that holds."""
-
-    def __init__(self, text_fn: Callable[[str], str]) -> None:
-        self._text_fn = text_fn
-
-    def migrate_step(
-        self,
-        idf_text: str,
-        from_version: tuple[int, int, int],
-        to_version: tuple[int, int, int],
-        *,
-        work_dir: Path,
-    ) -> MigrationStepResult:
-        return MigrationStepResult(idf_text=self._text_fn(idf_text))
 
 
 def test_noop_returns_trivial_report() -> None:
@@ -396,7 +379,7 @@ def test_step_returning_its_input_unchanged_raises() -> None:
     doc = new_document(version=(24, 1, 0))
     doc.add("Zone", "Office")
     with pytest.raises(MigrationError, match=r"emitted Version 24\.1") as exc_info:
-        migrate(doc, target_version=(25, 1, 0), migrator=_TextMigrator(lambda text: text), cache=False)
+        migrate(doc, target_version=(25, 1, 0), migrator=TextMigrator(lambda text: text), cache=False)
     error = exc_info.value
     assert (error.from_version, error.to_version) == ((24, 1, 0), (24, 2, 0))
     assert error.completed_steps == ()
@@ -416,14 +399,14 @@ def test_step_emitting_no_version_object_raises() -> None:
     doc = new_document(version=(24, 1, 0))
     doc.add("Zone", "Office")
     with pytest.raises(MigrationError, match="no Version object"):
-        migrate(doc, target_version=(24, 2, 0), migrator=_TextMigrator(lambda _: "Zone,Office;\n"), cache=False)
+        migrate(doc, target_version=(24, 2, 0), migrator=TextMigrator(lambda _: "Zone,Office;\n"), cache=False)
 
 
 def test_summary_reports_object_types_a_step_dropped() -> None:
     doc = new_document(version=(24, 1, 0))
     doc.add("Zone", "Office")
     report = migrate(
-        doc, target_version=(24, 2, 0), migrator=_TextMigrator(lambda _: "Version,24.2;\nBuilding,B;\n"), cache=False
+        doc, target_version=(24, 2, 0), migrator=TextMigrator(lambda _: "Version,24.2;\nBuilding,B;\n"), cache=False
     )
     assert "Zone" in report.diff.removed_object_types
     assert "- object types: " in report.summary()

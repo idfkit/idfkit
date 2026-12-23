@@ -80,7 +80,7 @@ save_idf(doc, "out.idf")
 
 
 # --8<-- [start:mistake-encoding-good]
-save_idf(doc, "out.idf")  # latin-1
+save_idf(doc, "out.idf")  # UTF-8, unless the model was read from a latin-1 file
 # --8<-- [end:mistake-encoding-good]
 
 

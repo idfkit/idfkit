@@ -167,8 +167,8 @@ def test_cst_node_creation() -> None:
 
     cst = DocumentCST()
     assert cst.nodes == []
-    assert cst.encoding == "latin-1"
+    assert cst.encoding == "utf-8"
 
-    cst2 = DocumentCST(nodes=[node], encoding="utf-8")
+    cst2 = DocumentCST(nodes=[node], encoding="latin-1")
     assert len(cst2.nodes) == 1
-    assert cst2.encoding == "utf-8"
+    assert cst2.encoding == "latin-1"

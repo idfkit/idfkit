@@ -11,7 +11,6 @@ Features:
 
 from __future__ import annotations
 
-import codecs
 import logging
 import mmap
 import re
@@ -23,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, cast
 
 from ._caller import first_caller_outside_idfkit
+from ._idf_encoding import is_utf8
 from .cst import CSTNode, DocumentCST
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import (
@@ -96,32 +96,25 @@ def _search_version(content: bytes) -> re.Match[bytes] | None:
     return _VERSION_PATTERN.search(_COMMENT_PATTERN.sub(b"", content))
 
 
-def _is_utf8(name: str) -> bool:
-    """Whether the codec *name* is UTF-8, with or without the byte-order mark."""
-    return codecs.lookup(name).name in ("utf-8", "utf-8-sig")
-
-
 def _resolve_encoding(content: bytes, requested: str | None) -> tuple[bytes, str, str]:
     """The text of an IDF file, the codec to decode it with, and the codec to write it back with.
 
-    With no *requested* codec, the file is read as UTF-8 when its bytes are valid UTF-8 and hold
-    more than ASCII, and as latin-1 otherwise, which is what EnergyPlus writes. A leading UTF-8
-    byte-order mark is dropped from the text and remembered in the write codec (``utf-8-sig``), so
-    a lossless round trip writes it back. A *requested* codec is used as given, except that a UTF-8
-    one (``utf-8`` or ``utf-8-sig``) drops a mark the file has and writes one back only then.
+    With no *requested* codec, the file is read as UTF-8 when its bytes are valid UTF-8, as an
+    all-ASCII file is, and as latin-1 otherwise. A leading UTF-8 byte-order mark is dropped from the
+    text and remembered in the write codec (``utf-8-sig``), so a lossless round trip writes it back.
+    A *requested* codec is used as given, except that a UTF-8 one (``utf-8`` or ``utf-8-sig``) drops
+    a mark the file has and writes one back only then.
     """
     has_bom = content.startswith(_UTF8_BOM)
     if requested is None:
         if has_bom:
             return content[len(_UTF8_BOM) :], "utf-8", "utf-8-sig"
-        if content.isascii():
-            return content, "latin-1", "latin-1"
         try:
             content.decode("utf-8")
         except UnicodeDecodeError:
             return content, "latin-1", "latin-1"
         return content, "utf-8", "utf-8"
-    if _is_utf8(requested):
+    if is_utf8(requested):
         # The mark is written back only when the file had one, whichever UTF-8 codec was named.
         if has_bom:
             return content[len(_UTF8_BOM) :], "utf-8", "utf-8-sig"

@@ -35,6 +35,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from ..._idf_encoding import decode_engine_line
 from ...exceptions import ResultLookupError
 from ._lookup import for_key, listing, resolve_series
 from ._timeutil import FREQUENCY_MAP, REFERENCE_YEAR, make_timestamp, summarize_series
@@ -231,7 +232,7 @@ def _parse_dictionary(data: bytes) -> tuple[str, dict[int, ESOVariable], int]:
     program_version = ""
     by_id: dict[int, ESOVariable] = {}
     for raw in header.split(b"\n"):
-        line = raw.decode("latin-1").strip()
+        line = decode_engine_line(raw).strip()
         if not line:
             continue
         if line.startswith("Program Version"):
@@ -298,9 +299,9 @@ def _parse_environment(index: int, fields: list[bytes]) -> ESOEnvironment:
         longitude = float(fields[-3])
         time_zone = float(fields[-2])
         elevation = float(fields[-1])
-        title = b",".join(fields[1:-4]).decode("latin-1").strip()
+        title = decode_engine_line(b",".join(fields[1:-4])).strip()
     except (ValueError, IndexError):
-        title = b",".join(fields[1:]).decode("latin-1").strip()
+        title = decode_engine_line(b",".join(fields[1:])).strip()
         latitude = longitude = time_zone = elevation = 0.0
     return ESOEnvironment(index, title, latitude, longitude, time_zone, elevation)
 
@@ -372,7 +373,7 @@ class ESOResult:
     @classmethod
     def from_string(cls, text: str, *, eager: bool = False) -> ESOResult:
         """Parse ESO/MTR content from a string."""
-        return cls(text.encode("latin-1"), eager=eager)
+        return cls(text.encode("utf-8"), eager=eager)
 
     @property
     def environments(self) -> tuple[ESOEnvironment, ...]:

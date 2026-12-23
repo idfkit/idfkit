@@ -18,6 +18,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from .._idf_encoding import ENGINE_ENCODING, read_engine_text
 from ..exceptions import MigrationError
 from .protocol import MigrationStepResult
 from .subprocess_backend import (
@@ -71,7 +72,7 @@ class AsyncSubprocessMigrator:
         await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
         await asyncio.to_thread(stage_transition_files, self.version_updater_dir, work_dir)
         input_idf = work_dir / "in.idf"
-        await asyncio.to_thread(input_idf.write_text, idf_text, "latin-1")
+        await asyncio.to_thread(input_idf.write_text, idf_text, ENGINE_ENCODING)
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -136,7 +137,7 @@ class AsyncSubprocessMigrator:
             )
 
         warn_on_missing_companions(stdout, from_version, to_version)
-        migrated_text = await asyncio.to_thread(input_idf.read_text, "latin-1")
+        migrated_text = await asyncio.to_thread(read_engine_text, input_idf)
         audit_text = await asyncio.to_thread(collect_audit_text, work_dir)
         return MigrationStepResult(
             idf_text=migrated_text,

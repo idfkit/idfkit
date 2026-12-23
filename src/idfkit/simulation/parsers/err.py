@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..._idf_encoding import read_engine_text
+
 __all__ = [
     "ErrorMessage",
     "ErrorReport",
@@ -168,7 +170,7 @@ class ErrorReport:
         Returns:
             Parsed ErrorReport.
         """
-        text = Path(path).read_text(encoding="latin-1")
+        text = read_engine_text(path)
         return _parse_err(text)
 
     @classmethod
