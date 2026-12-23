@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import itertools
 import math
+import random
 from collections.abc import Callable
 from typing import ClassVar
 
 import pytest
 
-from idfkit import IDFDocument, IDFObject, new_document
+from idfkit import IDFDocument, IDFObject, new_document, zoning
+from idfkit._straight_skeleton import SkeletonError
 from idfkit.geometry import (
     _point_in_polygon_2d,  # pyright: ignore[reportPrivateUsage]
     calculate_surface_area,
@@ -17,14 +19,16 @@ from idfkit.geometry import (
     polygon_area_2d,
 )
 from idfkit.zoning import (
+    _GEOMETRY_TOL,
     ASHRAE_PERIMETER_DEPTH,
     ZonedBlock,
     ZoneFootprint,
     ZoningScheme,
     _classify_edge_orientation,
-    _core_perimeter_quads,
-    _inset_polygon_2d,
+    _core_perimeter_skeleton,
+    _perimeter_suffixes,
     _polygon_area_signed,
+    _polygon_is_simple,
     _split_core_perimeter,
     create_block,
     create_courtyard_block,
@@ -39,6 +43,145 @@ from idfkit.zoning import (
 )
 
 _TOL = 1e-4
+
+
+# -------------------------------------------------------------------------
+# Reference: CORE_PERIMETER as it was before the straight skeleton (idfkit 1.4 + #375),
+# frozen here so the skeleton is checked to give these zone coordinates bit for bit
+# wherever this split succeeds.  Do not edit.  It still calls the live naming and
+# simplicity helpers of idfkit.zoning: they decide names and whether it splits, never
+# a coordinate.
+# -------------------------------------------------------------------------
+
+
+def _ref_offset_edge(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    dist: float,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Offset a directed edge inward (to the left) by *dist*."""
+    dx = p2[0] - p1[0]
+    dy = p2[1] - p1[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-12:
+        return p1, p2
+    # Inward normal (left of travel direction)
+    nx = -dy / length * dist
+    ny = dx / length * dist
+    return (p1[0] + nx, p1[1] + ny), (p2[0] + nx, p2[1] + ny)
+
+
+def _ref_line_intersection(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+) -> tuple[float, float] | None:
+    """Intersection of infinite lines through (a1,a2) and (b1,b2)."""
+    d1x = a2[0] - a1[0]
+    d1y = a2[1] - a1[1]
+    d2x = b2[0] - b1[0]
+    d2y = b2[1] - b1[1]
+    denom = d1x * d2y - d1y * d2x
+    if abs(denom) < 1e-12:
+        return None  # parallel
+    t = ((b1[0] - a1[0]) * d2y - (b1[1] - a1[1]) * d2x) / denom
+    return (a1[0] + t * d1x, a1[1] + t * d1y)
+
+
+def _ref_inset(
+    footprint: list[tuple[float, float]],
+    depth: float,
+) -> list[tuple[float, float]] | None:
+    """Offset a simple CCW polygon inward by *depth*, vertex for vertex.
+
+    Each edge moves inward by *depth* and consecutive offset lines are
+    intersected, so the result has one vertex, and one edge, per input
+    vertex and edge; a vertex between two collinear edges moves straight
+    in along their shared normal.  Returns ``None`` unless that is one simple
+    counter-clockwise polygon whose every edge is at least
+    ``_GEOMETRY_TOL`` long and runs the same way as its input edge: a wing
+    narrower than ``2 * depth`` reverses its edges, and a core that
+    splits in two or pinches crosses or touches itself.
+    """
+    n = len(footprint)
+    if n < 3:
+        return None
+
+    # Offset each edge inward
+    offset_edges: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for i in range(n):
+        p1 = footprint[i]
+        p2 = footprint[(i + 1) % n]
+        offset_edges.append(_ref_offset_edge(p1, p2, depth))
+
+    # Intersect consecutive offset edges to find inner vertices
+    inner: list[tuple[float, float]] = []
+    for i in range(n):
+        prev = (i - 1) % n
+        pt = _ref_line_intersection(
+            offset_edges[prev][0],
+            offset_edges[prev][1],
+            offset_edges[i][0],
+            offset_edges[i][1],
+        )
+        if pt is None:
+            # Parallel neighbours: collinear edges running the same way share one offset
+            # line, so the vertex between them moves straight in.  Anything else (a
+            # zero-length edge, or an edge doubling back on the previous one) is degenerate.
+            (a1, a2), (b1, b2) = offset_edges[prev], offset_edges[i]
+            if (a2[0] - a1[0]) * (b2[0] - b1[0]) + (a2[1] - a1[1]) * (b2[1] - b1[1]) <= 0:
+                return None
+            pt = b1
+        inner.append(pt)
+
+    if _polygon_area_signed(inner) < _GEOMETRY_TOL**2:
+        return None  # collapsed or inside out
+    for i in range(n):
+        j = (i + 1) % n
+        ox, oy = footprint[j][0] - footprint[i][0], footprint[j][1] - footprint[i][1]
+        ix, iy = inner[j][0] - inner[i][0], inner[j][1] - inner[i][1]
+        if math.hypot(ix, iy) < _GEOMETRY_TOL or ox * ix + oy * iy <= 0:
+            return None  # edge vanished or reversed
+    if not _polygon_is_simple(inner, _GEOMETRY_TOL):
+        return None  # core split, pinched or folded
+    return inner
+
+
+def _reference_quad_split(
+    footprint: list[tuple[float, float]],
+    depth: float,
+) -> list[ZoneFootprint] | None:
+    """Split a footprint into one perimeter quad per edge plus a core.
+
+    The core is the footprint offset inward by *depth*
+    (``_ref_inset``); each footprint edge and the matching core
+    edge bound one perimeter quad.  *footprint* must be simple
+    (``_split_core_perimeter`` checks); returns ``None`` if the core is not
+    one simple polygon.
+
+    That is enough for the zones to tile the footprint exactly, convex or
+    not.  Each core edge lies on its footprint edge's inward offset line
+    and runs the same way, so each quad is a trapezoid: simple and
+    counter-clockwise.  The footprint's boundary minus the core's equals
+    the sum of the quads' boundaries (the connecting edges cancel), so at
+    every point the footprint's winding number minus the core's equals the
+    sum of the quads'.  All of them are 0 or 1, so the core lies inside the
+    footprint and the quads cover the rest exactly once.
+    """
+    if not _polygon_is_simple(footprint, _GEOMETRY_TOL):
+        return None
+    inner = _ref_inset(footprint, depth)
+    if inner is None:
+        return None
+
+    n = len(footprint)
+    zones = [
+        ZoneFootprint(suffix, [footprint[i], footprint[(i + 1) % n], inner[(i + 1) % n], inner[i]])
+        for i, suffix in enumerate(_perimeter_suffixes(footprint))
+    ]
+    zones.append(ZoneFootprint("Core", inner))
+    return zones
 
 
 def _close(a: float, b: float, tol: float = _TOL) -> bool:
@@ -243,26 +386,6 @@ class TestPolygonUtils:
         area = _polygon_area_signed(footprint_rectangle(10, 5))
         assert _close(area, 50.0)
 
-    def test_inset_polygon_square(self) -> None:
-        fp = footprint_rectangle(20, 20)
-        inner = _inset_polygon_2d(fp, 3)
-        assert inner is not None
-        assert len(inner) == 4
-        inner_area = abs(_polygon_area_signed(inner))
-        assert _close(inner_area, 14 * 14)  # (20-2*3)^2 = 196
-
-    def test_inset_polygon_too_deep_returns_none(self) -> None:
-        fp = footprint_rectangle(10, 10)
-        # Inset by exactly half the width → collapsed to a point
-        assert _inset_polygon_2d(fp, 5) is None
-
-    def test_inset_polygon_exceeds_half_still_has_area(self) -> None:
-        """An inset slightly less than half produces a tiny but valid polygon."""
-        fp = footprint_rectangle(10, 10)
-        inner = _inset_polygon_2d(fp, 4.9)
-        assert inner is not None
-        assert abs(_polygon_area_signed(inner)) > 0
-
     def test_classify_edge_south(self) -> None:
         # Edge from (0,0) to (10,0): travels east, outward normal is south
         assert _classify_edge_orientation((0, 0), (10, 0)) == "South"
@@ -297,6 +420,17 @@ class TestSplitCorePerimeter:
         assert any("North" in s for s in suffixes)
         assert any("West" in s for s in suffixes)
 
+    def test_no_core_at_half_the_width(self) -> None:
+        """Inset by exactly half the width: the core collapses to a point, so there is none."""
+        zones = _split_core_perimeter(footprint_rectangle(10, 10), 5)
+        assert [z.name_suffix for z in zones if z.name_suffix.startswith("Core")] == []
+
+    def test_core_just_under_half_the_width(self) -> None:
+        """An inset slightly less than half leaves a tiny but valid core."""
+        zones = _split_core_perimeter(footprint_rectangle(10, 10), 4.9)
+        core = next(z for z in zones if z.name_suffix == "Core")
+        assert _polygon_area_signed(core.polygon) > 0
+
     def test_rectangle_core_area(self) -> None:
         fp = footprint_rectangle(50, 30)
         zones = _split_core_perimeter(fp, 5.0)
@@ -313,13 +447,17 @@ class TestSplitCorePerimeter:
         core = abs(_polygon_area_signed(next(z for z in zones if z.name_suffix == "Core").polygon))
         assert _close(total_perim, total - core, tol=0.1)
 
-    def test_small_footprint_falls_back(self) -> None:
-        """Footprint too small for perimeter depth → single zone."""
+    def test_small_footprint_is_perimeter_only(self) -> None:
+        """Footprint too small for a core → one triangular perimeter zone per edge, no core."""
         fp = footprint_rectangle(8, 8)
-        with pytest.warns(UserWarning, match="one zone per story"):
-            zones = _split_core_perimeter(fp, 5)  # 5m depth on 8m → bowties
-        assert len(zones) == 1
-        assert zones[0].name_suffix == "Whole"
+        zones = _split_core_perimeter(fp, 5)  # 5 m depth on 8 m: the offset vanishes at 4 m
+        assert [z.name_suffix for z in zones] == [
+            "Perimeter_South",
+            "Perimeter_East",
+            "Perimeter_North",
+            "Perimeter_West",
+        ]
+        assert zones[0].polygon == [(0.0, 0.0), (8.0, 0.0), (4.0, 4.0)]
 
     def test_narrow_footprint_still_valid(self) -> None:
         """A footprint with small perimeter depth still splits correctly."""
@@ -617,20 +755,24 @@ class TestCorePerimeter:
         assert ceil.outside_boundary_condition == "Surface"
         assert ceil.outside_boundary_condition_object == "O Story 2 Core Floor"
 
-    def test_small_footprint_degrades_gracefully(self) -> None:
-        """Footprint too small for core-perimeter → single zone per floor."""
+    @pytest.mark.filterwarnings("error")
+    def test_small_footprint_is_perimeter_only(self) -> None:
+        """Footprint too small for a core → four perimeter zones per floor, no warning."""
         doc = new_document()
-        with pytest.warns(UserWarning, match="block 'Tiny' as one zone per story"):
-            create_block(
-                doc,
-                "Tiny",
-                footprint_rectangle(8, 8),
-                floor_to_floor=3,
-                zoning=ZoningScheme.CORE_PERIMETER,
-                perimeter_depth=5,
-            )
-        # Should fall back to 1 zone since 5m on 8m causes bowtie quads
-        assert len(doc["Zone"]) == 1
+        create_block(
+            doc,
+            "Tiny",
+            footprint_rectangle(8, 8),
+            floor_to_floor=3,
+            zoning=ZoningScheme.CORE_PERIMETER,
+            perimeter_depth=5,
+        )
+        assert sorted(z.name for z in doc["Zone"]) == [
+            "Tiny Perimeter_East",
+            "Tiny Perimeter_North",
+            "Tiny Perimeter_South",
+            "Tiny Perimeter_West",
+        ]
 
 
 # =========================================================================
@@ -649,18 +791,20 @@ _SPLITTABLE_FOOTPRINTS: dict[str, list[tuple[float, float]]] = {
 }
 _EACH_FOOTPRINT = pytest.mark.parametrize("fp", list(_SPLITTABLE_FOOTPRINTS.values()), ids=list(_SPLITTABLE_FOOTPRINTS))
 _NARROW_L = footprint_l_shape(40, 5, 15, 15)
+# Two squares that touch at one corner: the footprint is not simple.
+_TOUCHING = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0), (10.0, 10.0), (0.0, 10.0)]
 
 
 def _walls(doc: IDFDocument, boundary: str) -> list[IDFObject]:
     return [w for w in _surfaces(doc, "Wall") if w.outside_boundary_condition == boundary]
 
 
-def _build_narrow_with_create_block(doc: IDFDocument) -> None:
-    create_block(doc, "Narrow", _NARROW_L, 3, 2, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=3)
+def _build_touching_with_create_block(doc: IDFDocument) -> None:
+    create_block(doc, "Touching", _TOUCHING, 3, 2, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=3)
 
 
-def _build_narrow_with_zoned_block(doc: IDFDocument) -> None:
-    ZonedBlock("Narrow", _NARROW_L, 3, 2, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=3).build(doc)
+def _build_touching_with_zoned_block(doc: IDFDocument) -> None:
+    ZonedBlock("Touching", _TOUCHING, 3, 2, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=3).build(doc)
 
 
 class TestCorePerimeterSplit:
@@ -722,30 +866,18 @@ class TestCorePerimeterSplit:
 
     @_EACH_FOOTPRINT
     def test_zones_do_not_overlap(self, fp: list[tuple[float, float]]) -> None:
-        """Sample points: each point of the footprint lies in exactly one zone."""
-        zones = _split_core_perimeter(fp, 3)
-        x0, x1 = min(x for x, _ in fp), max(x for x, _ in fp)
-        y0, y1 = min(y for _, y in fp), max(y for _, y in fp)
-        steps = 25
-        for i, j in itertools.product(range(steps), repeat=2):
-            pt = (x0 + (x1 - x0) * (i + 0.37) / steps, y0 + (y1 - y0) * (j + 0.61) / steps)
-            hits = sum(_point_in_polygon_2d(pt, z.polygon) for z in zones)
-            assert hits == int(_point_in_polygon_2d(pt, fp)), pt
+        _assert_tiles(fp, _split_core_perimeter(fp, 3))
 
     @pytest.mark.parametrize(
-        ("fp", "depth"),
+        "fp",
         [
-            pytest.param(_NARROW_L, 3, id="L-wing-collapses"),
-            pytest.param(footprint_l_shape(40, 6, 15, 15), 3, id="L-wing-exactly-twice-depth"),
-            pytest.param(footprint_u_shape(40, 30, 14, 15), 14, id="U-arms-collapse"),
-            pytest.param(footprint_h_shape(40, 20, 14, 7.5), 3, id="H-core-splits"),
-            pytest.param(footprint_h_shape(40, 20, 14, 7), 3, id="H-core-pinched"),
-            pytest.param([(0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (10.0, -5.0), (0.0, 20.0)], 1, id="self-intersecting"),
+            pytest.param([(0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (10.0, -5.0), (0.0, 20.0)], id="self-intersecting"),
+            pytest.param(_TOUCHING, id="touching-itself"),
         ],
     )
-    def test_falls_back_with_warning(self, fp: list[tuple[float, float]], depth: float) -> None:
+    def test_falls_back_with_warning(self, fp: list[tuple[float, float]]) -> None:
         with pytest.warns(UserWarning, match="one zone per story") as record:
-            zones = _split_core_perimeter(fp, depth)
+            zones = _split_core_perimeter(fp, 1)
         assert len(record) == 1
         assert zones == [ZoneFootprint("Whole", fp)]
 
@@ -796,14 +928,261 @@ class TestCorePerimeterSplit:
                 assert partner is not None
                 assert outward(partner) == pytest.approx((-nx, -ny, -nz), abs=1e-9)
 
-    @pytest.mark.parametrize("build", [_build_narrow_with_create_block, _build_narrow_with_zoned_block])
+    @pytest.mark.parametrize("build", [_build_touching_with_create_block, _build_touching_with_zoned_block])
     def test_fallback_warning_points_at_the_caller(self, build: Callable[[IDFDocument], None]) -> None:
         doc = new_document()
-        with pytest.warns(UserWarning, match="block 'Narrow' as one zone per story") as record:
+        with pytest.warns(UserWarning, match="block 'Touching' as one zone per story") as record:
             build(doc)
         assert len(record) == 1
         assert record[0].filename == __file__
         assert len(doc["Zone"]) == 2
+
+    @_EACH_FOOTPRINT
+    def test_split_matches_the_reference_bit_for_bit(self, fp: list[tuple[float, float]]) -> None:
+        """Where the inset has no event, the zones are the earlier trapezoids and core, bit for bit."""
+        reference = _reference_quad_split(fp, 3)
+        assert reference is not None
+        assert _split_core_perimeter(fp, 3) == reference
+
+
+# =========================================================================
+# CORE_PERIMETER zoning of narrow wings, split cores and footprints too small for a core
+# =========================================================================
+
+# A wing 4 m wide and a 3 m perimeter: the wing is perimeter zones only (worked by hand).
+_WING_L = [(0.0, 0.0), (20.0, 0.0), (20.0, 4.0), (10.0, 4.0), (10.0, 10.0), (0.0, 10.0)]
+# Two 10 m bars joined by a 2 m connector: a 3 m perimeter splits the core in two.
+_SPLIT_H = [
+    (0.0, 0.0),
+    (10.0, 0.0),
+    (10.0, 14.0),
+    (18.0, 14.0),
+    (18.0, 0.0),
+    (28.0, 0.0),
+    (28.0, 30.0),
+    (18.0, 30.0),
+    (18.0, 16.0),
+    (10.0, 16.0),
+    (10.0, 30.0),
+    (0.0, 30.0),
+]
+
+# (footprint, perimeter depth, number of cores)
+_SKELETON_CASES: dict[str, tuple[list[tuple[float, float]], float, int]] = {
+    "L-narrow-wing": (_NARROW_L, 3, 1),
+    "L-wing-exactly-twice-depth": (footprint_l_shape(40, 6, 15, 15), 3, 1),
+    "L-hand-worked": (_WING_L, 3, 1),
+    "U-narrow-arms": (footprint_u_shape(40, 30, 32, 15), 3, 1),
+    "U-arms-collapse": (footprint_u_shape(40, 30, 14, 15), 14, 0),
+    "T-narrow-stem": (footprint_t_shape(5, 20, 40, 12), 3, 1),
+    "H-core-splits": (footprint_h_shape(40, 20, 14, 7.5), 3, 2),
+    "H-core-pinched": (footprint_h_shape(40, 20, 14, 7), 3, 2),
+    "H-hand-worked": (_SPLIT_H, 3, 2),
+    "rectangle-too-small": (footprint_rectangle(8, 8), 5, 0),
+    "strip": (footprint_rectangle(40, 4), 3, 0),
+}
+_EACH_SKELETON_CASE = pytest.mark.parametrize(
+    ("fp", "depth", "cores"), list(_SKELETON_CASES.values()), ids=list(_SKELETON_CASES)
+)
+
+
+def _assert_tiles(fp: list[tuple[float, float]], zones: list[ZoneFootprint]) -> None:
+    """The zones tile *fp*: same area, each sample point in exactly one zone, shared edges paired."""
+    assert all(_polygon_area_signed(z.polygon) > 0 for z in zones)
+    assert _close(sum(_polygon_area_signed(z.polygon) for z in zones), _polygon_area_signed(fp), tol=1e-6)
+    x0, x1 = min(x for x, _ in fp), max(x for x, _ in fp)
+    y0, y1 = min(y for _, y in fp), max(y for _, y in fp)
+    steps = 20
+    for i, j in itertools.product(range(steps), repeat=2):
+        pt = (x0 + (x1 - x0) * (i + 0.37) / steps, y0 + (y1 - y0) * (j + 0.61) / steps)
+        assert sum(_point_in_polygon_2d(pt, z.polygon) for z in zones) == int(_point_in_polygon_2d(pt, fp)), pt
+    # Every zone edge is a footprint edge or has its exact reverse in another zone: no T-junctions.
+    edges = [
+        (z.name_suffix, z.polygon[k], z.polygon[(k + 1) % len(z.polygon)]) for z in zones for k in range(len(z.polygon))
+    ]
+    owner = {(p, q): name for name, p, q in edges}
+    assert len(owner) == len(edges)
+    outer = {(fp[k], fp[(k + 1) % len(fp)]) for k in range(len(fp))}
+    for name, p, q in edges:
+        if (p, q) in outer:
+            assert (q, p) not in owner
+        else:
+            assert owner.get((q, p)) not in (None, name), (name, p, q)
+
+
+class TestCorePerimeterSkeleton:
+    """Wings narrower than twice the depth are perimeter zones only; a narrow connector splits the core."""
+
+    @staticmethod
+    def _build(fp: list[tuple[float, float]], depth: float, num_stories: int = 1) -> IDFDocument:
+        doc = new_document()
+        create_block(doc, "B", fp, 3, num_stories, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=depth)
+        return doc
+
+    def test_narrow_wing_is_perimeter_only(self) -> None:
+        zones = {z.name_suffix: z.polygon for z in _split_core_perimeter(_WING_L, 3)}
+        assert zones == {
+            "Perimeter_South": [(0.0, 0.0), (20.0, 0.0), (18.0, 2.0), (8.0, 2.0), (7.0, 3.0), (3.0, 3.0)],
+            "Perimeter_East_1": [(20.0, 0.0), (20.0, 4.0), (18.0, 2.0)],
+            "Perimeter_North_1": [(20.0, 4.0), (10.0, 4.0), (8.0, 2.0), (18.0, 2.0)],
+            "Perimeter_East_2": [(10.0, 4.0), (10.0, 10.0), (7.0, 7.0), (7.0, 3.0), (8.0, 2.0)],
+            "Perimeter_North_2": [(10.0, 10.0), (0.0, 10.0), (3.0, 7.0), (7.0, 7.0)],
+            "Perimeter_West": [(0.0, 10.0), (0.0, 0.0), (3.0, 3.0), (3.0, 7.0)],
+            "Core": [(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)],
+        }
+
+    def test_split_core_gives_two_cores(self) -> None:
+        zones = {z.name_suffix: z.polygon for z in _split_core_perimeter(_SPLIT_H, 3)}
+        assert zones["Core_1"] == [(3.0, 3.0), (7.0, 3.0), (7.0, 15.0), (7.0, 27.0), (3.0, 27.0)]
+        assert zones["Core_2"] == [(21.0, 15.0), (21.0, 3.0), (25.0, 3.0), (25.0, 27.0), (21.0, 27.0)]
+        # The connector's walls are perimeter zones of their own, from bar to bar.
+        assert zones["Perimeter_South_2"] == [(10.0, 14.0), (18.0, 14.0), (19.0, 15.0), (9.0, 15.0)]
+        assert "Core" not in zones
+
+    @_EACH_SKELETON_CASE
+    @pytest.mark.filterwarnings("error")
+    def test_zone_per_edge_plus_cores(self, fp: list[tuple[float, float]], depth: float, cores: int) -> None:
+        names = [z.name for z in self._build(fp, depth)["Zone"]]
+        perimeter = [n for n in names if n.startswith("B Perimeter_")]
+        assert len(perimeter) == len(fp)
+        expected = ["B Core"] if cores == 1 else [f"B Core_{k + 1}" for k in range(cores)]
+        assert sorted(set(names) - set(perimeter)) == expected
+
+    @_EACH_SKELETON_CASE
+    def test_zones_tile_the_footprint(self, fp: list[tuple[float, float]], depth: float, cores: int) -> None:
+        _assert_tiles(fp, _split_core_perimeter(fp, depth))
+
+    @_EACH_SKELETON_CASE
+    def test_walls_paired_and_floor_area_conserved(
+        self, fp: list[tuple[float, float]], depth: float, cores: int
+    ) -> None:
+        doc = self._build(fp, depth, num_stories=2)
+        floors = _surfaces(doc, "Floor")
+        assert _close(sum(calculate_surface_area(f) for f in floors), 2 * polygon_area_2d(fp), tol=1e-6)
+        exterior = _walls(doc, "Outdoors")
+        assert len(exterior) == 2 * len(fp)
+        for wall in _walls(doc, "Surface"):
+            partner = doc.getobject("BuildingSurface:Detailed", wall.outside_boundary_condition_object)
+            assert partner is not None
+            assert partner.outside_boundary_condition_object == wall.name
+            assert partner.zone_name != wall.zone_name
+            assert _vertex_key(partner) == _vertex_key(wall)
+
+    def test_zone_within_a_millimetre_of_itself_falls_back(self) -> None:
+        """A spiky outline whose skeleton gives a zone pinched below 1 mm keeps one zone per story."""
+        fp = [
+            (14.038, 2.74),
+            (14.048, 4.886),
+            (3.035, 6.03),
+            (-1.643, 11.302),
+            (-5.728, 7.58),
+            (-3.205, 17.11),
+            (-9.118, 9.383),
+            (-9.871, 3.68),
+            (-16.234, -4.635),
+            (-15.26, -8.442),
+            (5.307, -5.832),
+            (17.752, -4.874),
+            (15.223, -3.646),
+        ]
+        assert _core_perimeter_skeleton(fp, 3) is None
+        with pytest.warns(UserWarning, match="one zone per story"):
+            assert _split_core_perimeter(fp, 3) == [ZoneFootprint("Whole", fp)]
+
+    def test_skeleton_error_gives_no_split(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail(*_: object) -> None:
+            raise SkeletonError
+
+        monkeypatch.setattr(zoning, "truncated_skeleton", fail)
+        assert _core_perimeter_skeleton(_WING_L, 3) is None
+
+    def test_split_cores_stack_between_stories(self) -> None:
+        doc = self._build(_SPLIT_H, 3, num_stories=2)
+        for k in (1, 2):
+            ceiling = doc.getobject("BuildingSurface:Detailed", f"B Story 1 Core_{k} Ceiling")
+            assert ceiling is not None
+            assert ceiling.outside_boundary_condition_object == f"B Story 2 Core_{k} Floor"
+
+
+def _random_orthogonal_footprint(rng: random.Random) -> list[tuple[float, float]] | None:
+    """Outline of a random union of grid cells, or ``None`` if it has a hole or a pinch."""
+    k, cell = rng.randint(2, 6), rng.choice([3.0, 4.0, 6.0, 9.14])
+    cells = {(i, j) for i in range(k) for j in range(k) if rng.random() < 0.6}
+    if not cells:
+        return None
+    start = min(cells)
+    shape, stack = {start}, [start]
+    while stack:
+        i, j = stack.pop()
+        for nb in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if nb in cells and nb not in shape:
+                shape.add(nb)
+                stack.append(nb)
+    loop = _cells_outline(shape)
+    if loop is None:
+        return None
+    # Keep corners, and now and then a vertex between collinear edges.
+    corners = [
+        loop[t]
+        for t in range(len(loop))
+        if (loop[t - 1][0] != loop[(t + 1) % len(loop)][0] and loop[t - 1][1] != loop[(t + 1) % len(loop)][1])
+        or rng.random() < 0.1
+    ]
+    theta = rng.choice([0.0, 0.3, math.pi / 6])
+    c, s = math.cos(theta), math.sin(theta)
+    return [(x * cell * c - y * cell * s, x * cell * s + y * cell * c) for x, y in corners]
+
+
+def _cells_outline(shape: set[tuple[int, int]]) -> list[tuple[int, int]] | None:
+    """Counter-clockwise outline of a connected set of grid cells, or ``None`` if it has a hole or a pinch."""
+    succ: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for i, j in shape:
+        sides = [
+            ((i, j), (i + 1, j), (i, j - 1)),
+            ((i + 1, j), (i + 1, j + 1), (i + 1, j)),
+            ((i + 1, j + 1), (i, j + 1), (i, j + 1)),
+            ((i, j + 1), (i, j), (i - 1, j)),
+        ]
+        for a, b, nb in sides:
+            if nb not in shape:
+                succ.setdefault(a, []).append(b)
+    if any(len(v) > 1 for v in succ.values()):
+        return None
+    start = min(shape)
+    loop = [start]
+    while (nxt := succ[loop[-1]][0]) != start:
+        loop.append(nxt)
+    return loop if len(loop) == len(succ) else None
+
+
+def _random_star_footprint(rng: random.Random) -> list[tuple[float, float]]:
+    angles = sorted(rng.uniform(0, 2 * math.pi) for _ in range(rng.randint(3, 12)))
+    return [(20 * rng.uniform(0.3, 1) * math.cos(a), 20 * rng.uniform(0.3, 1) * math.sin(a)) for a in angles]
+
+
+class TestCorePerimeterProperties:
+    @pytest.mark.parametrize("seed", range(4))
+    def test_random_footprints_tile_and_match_the_reference(self, seed: int) -> None:
+        """Random simple footprints and depths: the zones tile the footprint, and match the reference where it splits."""
+        rng = random.Random(seed)  # noqa: S311 - reproducible test data, not cryptography
+        checked = 0
+        while checked < 60:
+            star = checked % 2 == 0
+            fp = _random_star_footprint(rng) if star else _random_orthogonal_footprint(rng)
+            if fp is None or _polygon_area_signed(fp) <= 0 or not _polygon_is_simple(fp, 1e-3):
+                continue
+            checked += 1
+            depth = rng.choice([1.5, 2.0, 3.0, 4.57, 6.0, 30.0])
+            reference = _reference_quad_split(fp, depth)
+            zones = _core_perimeter_skeleton(fp, depth)
+            if zones is None:
+                # Only a very spiky star outline may have a zone come within 1 mm of itself.
+                assert star
+                continue
+            _assert_tiles(fp, zones)
+            assert [z.name_suffix for z in zones[: len(fp)]] == _perimeter_suffixes(fp)
+            if reference is not None:
+                assert zones == reference
 
 
 # =========================================================================
@@ -1211,35 +1590,7 @@ class TestLinkBlocks:
 # =========================================================================
 
 
-class TestOffsetEdgeDegenerate:
-    """Cover the zero-length edge branch in _offset_edge."""
-
-    def test_zero_length_edge_returns_same_points(self) -> None:
-        from idfkit.zoning import _offset_edge  # pyright: ignore[reportPrivateUsage]
-
-        p = (3.0, 5.0)
-        r1, r2 = _offset_edge(p, p, dist=2.0)
-        assert r1 == p
-        assert r2 == p
-
-
-class TestLineIntersectionParallel:
-    """Cover the parallel-lines branch in _line_intersection."""
-
-    def test_parallel_horizontal_lines_return_none(self) -> None:
-        from idfkit.zoning import _line_intersection  # pyright: ignore[reportPrivateUsage]
-
-        result = _line_intersection((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))
-        assert result is None
-
-
-class TestInsetPolygonEdgeCases:
-    """Cover branches in _inset_polygon_2d."""
-
-    def test_fewer_than_3_vertices_returns_none(self) -> None:
-        result = _inset_polygon_2d([(0.0, 0.0), (1.0, 0.0)], depth=0.1)
-        assert result is None
-
+class TestDegenerateFootprints:
     def test_collinear_vertex_moves_straight_in(self) -> None:
         """Collinear neighbours share one offset line, so the vertex between them moves along its normal."""
         fp = [
@@ -1249,14 +1600,18 @@ class TestInsetPolygonEdgeCases:
             (10.0, 5.0),
             (0.0, 5.0),
         ]
-        result = _inset_polygon_2d(fp, depth=1.0)
-        assert result is not None
-        assert [c for p in result for c in p] == pytest.approx([1.0, 1.0, 5.0, 1.0, 9.0, 1.0, 9.0, 4.0, 1.0, 4.0])
+        core = next(z for z in _split_core_perimeter(fp, 1.0) if z.name_suffix == "Core")
+        assert [c for p in core.polygon for c in p] == pytest.approx([1.0, 1.0, 5.0, 1.0, 9.0, 1.0, 9.0, 4.0, 1.0, 4.0])
 
-    def test_zero_length_edge_produces_none(self) -> None:
-        """A repeated vertex (a closed ring) leaves a zero-length edge, which has no offset line."""
-        fp = [(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0), (0.0, 0.0)]
-        assert _inset_polygon_2d(fp, depth=1.0) is None
+    @pytest.mark.parametrize(
+        "fp",
+        [
+            pytest.param([(0.0, 0.0), (1.0, 0.0)], id="two-vertices"),
+            pytest.param([(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0), (0.0, 0.0)], id="zero-length-edge"),
+        ],
+    )
+    def test_gives_no_split(self, fp: list[tuple[float, float]]) -> None:
+        assert _core_perimeter_skeleton(fp, 0.5) is None
 
 
 class TestSegmentsIntersectParallel:
@@ -1270,23 +1625,12 @@ class TestSegmentsIntersectParallel:
         assert result is False
 
 
-class TestCorePerimeterQuadsInnerNone:
-    """Cover the branches of _core_perimeter_quads that give no split."""
-
-    def test_degenerate_polygon_inner_none_gives_no_split(self) -> None:
-        """A polygon with fewer than 3 vertices causes _inset_polygon_2d to return None."""
-        fp = [(0.0, 0.0), (1.0, 0.0)]
-        assert _core_perimeter_quads(fp, depth=0.5) is None
-
-
 class TestDuplicateOrientationRenaming:
-    """Cover lines 566-570: rename first occurrence when duplicate orientations exist."""
+    """Several edges facing one way are numbered ``_1``, ``_2``... in edge order."""
 
     def test_first_zone_not_matching_target_triggers_loop_continue(self) -> None:
-        """567->564: inner for-loop iterates past non-matching zones before finding target."""
+        """The numbering does not depend on which orientation the first edge has."""
         # L-shaped polygon: West edge first, then South, then two East edges and two North edges.
-        # The first zone is Perimeter_West; when renaming Perimeter_East duplicates, the inner
-        # loop checks Perimeter_West first (False → 567->564), then finds Perimeter_East.
         fp = [
             (0.0, 10.0),
             (0.0, 0.0),  # West edge
@@ -1295,7 +1639,7 @@ class TestDuplicateOrientationRenaming:
             (15.0, 5.0),  # North edge (first)
             (15.0, 10.0),  # East edge (second)
         ]
-        zones = _core_perimeter_quads(fp, depth=2.0)
+        zones = _core_perimeter_skeleton(fp, depth=2.0)
         assert zones is not None
         suffixes = [z.name_suffix for z in zones]
         # Duplicate East and North orientations → renaming triggered
@@ -1728,17 +2072,18 @@ class TestCorePerimeterFallbackIsLoud:
         assert len(walls) == 4
         assert all(calculate_surface_area(w) > 0 for w in walls)
 
-    def test_default_depth_on_small_footprint_warns(self) -> None:
+    @pytest.mark.filterwarnings("error")
+    @pytest.mark.parametrize("fp", [footprint_rectangle(8, 8), footprint_rectangle(40, 9)], ids=["small", "thin"])
+    def test_footprint_too_narrow_for_a_core_is_perimeter_only(self, fp: list[tuple[float, float]]) -> None:
+        """At the default 4.57 m depth these leave no core: four perimeter zones, and no fallback."""
         doc = new_document()
-        with pytest.warns(UserWarning, match="one zone per story"):
-            create_block(doc, "Small", footprint_rectangle(8, 8), 3.0, zoning=ZoningScheme.CORE_PERIMETER)
-        assert len(doc["Zone"]) == 1
-
-    def test_thin_footprint_warns(self) -> None:
-        doc = new_document()
-        with pytest.warns(UserWarning, match="one zone per story"):
-            create_block(doc, "Thin", footprint_rectangle(40, 9), 3.0, zoning=ZoningScheme.CORE_PERIMETER)
-        assert len(doc["Zone"]) == 1
+        create_block(doc, "S", fp, 3.0, zoning=ZoningScheme.CORE_PERIMETER)
+        assert sorted(z.name for z in doc["Zone"]) == [
+            "S Perimeter_East",
+            "S Perimeter_North",
+            "S Perimeter_South",
+            "S Perimeter_West",
+        ]
 
 
 # =========================================================================
@@ -1823,7 +2168,7 @@ class TestZoningWarningsPointAtTheCaller:
             create_block(
                 new_document(version=(24, 1, 0)),
                 "B",
-                self._SQUARE,
+                _TOUCHING,
                 3.0,
                 zoning=ZoningScheme.CORE_PERIMETER,
                 perimeter_depth=6.0,
@@ -1833,7 +2178,7 @@ class TestZoningWarningsPointAtTheCaller:
     def test_single_zone_fallback_via_zoned_block_build(self) -> None:
         block = ZonedBlock(
             name="B",
-            footprint=self._SQUARE,
+            footprint=_TOUCHING,
             floor_to_floor=3.0,
             zoning=ZoningScheme.CORE_PERIMETER,
             perimeter_depth=6.0,

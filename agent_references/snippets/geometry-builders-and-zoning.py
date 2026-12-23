@@ -64,6 +64,19 @@ create_block(
     doc, "Office", rect, floor_to_floor=3.5, num_stories=3, zoning=ZoningScheme.CORE_PERIMETER, perimeter_depth=4.0
 )
 
+# An H whose 6 m connector is narrower than twice the depth: the connector is perimeter zones
+# only and the core splits in two, "Wings Core_1" and "Wings Core_2".
+from idfkit import footprint_h_shape
+
+create_block(
+    doc,
+    "Wings",
+    footprint_h_shape(width=40, depth=30, courtyard_width=14, courtyard_depth=12),
+    floor_to_floor=3.5,
+    zoning=ZoningScheme.CORE_PERIMETER,
+)
+cores = [z.name for z in doc["Zone"] if z.name.startswith("Wings Core")]  # 0, 1 or several
+
 create_block(
     doc,
     "Office",
