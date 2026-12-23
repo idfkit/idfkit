@@ -43,10 +43,10 @@ class TestLoadWrongFormat:
         assert isinstance(info.value.__cause__, json.JSONDecodeError)
 
     def test_load_epjson_on_latin1_idf_names_load_idf(self, doc: IDFDocument, tmp_path: Path) -> None:
-        """A non-ASCII IDF (save_idf writes latin-1) is not UTF-8; it is still recognised as IDF."""
+        """A non-ASCII IDF saved as latin-1 is not UTF-8; it is still recognised as IDF."""
         doc.add("Zone", "Caf\u00e9")
         path = tmp_path / "cafe.idf"
-        save_idf(doc, path)
+        save_idf(doc, path, encoding="latin-1")
         with pytest.raises(FileFormatError, match=r"use load_idf\(\)") as info:
             load_epjson(path)
         assert isinstance(info.value.__cause__, UnicodeDecodeError)

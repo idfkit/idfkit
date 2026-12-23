@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .._idf_encoding import decode_engine_text
 from ..exceptions import OutputNotFoundError, SimulationError
 from .parsers.err import ErrorMessage, ErrorReport
 
@@ -488,7 +489,7 @@ class SimulationResult:
         elif err is None:
             report = ErrorReport.missing()
         elif self.fs is not None:
-            text = self.fs.read_text(str(err), encoding="latin-1")
+            text = decode_engine_text(self.fs.read_bytes(str(err)))
             report = ErrorReport.from_string(text)
         else:
             report = ErrorReport.from_file(err)
@@ -549,10 +550,10 @@ class SimulationResult:
         if self.fs is not None:
             from .parsers.rdd import parse_mdd, parse_rdd
 
-            rdd_text = self.fs.read_text(str(rdd), encoding="latin-1")
+            rdd_text = decode_engine_text(self.fs.read_bytes(str(rdd)))
             variables = parse_rdd(rdd_text)
             mdd = self.mdd_path
-            meters = parse_mdd(self.fs.read_text(str(mdd), encoding="latin-1")) if mdd is not None else ()
+            meters = parse_mdd(decode_engine_text(self.fs.read_bytes(str(mdd)))) if mdd is not None else ()
             from .outputs import OutputVariableIndex as _OutputVariableIndex
 
             result: OutputVariableIndex = _OutputVariableIndex(variables=variables, meters=meters)
@@ -584,7 +585,7 @@ class SimulationResult:
         from .parsers.csv import CSVResult as _CSVResult
 
         if self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
+            text = decode_engine_text(self.fs.read_bytes(str(path)))
             result: CSVResult = _CSVResult.from_string(text)
         else:
             result = _CSVResult.from_file(path)
@@ -612,7 +613,7 @@ class SimulationResult:
         from .parsers.html import HTMLResult as _HTMLResult
 
         if self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
+            text = decode_engine_text(self.fs.read_bytes(str(path)))
             result: HTMLResult = _HTMLResult.from_string(text)
         else:
             result = _HTMLResult.from_file(path)
@@ -793,10 +794,10 @@ class SimulationResult:
         elif err is None:
             report = ErrorReport.missing()
         elif self.async_fs is not None:
-            text = await self.async_fs.read_text(str(err), encoding="latin-1")
+            text = decode_engine_text(await self.async_fs.read_bytes(str(err)))
             report = ErrorReport.from_string(text)
         elif self.fs is not None:
-            text = self.fs.read_text(str(err), encoding="latin-1")
+            text = decode_engine_text(self.fs.read_bytes(str(err)))
             report = ErrorReport.from_string(text)
         else:
             report = ErrorReport.from_file(err)
@@ -865,20 +866,20 @@ class SimulationResult:
         if self.async_fs is not None:
             from .parsers.rdd import parse_mdd, parse_rdd
 
-            rdd_text = await self.async_fs.read_text(str(rdd), encoding="latin-1")
+            rdd_text = decode_engine_text(await self.async_fs.read_bytes(str(rdd)))
             variables = parse_rdd(rdd_text)
             mdd = await self._async_find_output_file(".mdd")
-            meters = parse_mdd(await self.async_fs.read_text(str(mdd), encoding="latin-1")) if mdd is not None else ()
+            meters = parse_mdd(decode_engine_text(await self.async_fs.read_bytes(str(mdd)))) if mdd is not None else ()
             from .outputs import OutputVariableIndex as _OutputVariableIndex
 
             result: OutputVariableIndex = _OutputVariableIndex(variables=variables, meters=meters)
         elif self.fs is not None:
             from .parsers.rdd import parse_mdd, parse_rdd
 
-            rdd_text = self.fs.read_text(str(rdd), encoding="latin-1")
+            rdd_text = decode_engine_text(self.fs.read_bytes(str(rdd)))
             variables = parse_rdd(rdd_text)
             mdd = self._find_output_file(".mdd")
-            meters = parse_mdd(self.fs.read_text(str(mdd), encoding="latin-1")) if mdd is not None else ()
+            meters = parse_mdd(decode_engine_text(self.fs.read_bytes(str(mdd)))) if mdd is not None else ()
             from .outputs import OutputVariableIndex as _OutputVariableIndex
 
             result = _OutputVariableIndex(variables=variables, meters=meters)
@@ -912,10 +913,10 @@ class SimulationResult:
         from .parsers.csv import CSVResult as _CSVResult
 
         if self.async_fs is not None:
-            text = await self.async_fs.read_text(str(path), encoding="latin-1")
+            text = decode_engine_text(await self.async_fs.read_bytes(str(path)))
             result: CSVResult = _CSVResult.from_string(text)
         elif self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
+            text = decode_engine_text(self.fs.read_bytes(str(path)))
             result = _CSVResult.from_string(text)
         else:
             result = _CSVResult.from_file(path)
@@ -947,10 +948,10 @@ class SimulationResult:
         from .parsers.html import HTMLResult as _HTMLResult
 
         if self.async_fs is not None:
-            text = await self.async_fs.read_text(str(path), encoding="latin-1")
+            text = decode_engine_text(await self.async_fs.read_bytes(str(path)))
             result: HTMLResult = _HTMLResult.from_string(text)
         elif self.fs is not None:
-            text = self.fs.read_text(str(path), encoding="latin-1")
+            text = decode_engine_text(self.fs.read_bytes(str(path)))
             result = _HTMLResult.from_string(text)
         else:
             result = _HTMLResult.from_file(path)

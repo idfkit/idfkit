@@ -223,7 +223,7 @@ class TestEncoding:
 
         assert source_encoding(doc, bom=False) == "utf-8"
         assert source_encoding(doc, bom=True) == "utf-8-sig"
-        assert source_encoding(new_document(), bom=False) == "latin-1"
+        assert source_encoding(new_document(), bom=False) == "utf-8"
 
     @pytest.mark.parametrize("requested", ["utf-8", "utf-8-sig", "UTF8"])
     def test_requested_utf8_adds_no_bom(self, tmp_path: Path, requested: str) -> None:

@@ -108,4 +108,4 @@ class DocumentCST:
     """
 
     nodes: list[CSTNode] = field(default_factory=_empty_node_list)
-    encoding: str = "latin-1"
+    encoding: str = "utf-8"

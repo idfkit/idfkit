@@ -199,7 +199,7 @@ class EpJSONParser:
             data: dict[str, Any] = json.loads(raw_text, parse_constant=_constant_refuser(self._filepath))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             # IDF text starts with a comment or an object type, never with '{'. An IDF file is often
-            # latin-1 (save_idf's default) and so not UTF-8 at all: look at the bytes, not the text.
+            # latin-1 and so not UTF-8 at all: look at the bytes, not the text.
             with open(self._filepath, "rb") as f:
                 head = f.read(4096)
             first = head.removeprefix(b"\xef\xbb\xbf").lstrip(b" \t\r\n")[:1]

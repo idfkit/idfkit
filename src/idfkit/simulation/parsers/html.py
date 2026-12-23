@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 
+from ..._idf_encoding import decode_engine_text
+
 __all__ = [
     "HTMLResult",
     "HTMLTable",
@@ -81,17 +83,20 @@ class HTMLResult:
     tables: list[HTMLTable] = field(default_factory=lambda: [])
 
     @classmethod
-    def from_file(cls, path: Path | str, encoding: str = "latin-1") -> HTMLResult:
+    def from_file(cls, path: Path | str, encoding: str | None = None) -> HTMLResult:
         """Parse an EnergyPlus HTML output file.
 
         Args:
             path: Path to the HTML file (typically ``eplustblTable.html``
                 or ``eplusoutTable.html``).
-            encoding: File encoding (default ``latin-1``).
+            encoding: File encoding. ``None`` (the default) reads UTF-8, and latin-1 where the bytes
+                are not UTF-8.
 
         Returns:
             Parsed [HTMLResult][idfkit.simulation.parsers.html.HTMLResult].
         """
+        if encoding is None:
+            return cls.from_string(decode_engine_text(Path(path).read_bytes()))
         with open(path, encoding=encoding, errors="replace") as f:
             return cls.from_string(f.read())
 

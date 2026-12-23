@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, cast
 
 from ._caller import first_caller_outside_idfkit
+from ._idf_encoding import DEFAULT_IDF_ENCODING
 from .cst import CSTNode, DocumentCST
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import (
@@ -104,8 +105,9 @@ def _is_utf8(name: str) -> bool:
 def _resolve_encoding(content: bytes, requested: str | None) -> tuple[bytes, str, str]:
     """The text of an IDF file, the codec to decode it with, and the codec to write it back with.
 
-    With no *requested* codec, the file is read as UTF-8 when its bytes are valid UTF-8 and hold
-    more than ASCII, and as latin-1 otherwise, which is what EnergyPlus writes. A leading UTF-8
+    With no *requested* codec, the file is read as UTF-8 when its bytes are valid UTF-8, and as
+    latin-1 otherwise. An all-ASCII file is both, and is written back as UTF-8, the one of the two
+    EnergyPlus reads, so that a non-ASCII name added to it runs. A leading UTF-8
     byte-order mark is dropped from the text and remembered in the write codec (``utf-8-sig``), so
     a lossless round trip writes it back. A *requested* codec is used as given, except that a UTF-8
     one (``utf-8`` or ``utf-8-sig``) drops a mark the file has and writes one back only then.
@@ -115,7 +117,7 @@ def _resolve_encoding(content: bytes, requested: str | None) -> tuple[bytes, str
         if has_bom:
             return content[len(_UTF8_BOM) :], "utf-8", "utf-8-sig"
         if content.isascii():
-            return content, "latin-1", "latin-1"
+            return content, "utf-8", DEFAULT_IDF_ENCODING
         try:
             content.decode("utf-8")
         except UnicodeDecodeError:

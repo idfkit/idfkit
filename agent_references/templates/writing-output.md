@@ -48,7 +48,7 @@ epJSON formatting is controlled by `indent`, as `json.dumps` takes it (default 2
 
 ## Encoding
 
-`save_idf` and `IDFWriter.write_to_file` write a model back in the encoding its IDF file was read in: UTF-8 or latin-1. A UTF-8 byte-order mark the file had is written back only by a lossless `preserve_formatting` save, never into regenerated text or the files idfkit hands EnergyPlus. A document built in code or read from epJSON is written as latin-1, the encoding EnergyPlus and its utilities write. Pass `encoding=` only to convert a file: a name that latin-1 cannot hold (`办公室`) raises `UnicodeEncodeError` with `encoding="latin-1"`.
+`save_idf` and `IDFWriter.write_to_file` write a model back in the encoding its IDF file was read in: UTF-8 or latin-1. A UTF-8 byte-order mark the file had is written back only by a lossless `preserve_formatting` save, never into regenerated text or the files idfkit hands EnergyPlus. A document built in code, read from epJSON or read from an all-ASCII file is written as UTF-8. EnergyPlus needs UTF-8: in latin-1, a name such as `Zürich` stops the run on every release from 8.9 to 26.2. `simulate()`, `expand_objects()` and `migrate()` therefore always hand EnergyPlus UTF-8, whatever the model was read from; pass `encoding="utf-8"` when you save a model read from a latin-1 file and run it yourself. A name that latin-1 cannot hold (`办公室`) raises `UnicodeEncodeError` when saved to a latin-1 model. EnergyPlus 8.9 and 9.0 also refuse a name that *begins* with a non-ASCII letter (`Łódź`), in any encoding.
 
 ## Line endings
 
@@ -131,10 +131,10 @@ If you generate many output files in a loop, reuse the document where you can an
     --8<-- "agent_references/snippets/writing-output.py:mistake-preserve-good"
     ```
 
-!!! failure "UTF-8 by default for IDF"
+!!! failure "latin-1 for IDF"
 
     ```python
-    save_idf(doc, "out.idf", encoding="utf-8")    # EnergyPlus may reject non-latin-1 bytes
+    save_idf(doc, "out.idf", encoding="latin-1")    # EnergyPlus refuses non-ASCII names in latin-1
     ```
 
 !!! success "let the default win"

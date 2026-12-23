@@ -387,8 +387,10 @@ def save_idf(
         doc: The document to save.
         path: Output path.
         encoding: Output encoding. ``None`` (the default) writes the encoding the document's IDF
-            file was read in (UTF-8 or latin-1), and latin-1 for a document not read from an IDF
-            file. A byte-order mark the file had is written back only by a lossless rewrite.
+            file was read in (UTF-8 or latin-1), and UTF-8 for a document not read from an IDF
+            file. EnergyPlus refuses a non-ASCII name in latin-1, so pass ``"utf-8"`` to run a
+            latin-1 model outside [simulate][idfkit.simulation.runner.simulate], which always
+            writes UTF-8. A byte-order mark the file had is written back only by a lossless rewrite.
         output_type: Output formatting mode, as for
             [write_idf][idfkit.writers.write_idf].
         preserve_formatting: Lossless output control, as for
@@ -464,9 +466,10 @@ def save_idf(
     # A lossless rewrite is already in the source's line endings, and is written exactly as it is.
     if newline is not None or not lossless:
         content = _with_newline(content.replace("\r\n", "\n"), newline or source_newline(doc) or os.linesep)
-    # newline="" writes the text as it is: Python's own translation would turn a CRLF into CR CR LF.
-    with open(path, "w", encoding=encoding, newline="") as f:
-        f.write(content)
+    # Encoded before the file is opened: a name the encoding cannot hold must not leave *path* empty.
+    # Written as bytes, as Python's newline translation would turn a CRLF into CR CR LF.
+    data = content.encode(encoding)
+    path.write_bytes(data)
     logger.info("Wrote IDF (%d objects) to %s", len(doc), path)
 
 
@@ -1189,14 +1192,15 @@ class IDFWriter:
         Args:
             filepath: Output path.
             encoding: Output encoding. ``None`` (the default) writes the encoding the document's
-                IDF file was read in, without a byte-order mark, and latin-1 for a document not
+                IDF file was read in, without a byte-order mark, and UTF-8 for a document not
                 read from an IDF file.
         """
         content = _with_newline(self.to_string(), source_newline(self._doc) or os.linesep)
         if encoding is None:
             encoding = source_encoding(self._doc, bom=False)
-        with open(filepath, "w", encoding=encoding, newline="") as f:
-            f.write(content)
+        # Encoded before the file is opened, as in save_idf.
+        data = content.encode(encoding)
+        Path(filepath).write_bytes(data)
 
 
 #: Keyword spellings applied to a field that has no choice table of its own.

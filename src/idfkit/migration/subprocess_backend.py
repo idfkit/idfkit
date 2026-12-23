@@ -24,6 +24,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .._idf_encoding import ENGINE_ENCODING, decode_engine_text
 from ..exceptions import MigrationError
 from ..simulation._cancel import run_process
 from .protocol import MigrationStepResult
@@ -76,7 +77,7 @@ class SubprocessMigrator:
         work_dir.mkdir(parents=True, exist_ok=True)
         stage_transition_files(self.version_updater_dir, work_dir)
         input_idf = work_dir / "in.idf"
-        input_idf.write_text(idf_text, encoding="latin-1")
+        input_idf.write_text(idf_text, encoding=ENGINE_ENCODING)
 
         try:
             # Through run_process so that an interrupted simulate_batch kills a running step.
@@ -118,7 +119,7 @@ class SubprocessMigrator:
             )
 
         warn_on_missing_companions(proc.stdout, from_version, to_version)
-        migrated_text = input_idf.read_text(encoding="latin-1")
+        migrated_text = decode_engine_text(input_idf.read_bytes())
         return MigrationStepResult(
             idf_text=migrated_text,
             stdout=proc.stdout,
@@ -228,7 +229,7 @@ def collect_audit_text(work_dir: Path) -> str | None:
     for child in sorted(work_dir.iterdir()):
         if child.suffix == ".audit":
             try:
-                return child.read_text(encoding="latin-1")
+                return decode_engine_text(child.read_bytes())
             except OSError:  # pragma: no cover -- best-effort read
                 return None
     return None

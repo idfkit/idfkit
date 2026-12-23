@@ -99,7 +99,9 @@ def run_process(cmd: Sequence[str], *, cwd: Path, timeout: float) -> subprocess.
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            # Named, as the locale's codec (cp1252 on Windows) can refuse the UTF-8 names echoed here.
+            encoding="utf-8",
+            errors="replace",
             cwd=str(cwd),
         ) as proc,
         tracked(proc),

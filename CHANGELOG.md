@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `save_idf()` and `IDFWriter.write_to_file()` wrote UTF-8 instead of latin-1 for a document built in
+  code, read from epJSON or read from an all-ASCII file; pass `encoding="latin-1"` for the old bytes
+  ([#385](https://github.com/idfkit/idfkit/issues/385)).
 - **Breaking:** `load_idf` raised `IDFParseError` on text between objects that is not one (`Zone Z0;`,
   a stray line) instead of dropping it, and read `Type;` as a fieldless object; with
   `strict_parsing=False` it warned and `load_idf_with_diagnostics` reported it ([#379](https://github.com/idfkit/idfkit/pull/379)).
@@ -57,6 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `simulate()`, `expand_objects()` and `migrate()` always handed EnergyPlus UTF-8, so a model with a
+  non-ASCII name such as `Zürich` runs whether it was built in code or read from epJSON or a latin-1
+  file ([#385](https://github.com/idfkit/idfkit/issues/385)).
+- The ESO, CSV, HTML, ERR, RDD and MDD readers decoded UTF-8, so non-ASCII names in results are no
+  longer garbled; `HTMLResult.from_file(encoding=)` defaults to detection
+  ([#186](https://github.com/idfkit/idfkit/issues/186)).
+- `save_idf()` left the file empty when a name could not be written in the encoding; it now raises
+  `UnicodeEncodeError` before touching the file ([#385](https://github.com/idfkit/idfkit/issues/385)).
+- `async_migrate()` failed on a UTF-8 file with a byte-order mark loaded with `preserve_formatting=True`
+  ([#385](https://github.com/idfkit/idfkit/issues/385)).
 - `expand_objects()` returned EnergyPlus 8.9–9.4 models unexpanded and `simulate()` skipped their
   Slab and Basement preprocessors, because those releases' schemas record no IDD group ([#378](https://github.com/idfkit/idfkit/pull/378)).
 - `IDFDocument.get_zone_surfaces()`, the simulation cache's file-field lookup and stub verification
