@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from ._caller import first_caller_outside_idfkit
 from ._finite import non_finite_fields, non_finite_message
-from ._idf_encoding import source_encoding, source_newline
+from ._idf_encoding import ENGINE_ENCODING, source_encoding, source_newline
 from .exceptions import DuplicateObjectError, FormattingLossWarning
 from .objects import is_blank_slot
 
@@ -468,9 +468,16 @@ def save_idf(
         content = _with_newline(content.replace("\r\n", "\n"), newline or source_newline(doc) or os.linesep)
     # Encoded before the file is opened: a name the encoding cannot hold must not leave *path* empty.
     # Written as bytes, as Python's newline translation would turn a CRLF into CR CR LF.
-    data = content.encode(encoding)
-    path.write_bytes(data)
+    path.write_bytes(content.encode(encoding))
     logger.info("Wrote IDF (%d objects) to %s", len(doc), path)
+
+
+def save_engine_idf(doc: AnyIDFDocument[bool], path: Path) -> None:
+    """Write *doc* to *path* for an EnergyPlus program to read, in UTF-8 whatever it was read from.
+
+    Never with a byte-order mark, which the Transition programs report as a severe error.
+    """
+    save_idf(doc, path, encoding=ENGINE_ENCODING)
 
 
 #: A line holding a comment someone wrote: a ``!`` not followed by ``-``. ``!-`` field labels are
@@ -1199,8 +1206,7 @@ class IDFWriter:
         if encoding is None:
             encoding = source_encoding(self._doc, bom=False)
         # Encoded before the file is opened, as in save_idf.
-        data = content.encode(encoding)
-        Path(filepath).write_bytes(data)
+        Path(filepath).write_bytes(content.encode(encoding))
 
 
 #: Keyword spellings applied to a field that has no choice table of its own.

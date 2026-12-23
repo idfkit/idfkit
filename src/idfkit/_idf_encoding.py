@@ -16,7 +16,10 @@ written without it, as the Transition programs report a mark on the first line a
 
 from __future__ import annotations
 
-#: The codec of every IDF file handed to EnergyPlus, ExpandObjects and the Transition programs.
+from pathlib import Path
+
+#: The codec of every IDF file handed to EnergyPlus, ExpandObjects and the Transition programs (see
+#: `idfkit.writers.save_engine_idf`), and of what they print.
 ENGINE_ENCODING = "utf-8"
 
 #: The codec of a document whose source does not choose one: built in code, read from epJSON, or
@@ -44,6 +47,11 @@ def source_newline(doc: object) -> str | None:
     # Read with a default, as the encoding is: a document pickled before the slot existed has none.
     newline: str | None = getattr(doc, "_source_newline", None)
     return newline
+
+
+def read_engine_text(path: str | Path) -> str:
+    """The text of the local file *path*, which an EnergyPlus program wrote."""
+    return decode_engine_text(Path(path).read_bytes())
 
 
 def decode_engine_text(data: bytes) -> str:

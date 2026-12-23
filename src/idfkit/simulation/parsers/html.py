@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 
-from ..._idf_encoding import decode_engine_text
+from ..._idf_encoding import read_engine_text
 
 __all__ = [
     "HTMLResult",
@@ -96,7 +96,7 @@ class HTMLResult:
             Parsed [HTMLResult][idfkit.simulation.parsers.html.HTMLResult].
         """
         if encoding is None:
-            return cls.from_string(decode_engine_text(Path(path).read_bytes()))
+            return cls.from_string(read_engine_text(path))
         with open(path, encoding=encoding, errors="replace") as f:
             return cls.from_string(f.read())
 

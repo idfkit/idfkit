@@ -200,11 +200,10 @@ async def _run_chain_async(
 ) -> MigrationReport[AnyIDFDocument[bool]]:
     """Drive every step in *chain* through an async migrator."""
     from .._idf_encoding import ENGINE_ENCODING
-    from ..writers import save_idf
+    from ..writers import save_engine_idf
 
     initial_idf = work_root / "step_0_input.idf"
-    # The Transition programs report a byte-order mark on the first line as a severe error.
-    await asyncio.to_thread(save_idf, model, initial_idf, ENGINE_ENCODING)
+    await asyncio.to_thread(save_engine_idf, model, initial_idf)
     input_text = await asyncio.to_thread(initial_idf.read_text, ENGINE_ENCODING)
 
     key = migration_cache.cache_key(input_text, chain, migrator) if use_cache else None

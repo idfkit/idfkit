@@ -18,7 +18,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from .._idf_encoding import ENGINE_ENCODING, decode_engine_text
+from .._idf_encoding import ENGINE_ENCODING, read_engine_text
 from ..exceptions import MigrationError
 from .protocol import MigrationStepResult
 from .subprocess_backend import (
@@ -137,7 +137,7 @@ class AsyncSubprocessMigrator:
             )
 
         warn_on_missing_companions(stdout, from_version, to_version)
-        migrated_text = decode_engine_text(await asyncio.to_thread(input_idf.read_bytes))
+        migrated_text = await asyncio.to_thread(read_engine_text, input_idf)
         audit_text = await asyncio.to_thread(collect_audit_text, work_dir)
         return MigrationStepResult(
             idf_text=migrated_text,

@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
+from .._idf_encoding import ENGINE_ENCODING
 from ..exceptions import SimulationError
 from ._cancel import run_process, tracked
 from ._common import (
@@ -380,10 +381,9 @@ def _simulate_local(
             run_dir = run_dir_guard.prepare(local_output_dir, weather_path)
             idf_path = run_dir / "model.idf"
 
-            from .._idf_encoding import ENGINE_ENCODING
-            from ..writers import save_idf
+            from ..writers import save_engine_idf
 
-            save_idf(sim_model, idf_path, encoding=ENGINE_ENCODING)
+            save_engine_idf(sim_model, idf_path)
 
             cmd = build_command(
                 config=config,
@@ -487,8 +487,8 @@ def _run_with_progress(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            # Named, as the locale's codec (cp1252 on Windows) can refuse the UTF-8 names echoed here.
-            encoding="utf-8",
+            # As in run_process.
+            encoding=ENGINE_ENCODING,
             errors="replace",
             cwd=str(run_dir),
         )

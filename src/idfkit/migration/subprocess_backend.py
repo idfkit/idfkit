@@ -24,7 +24,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .._idf_encoding import ENGINE_ENCODING, decode_engine_text
+from .._idf_encoding import ENGINE_ENCODING, read_engine_text
 from ..exceptions import MigrationError
 from ..simulation._cancel import run_process
 from .protocol import MigrationStepResult
@@ -119,7 +119,7 @@ class SubprocessMigrator:
             )
 
         warn_on_missing_companions(proc.stdout, from_version, to_version)
-        migrated_text = decode_engine_text(input_idf.read_bytes())
+        migrated_text = read_engine_text(input_idf)
         return MigrationStepResult(
             idf_text=migrated_text,
             stdout=proc.stdout,
@@ -229,7 +229,7 @@ def collect_audit_text(work_dir: Path) -> str | None:
     for child in sorted(work_dir.iterdir()):
         if child.suffix == ".audit":
             try:
-                return decode_engine_text(child.read_bytes())
+                return read_engine_text(child)
             except OSError:  # pragma: no cover -- best-effort read
                 return None
     return None

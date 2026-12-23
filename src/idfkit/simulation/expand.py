@@ -104,7 +104,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from .._idf_encoding import ENGINE_ENCODING, decode_engine_text
+from .._idf_encoding import read_engine_text
 from ..exceptions import ExpandObjectsError
 from ._cancel import run_process
 from .config import EnergyPlusConfig, find_energyplus
@@ -353,7 +353,7 @@ def _check_for_fatal_preprocessor_message(
     is not a reliable indicator of failure.  A *Fatal* severity means the
     preprocessor could not produce valid results, and EnergyPlus stops on it.
     """
-    fatal = _fatal_preprocessor_messages(decode_engine_text(output_path.read_bytes()))
+    fatal = _fatal_preprocessor_messages(read_engine_text(output_path))
     if fatal:
         message = "; ".join(text for _, text in fatal)
         msg = f"{label} reported a fatal error: {message}"
@@ -402,10 +402,10 @@ def _prepare_run_dir(model: AnyIDFDocument, *, weather: str | Path | None = None
     If *weather* is provided it is copied into the directory as ``in.epw``
     (the filename the EnergyPlus preprocessors expect).
     """
-    from ..writers import save_idf
+    from ..writers import save_engine_idf
 
     run_dir = Path(tempfile.mkdtemp(prefix="idfkit_expand_"))
-    save_idf(model, run_dir / "in.idf", encoding=ENGINE_ENCODING)
+    save_engine_idf(model, run_dir / "in.idf")
     if weather is not None:
         weather = Path(weather)
         if not weather.is_file():
@@ -442,9 +442,8 @@ def _detached_copy(model: _DocT) -> _DocT:
 
 def _append_file(target: Path, source: Path) -> None:
     """Append the contents of *source* to *target*."""
-    with open(target, "a", encoding="latin-1") as dst, open(source, encoding="latin-1") as src:
-        dst.write("\n")
-        dst.write(src.read())
+    with target.open("ab") as dst:
+        dst.write(b"\n" + source.read_bytes())
 
 
 # ---------------------------------------------------------------------------

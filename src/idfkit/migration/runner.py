@@ -237,11 +237,10 @@ def _run_chain(
     prefix of successfully-completed steps.
     """
     from .._idf_encoding import ENGINE_ENCODING
-    from ..writers import save_idf
+    from ..writers import save_engine_idf
 
     initial_idf = work_root / "step_0_input.idf"
-    # The Transition programs report a byte-order mark on the first line as a severe error.
-    save_idf(model, initial_idf, encoding=ENGINE_ENCODING)
+    save_engine_idf(model, initial_idf)
     input_text = initial_idf.read_text(encoding=ENGINE_ENCODING)
 
     key = migration_cache.cache_key(input_text, chain, migrator) if use_cache else None

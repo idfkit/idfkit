@@ -14,13 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import InMemoryFileSystem
+from conftest import AsyncTextMigrator, InMemoryFileSystem, TextMigrator
 
 from idfkit import load_epjson, load_idf, new_document, save_epjson, save_idf
 from idfkit._idf_encoding import decode_engine_text
 from idfkit.exceptions import EnergyPlusNotFoundError
 from idfkit.migration import async_migrate, migrate
-from idfkit.migration.protocol import MigrationStepResult
 from idfkit.simulation import SimulationResult, find_energyplus, simulate
 from idfkit.simulation._cancel import run_process
 from idfkit.simulation.parsers.csv import CSVResult
@@ -99,23 +98,6 @@ class TestWrite:
         assert path.read_bytes() == raw
 
 
-class _RecordingMigrator:
-    """A migrator that keeps the text it is given and only changes the version line."""
-
-    def __init__(self) -> None:
-        self.seen: list[str] = []
-
-    def migrate_step(self, idf_text: str, from_version: Any, to_version: Any, *, work_dir: Path) -> MigrationStepResult:
-        self.seen.append(idf_text)
-        old, new = (".".join(map(str, v[:2])) for v in (from_version, to_version))
-        return MigrationStepResult(idf_text=idf_text.replace(old, new, 1))
-
-
-class _RecordingAsyncMigrator(_RecordingMigrator):
-    async def migrate_step(self, *args: Any, **kwargs: Any) -> MigrationStepResult:  # type: ignore[override]
-        return super().migrate_step(*args, **kwargs)
-
-
 class TestMigration:
     @pytest.mark.parametrize("source", ["utf-8", "utf-8-sig", "latin-1"])
     @pytest.mark.parametrize("is_async", [False, True])
@@ -124,15 +106,20 @@ class TestMigration:
         path.write_text("Version,24.1;\nZone,Zürich;\n", encoding=source)
         model = load_idf(path, preserve_formatting=True)
 
-        if is_async:
-            migrator = _RecordingAsyncMigrator()
-            report = asyncio.run(async_migrate(model, target_version=(24, 2, 0), migrator=migrator))
-        else:
-            migrator = _RecordingMigrator()
-            report = migrate(model, target_version=(24, 2, 0), migrator=migrator)
+        seen: list[str] = []
 
-        assert "Zürich" in migrator.seen[0]
-        assert migrator.seen[0].startswith("Version")
+        def step(idf_text: str) -> str:
+            seen.append(idf_text)
+            return idf_text.replace("24.1", "24.2", 1)
+
+        target = (24, 2, 0)
+        if is_async:
+            report = asyncio.run(async_migrate(model, target_version=target, migrator=AsyncTextMigrator(step)))
+        else:
+            report = migrate(model, target_version=target, migrator=TextMigrator(step))
+
+        assert "Zürich" in seen[0]
+        assert seen[0].startswith("Version")
         assert report.migrated_model is not None
         assert [z.name for z in report.migrated_model["Zone"]] == ["Zürich"]
 

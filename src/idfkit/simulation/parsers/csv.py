@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..._idf_encoding import decode_engine_text
+from ..._idf_encoding import read_engine_text
 from ._lookup import resolve_series
 from ._timeutil import summarize_series
 
@@ -100,7 +100,7 @@ class CSVResult:
         Returns:
             Parsed CSVResult.
         """
-        text = decode_engine_text(Path(path).read_bytes())
+        text = read_engine_text(path)
         return cls.from_string(text)
 
     @classmethod
