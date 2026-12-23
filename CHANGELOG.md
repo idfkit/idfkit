@@ -70,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `UnicodeEncodeError` before touching the file ([#385](https://github.com/idfkit/idfkit/issues/385)).
 - `async_migrate()` failed on a UTF-8 file with a byte-order mark loaded with `preserve_formatting=True`
   ([#385](https://github.com/idfkit/idfkit/issues/385)).
+- `save_idf(encoding="utf-8")` wrote the byte-order mark of a file read as latin-1 as three characters
+  EnergyPlus refuses, and `expand_objects()` garbled every non-ASCII name when ExpandObjects cut a long
+  one ([#385](https://github.com/idfkit/idfkit/issues/385)).
 - `expand_objects()` returned EnergyPlus 8.9–9.4 models unexpanded and `simulate()` skipped their
   Slab and Basement preprocessors, because those releases' schemas record no IDD group ([#378](https://github.com/idfkit/idfkit/pull/378)).
 - `IDFDocument.get_zone_surfaces()`, the simulation cache's file-field lookup and stub verification

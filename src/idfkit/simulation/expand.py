@@ -104,7 +104,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from .._idf_encoding import read_engine_text
+from .._idf_encoding import ENGINE_ENCODING, read_engine_text
 from ..exceptions import ExpandObjectsError
 from ._cancel import run_process
 from .config import EnergyPlusConfig, find_energyplus
@@ -419,9 +419,13 @@ def _parse_expanded(run_dir: Path, model: _DocT) -> _DocT:
     """Parse the ``expanded.idf`` in *run_dir*, which the preprocessors wrote from *model*."""
     from ..idf_parser import parse_idf
 
+    expanded = run_dir / "expanded.idf"
+    # ExpandObjects cuts a long name at 100 bytes in some objects it writes, which can be the middle
+    # of a character. parse_idf would then read the whole file as latin-1 and garble every name in it.
+    expanded.write_text(read_engine_text(expanded), encoding=ENGINE_ENCODING)
     # The file carries the model's version line, so the result has the model's version. Strictness
     # is not in the file, so it is carried over, as model.copy() does when there is nothing to expand.
-    doc = parse_idf(run_dir / "expanded.idf", strict=model.strict, normalize_choices=model.normalize_choices)
+    doc = parse_idf(expanded, strict=model.strict, normalize_choices=model.normalize_choices)
     # parse_idf records the scratch file as the document's filepath, and *run_dir* is deleted as
     # soon as the caller returns. See _detached_copy for why the result has no filepath at all.
     doc.filepath = None

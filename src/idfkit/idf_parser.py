@@ -11,7 +11,6 @@ Features:
 
 from __future__ import annotations
 
-import codecs
 import logging
 import mmap
 import re
@@ -23,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Generic, cast
 
 from ._caller import first_caller_outside_idfkit
+from ._idf_encoding import is_utf8
 from .cst import CSTNode, DocumentCST
 from .document import AnyIDFDocument, IDFDocument
 from .exceptions import (
@@ -96,11 +96,6 @@ def _search_version(content: bytes) -> re.Match[bytes] | None:
     return _VERSION_PATTERN.search(_COMMENT_PATTERN.sub(b"", content))
 
 
-def _is_utf8(name: str) -> bool:
-    """Whether the codec *name* is UTF-8, with or without the byte-order mark."""
-    return codecs.lookup(name).name in ("utf-8", "utf-8-sig")
-
-
 def _resolve_encoding(content: bytes, requested: str | None) -> tuple[bytes, str, str]:
     """The text of an IDF file, the codec to decode it with, and the codec to write it back with.
 
@@ -119,7 +114,7 @@ def _resolve_encoding(content: bytes, requested: str | None) -> tuple[bytes, str
         except UnicodeDecodeError:
             return content, "latin-1", "latin-1"
         return content, "utf-8", "utf-8"
-    if _is_utf8(requested):
+    if is_utf8(requested):
         # The mark is written back only when the file had one, whichever UTF-8 codec was named.
         if has_bom:
             return content[len(_UTF8_BOM) :], "utf-8", "utf-8-sig"

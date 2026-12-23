@@ -22,12 +22,13 @@ from idfkit.exceptions import EnergyPlusNotFoundError
 from idfkit.migration import async_migrate, migrate
 from idfkit.simulation import SimulationResult, find_energyplus, simulate
 from idfkit.simulation._cancel import run_process
+from idfkit.simulation.expand import _parse_expanded
 from idfkit.simulation.parsers.csv import CSVResult
 from idfkit.simulation.parsers.err import ErrorReport
 from idfkit.simulation.parsers.eso import ESOResult
 from idfkit.simulation.parsers.html import HTMLResult
 from idfkit.simulation.parsers.rdd import parse_mdd_file, parse_rdd_file
-from idfkit.writers import IDFWriter
+from idfkit.writers import IDFWriter, save_engine_idf
 
 NAMES = ["Zürich", "Łódź", "Büro 试验"]
 
@@ -97,6 +98,37 @@ class TestWrite:
 
         assert path.read_bytes() == raw
 
+    @pytest.mark.parametrize("read_as", ["latin-1", "cp1252"])
+    @pytest.mark.parametrize("write", ["save_idf", "save_engine_idf"])
+    def test_a_byte_order_mark_read_as_text_is_not_written_as_text(
+        self, tmp_path: Path, read_as: str, write: str
+    ) -> None:
+        # Naming latin-1 for the file leaves the mark in its text, as three characters. EnergyPlus
+        # refuses those three characters in UTF-8 as an unknown object type.
+        path = tmp_path / "in.idf"
+        path.write_bytes(b"\xef\xbb\xbfVersion,24.1;\nZone,A;\n")
+        doc = load_idf(path, encoding=read_as, preserve_formatting=True)
+        out = tmp_path / "out.idf"
+
+        save_idf(doc, out, encoding="utf-8") if write == "save_idf" else save_engine_idf(doc, out)
+
+        assert out.read_bytes() == b"Version,24.1;\nZone,A;\n"
+        save_idf(doc, out)
+        assert out.read_bytes() == path.read_bytes()
+
+
+class TestExpanded:
+    def test_a_name_cut_in_a_character_garbles_no_other(self, tmp_path: Path) -> None:
+        # ExpandObjects cuts a long name at 100 bytes, here in the middle of the last character.
+        cut = ("Z" + "ü" * 50).encode()[:100]
+        (tmp_path / "expanded.idf").write_bytes(b"Version,24.1;\nZone,B\xc3\xbcro;\nZone,\n  " + cut + b";\n")
+
+        expanded = _parse_expanded(tmp_path, new_document(version=(24, 1, 0)))
+
+        names = [z.name for z in expanded["Zone"]]
+        assert len(names) == 2
+        assert names[0] == "Büro"
+
 
 class TestMigration:
     @pytest.mark.parametrize("source", ["utf-8", "utf-8-sig", "latin-1"])
@@ -137,6 +169,11 @@ class TestDecodeEngineText:
         first, cut, last = decode_engine_text(data).split("\n")
         assert (first, last) == ("ZN 试验", "Łódź")
         assert cut.startswith("cut ")
+
+    def test_a_cut_name_garbles_no_other_on_its_line(self) -> None:
+        # ReadVarsESO cuts a long name in the CSV header, which holds every name on one line.
+        data = "Date/Time,WAND É:T [C](Hourly),Z".encode() + b"\xc3:T [C](Hourly),B\xc3\xbcro:T [C](Hourly)\n"
+        assert decode_engine_text(data) == "Date/Time,WAND É:T [C](Hourly),ZÃ:T [C](Hourly),Büro:T [C](Hourly)\n"
 
     def test_newlines_are_read_as_text(self) -> None:
         assert decode_engine_text(b"a\r\nb\r\n") == "a\nb\n"

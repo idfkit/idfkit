@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from ._caller import first_caller_outside_idfkit
 from ._finite import non_finite_fields, non_finite_message
-from ._idf_encoding import ENGINE_ENCODING, source_encoding, source_newline
+from ._idf_encoding import ENGINE_ENCODING, is_utf8, misread_bom, source_encoding, source_newline
 from .exceptions import DuplicateObjectError, FormattingLossWarning
 from .objects import is_blank_slot
 
@@ -463,6 +463,8 @@ def save_idf(
     if encoding is None:
         # A byte-order mark the source had is part of its text, so only a lossless rewrite keeps it.
         encoding = source_encoding(doc, bom=lossless)
+    elif lossless and is_utf8(encoding):
+        content = content.removeprefix(misread_bom(doc))
     # A lossless rewrite is already in the source's line endings, and is written exactly as it is.
     if newline is not None or not lossless:
         content = _with_newline(content.replace("\r\n", "\n"), newline or source_newline(doc) or os.linesep)
